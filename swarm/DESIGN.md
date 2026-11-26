@@ -190,7 +190,7 @@ Changed:
 
 1. **Pure flat.** No roles in the skill.
 2. **How work lands is per repo, not in the skill.** The skill says "land
-   work the way the repo's CLAUDE.md and `.claude/orchestration.md` say".
+   work the way the repo's CLAUDE.md says".
    A repo that uses direct pushes with CI on main can have agents land their
    own work. A repo that needs human review keeps its PR flow.
 3. **Baseline first** (Design A: board plus DMs, plus file-touch visibility).
