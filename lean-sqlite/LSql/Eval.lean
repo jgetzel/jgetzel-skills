@@ -1009,7 +1009,7 @@ def foldConst : CExpr → Nat → CExpr
   | .case base whens els aff coll =>
     .case (base.map (foldConst · fuel)) (whens.map fun (w, t) => (foldConst w fuel, foldConst t fuel)) (els.map (foldConst · fuel)) aff coll
   | .inList x items neg aff coll => .inList (foldConst x fuel) (items.map (foldConst · fuel)) neg aff coll
-  | .inVals x vals hasNull neg aff coll => .inVals (foldConst x fuel) vals hasNull neg aff coll
+  | .inVals x vals neg aff coll => .inVals (foldConst x fuel) vals neg aff coll
   | .inSel x q neg aff coll corr => .inSel (foldConst x fuel) q neg aff coll corr
   | .matchE op x p esc neg => .matchE op (foldConst x fuel) (foldConst p fuel) (esc.map (foldConst · fuel)) neg
   | .inSelRow es q neg affs colls => .inSelRow (es.map (foldConst · fuel)) q neg affs colls
@@ -1081,9 +1081,11 @@ def compileE (sub : SubRun) : CExpr → Nat → CFn
         if w.isNull then sawNull := true
         else if isTrueV (compareV .eq aff coll v w) then found := true; break
       return if found then boolV (!neg) else if sawNull then .null else boolV neg
-  | .inVals x vals hasNull neg aff coll =>
+  | .inVals x vals neg aff coll =>
     let fx := compileE sub x fuel
     fun env => do
+      -- (the subquery first: sqlite codes IN's right side before its left)
+      let (vals, hasNull) ← vals.get
       let v ← fx env
       if v.isNull then return .null
       if memSorted coll vals (Value.applyCmpAff aff v) then return boolV (!neg)
@@ -1164,6 +1166,7 @@ def compileE (sub : SubRun) : CExpr → Nat → CFn
       return if found then boolV (!neg) else if sawNull then .null else boolV neg
   | .win i => fun env => .ok (env.wins.getD i .null)
   | .raise k m => fun _ => .error (raiseMsg k m)
+  | .once v => fun _ => v.get
 
 /-- An expression's truth value, compiled. -/
 def compileT (sub : SubRun) : CExpr → Nat → CTruth
@@ -1771,31 +1774,38 @@ def joinAll (emit : σ → Env → Array RowRef → EM σ) (stop : σ → Bool) 
         if ok then acc ← joinFrom emit stop track e srcs runs subs autos needs (r+1) refs acc fuel
       return acc.1
 
-/-- Whether `hoist` replaces a subquery in the expression. -/
+/-- Whether the expression holds an uncorrelated subquery that `hoist` or `hoistOnce` replaces (not one inside another
+subquery, which that subquery's own run hoists). -/
 def CExpr.hoists : CExpr → Nat → Bool
   | _, 0 => false
   | e, fuel+1 => match e with
   | .scalar _ false | .exists _ _ false | .inSel _ _ _ _ _ false => true
   | .arith _ a b | .cmp _ a b _ _ | .and a b | .or a b => a.hoists fuel || b.hoists fuel
-  | .not a | .neg a | .cast a _ | .isNull a _ => a.hoists fuel
-  | .fn _ args => args.any (·.hoists fuel)
+  | .not a | .neg a | .bitNot a | .cast a _ | .isNull a _ | .inVals a .. | .inSel a _ _ _ _ true => a.hoists fuel
+  | .fn _ args | .inSelRow args .. => args.any (·.hoists fuel)
+  | .case b ws els _ _ =>
+    b.any (·.hoists fuel) || ws.any (fun (w, t) => w.hoists fuel || t.hoists fuel) || els.any (·.hoists fuel)
   | .inList x items _ _ _ => x.hoists fuel || items.any (·.hoists fuel)
   | .matchE _ x p esc _ => x.hoists fuel || p.hoists fuel || esc.any (·.hoists fuel)
-  | _ => false
+  | .lit _ | .col .. | .agg _ | .win _ | .raise .. | .once _ | .scalar _ true | .exists _ _ true => false
 
 /-- Whether `hoistCore` replaces a subquery in the core. -/
 def CCore.hoists (core : CCore) (fuel : Nat) : Bool :=
   let any (es : Array CExpr) : Bool := es.any (·.hoists fuel)
+  let bound (b : CBound) : Bool := match b with
+    | .preceding x | .following x => x.hoists fuel
+    | _ => false
   match core with
   | .values rows _ => rows.any any
-  | .select srcs pre filters g _ h cols _ order _ _ _ _ _ =>
+  | .select srcs pre filters g _ h cols _ order aggs _ _ _ wins =>
     srcs.any (fun s => match s with
-      | .table _ _ _ _ _ _ acc _ _ _ on => any on || match acc with
-        | .rowidEq e => e.hoists fuel
-        | .rowidIn items => any items
-        | _ => false
-      | _ => false)
+      | .table _ _ _ _ _ _ acc _ _ _ on => any on || any acc.exprs
+      | .sub _ _ _ _ _ on auto | .cte _ _ _ _ _ on auto => any on || auto.any (·.2.1.hoists fuel)
+      | .tvf _ args _ _ _ _ on => any args || any on)
     || any pre || filters.any any || any g || h.any (·.hoists fuel) || any cols || any order
+    || aggs.any (fun (.mk _ _ _ args _ f) => any args || f.any (·.hoists fuel))
+    || wins.any (fun (.mk _ _ _ args f part _ ord _ _ s fi _) =>
+      any args || f.any (·.hoists fuel) || any part || any ord || bound s || bound fi)
 
 /-- A subquery made ready for all its runs over one run of the query it is in: each core hoisted and compiled when a run
 first reaches it, LIMIT and OFFSET compiled. -/
@@ -1829,7 +1839,8 @@ def subRun (env : Env) : Nat → SubRun
     fun e => foldSel e (some prep) q fuel #[] (fun _ => false) keepRow
   termination_by fuel => fuel
 
-/-- Uncorrelated subqueries run once: replaced by their result. -/
+/-- Uncorrelated subqueries run once: replaced by their result, run now in the positions every row evaluates (literals
+for `foldConst`, a scan's literal conditions and LIKE) and when first read elsewhere (`hoistOnce`). -/
 def hoist (env : Env) : CExpr → Nat → EM CExpr
   | e, 0 => .ok e
   | e, fuel+1 => match e with
@@ -1839,13 +1850,7 @@ def hoist (env : Env) : CExpr → Nat → EM CExpr
   | .exists q neg false => do
     let rows ← runSel env q fuel
     return .lit (boolV (rows.isEmpty == neg))
-  | .inSel x q neg aff coll false => do
-    let x ← hoist env x fuel
-    let rows ← runSel env q fuel
-    let vs := rows.map (·.getD 0 .null)
-    let hasNull := vs.any (·.isNull)
-    let vs := sortBy ((vs.filter (!·.isNull)).map (Value.applyCmpAff aff)) (cmpValues coll)
-    return .inVals x vs hasNull neg aff coll
+  | .inSel x q neg aff coll false => do return .inVals (← hoist env x fuel) (inValsOnce env q aff coll fuel) neg aff coll
   | .arith op a b => do return .arith op (← hoist env a fuel) (← hoist env b fuel)
   | .cmp op a b aff coll => do return .cmp op (← hoist env a fuel) (← hoist env b fuel) aff coll
   | .and a b => do return .and (← hoist env a fuel) (← hoist env b fuel)
@@ -1861,27 +1866,81 @@ def hoist (env : Env) : CExpr → Nat → EM CExpr
       | none => pure none
     return .matchE op (← hoist env x fuel) (← hoist env p fuel) esc' neg
   | .isNull x neg => do return .isNull (← hoist env x fuel) neg
-  | e => .ok e
+  | e => .ok (hoistOnce env e fuel)
   termination_by _ fuel => fuel
 
-/-- A core's uncorrelated subqueries run once: replaced by their result (a core with none is returned as it is). -/
+/-- Uncorrelated subqueries run once, when first read (sqlite's OP_Once): replaced by their value, computed then, so a
+CASE branch, an aggregate's or window function's argument that no row reaches never runs its subquery. -/
+def hoistOnce (env : Env) : CExpr → Nat → CExpr
+  | e, 0 => e
+  | e, fuel+1 =>
+    let h (x : CExpr) : CExpr := hoistOnce env x fuel
+    match e with
+    | .scalar q false => .once <| Thunk.mk fun _ => do
+      let rows ← runSel env q fuel
+      return ((rows[0]?).bind (·[0]?)).getD .null
+    | .exists q neg false => .once <| Thunk.mk fun _ => do return boolV ((← runSel env q fuel).isEmpty == neg)
+    | .inSel x q neg aff coll false => .inVals (h x) (inValsOnce env q aff coll fuel) neg aff coll
+    | .inSel x q neg aff coll true => .inSel (h x) q neg aff coll true
+    | .arith op a b => .arith op (h a) (h b)
+    | .cmp op a b aff coll => .cmp op (h a) (h b) aff coll
+    | .and a b => .and (h a) (h b)
+    | .or a b => .or (h a) (h b)
+    | .not a => .not (h a)
+    | .neg a => .neg (h a)
+    | .bitNot a => .bitNot (h a)
+    | .fn n args => .fn n (args.map h)
+    | .case b ws els aff coll => .case (b.map h) (ws.map fun (w, t) => (h w, h t)) (els.map h) aff coll
+    | .cast a aff => .cast (h a) aff
+    | .inList x items neg aff coll => .inList (h x) (items.map h) neg aff coll
+    | .inVals x vals neg aff coll => .inVals (h x) vals neg aff coll
+    | .matchE op x p esc neg => .matchE op (h x) (h p) (esc.map h) neg
+    | .isNull x neg => .isNull (h x) neg
+    | .inSelRow es q neg affs colls => .inSelRow (es.map h) q neg affs colls
+    | .lit _ | .col .. | .agg _ | .win _ | .raise .. | .once _ | .scalar _ true | .exists _ _ true => e
+  termination_by _ fuel => fuel
+
+/-- An uncorrelated IN subquery's values, sorted under `coll` with the comparison affinity, and whether one was NULL:
+computed when first read. -/
+def inValsOnce (env : Env) (q : CSel) (aff : Aff) (coll : Collation) : Nat → Thunk (EM (Array Value × Bool))
+  | 0 => Thunk.pure (.error "query nested too deeply")
+  | fuel+1 => Thunk.mk fun _ => do
+    let vs := (← runSel env q fuel).map (·.getD 0 .null)
+    return (sortBy ((vs.filter (!·.isNull)).map (Value.applyCmpAff aff)) (cmpValues coll), vs.any (·.isNull))
+  termination_by fuel => fuel
+
+/-- A core's uncorrelated subqueries run once: replaced by their result (a core with none is returned as it is). The
+expressions every row evaluates are hoisted by `hoist`; aggregate and window arguments, FILTER, frame bounds, and the
+probes and conditions of other FROM items by `hoistOnce`. -/
 def hoistCore (env : Env) : CCore → Nat → EM CCore
   | c, 0 => .ok c
   | c, fuel+1 => if !c.hoists fuel then .ok c else match c with
   | .values rows order => do return .values (← rows.mapM fun r => r.mapM fun e => hoist env e fuel) order
   | .select srcs pre filters g gc h cols rc order aggs isAgg d w ws => do
     let hs (es : Array CExpr) : EM (Array CExpr) := es.mapM fun e => hoist env e fuel
+    let ho (e : CExpr) : CExpr := hoistOnce env e fuel
     let srcs ← srcs.mapM fun (s : CSource) => (match s with
       | .table r n ipk rc dv base acc left right lay on => do
         let acc : Access CExpr ← match acc with
           | .rowidEq e => do pure (Access.rowidEq (← hoist env e fuel))
           | .rowidIn items => do pure (Access.rowidIn (← hs items))
-          | a => pure a
+          | a => pure (a.map ho)
         return CSource.table r n ipk rc dv base acc left right lay (← hs on)
-      | s => pure s : EM CSource)
+      | .sub q n base left right on auto =>
+        pure (.sub q n base left right (on.map ho) (auto.map fun (k, x, aff, coll) => (k, ho x, aff, coll)))
+      | .cte id n base left right on auto =>
+        pure (.cte id n base left right (on.map ho) (auto.map fun (k, x, aff, coll) => (k, ho x, aff, coll)))
+      | .tvf f args n base left right on => pure (.tvf f (args.map ho) n base left right (on.map ho)) : EM CSource)
     let h' ← match h with
       | some x => do let r ← hoist env x fuel; pure (some r)
       | none => pure none
+    let aggs := aggs.map fun (.mk name dist star args coll f) => CAgg.mk name dist star (args.map ho) coll (f.map ho)
+    let bound (b : CBound) : CBound := match b with
+      | .preceding x => .preceding (ho x)
+      | .following x => .following (ho x)
+      | b => b
+    let ws := ws.map fun (.mk name dist star args f part pcolls ord dirs units s fi excl) =>
+      CWin.mk name dist star (args.map ho) (f.map ho) (part.map ho) pcolls (ord.map ho) dirs units (bound s) (bound fi) excl
     return .select srcs (← hs pre) (← filters.mapM hs) (← hs g) gc h' (← hs cols) rc (← hs order) aggs isAgg d w ws
   termination_by _ fuel => fuel
 
