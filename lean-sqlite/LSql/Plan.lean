@@ -67,8 +67,11 @@ inductive CExpr where
   | case (base : Option CExpr) (whens : Array (CExpr × CExpr)) (els : Option CExpr) (aff : Aff) (coll : Collation)
   | cast (e : CExpr) (aff : Aff)
   | inList (e : CExpr) (items : Array CExpr) (neg : Bool) (aff : Aff) (coll : Collation)
-  /-- an IN whose subquery ran already: its values sorted under `coll`, and whether one was NULL -/
-  | inVals (e : CExpr) (vals : Array Value) (hasNull : Bool) (neg : Bool) (aff : Aff) (coll : Collation)
+  /-- an IN over an uncorrelated subquery: its values sorted under `coll`, and whether one was NULL, computed when first
+  read (sqlite's OP_Once) -/
+  | inVals (e : CExpr) (vals : Thunk (Except String (Array Value × Bool))) (neg : Bool) (aff : Aff) (coll : Collation)
+  /-- an uncorrelated scalar or EXISTS subquery's value, computed when first read (sqlite's OP_Once) -/
+  | once (v : Thunk (Except String Value))
   /-- `corr`: the subquery refers to the enclosing query's rows, so it runs again for each -/
   | inSel (e : CExpr) (q : CSel) (neg : Bool) (aff : Aff) (coll : Collation) (corr : Bool)
   | «exists» (q : CSel) (neg : Bool) (corr : Bool)
