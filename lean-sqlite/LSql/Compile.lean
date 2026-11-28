@@ -841,17 +841,20 @@ def minMaxCore (schema : Schema) : CCore → CCore
       | _ => core
   | core => core
 
+/-- how many of a core's own FROM items name table `name` -/
+def coreReads (c : Core) (name : String) : Nat :=
+  match c with
+  | .select _ _ first js _ _ _ =>
+    let named (it : FromItem) : Bool := match it with
+      | .table t _ => nameEq t name
+      | _ => false
+    ((first.toList ++ js.map fun (j : Join) => match j with | .mk _ it _ _ => it).filter named).length
+  | _ => 0
+
 /-- whether a query reads table `name` (a recursive WITH table refers to itself) -/
 def selectReads (q : Select) (name : String) : Bool :=
   match q with
-  | .mk _ _ first rest _ _ _ => (first :: rest.map (·.2)).any fun c => match c with
-    | .select _ _ (some (.table t _)) js _ _ _ => nameEq t name || js.any fun (.mk _ it _ _) => match it with
-      | .table t _ => nameEq t name
-      | _ => false
-    | .select _ _ _ js _ _ _ => js.any fun (.mk _ it _ _) => match it with
-      | .table t _ => nameEq t name
-      | _ => false
-    | _ => false
+  | .mk _ _ first rest _ _ _ => (first :: rest.map (·.2)).any (coreReads · name > 0)
 
 /-- EXISTS asks only whether a row comes: its result columns are never computed (sqlite3CodeSubselect). -/
 def existsOnly : CSel → CSel
@@ -1405,7 +1408,7 @@ def compileCtes (env : CEnv) (recursive : Bool) : List Cte → Nat → CM (CEnv 
     let id := st.nextCte
     set { st with nextCte := id + 1 }
     let selfRef := recursive && selectReads q name
-    let (cq, info) ← if selfRef then do
+    let (cq, info, nrec) ← if selfRef then do
         -- the initial SELECT gives the column names; then the whole query is compiled with the table visible
         let .mk r c first rest2 _ _ _ := q
         -- (the initial SELECT is compiled again with the rest: the WITH tables it reads are counted then)
@@ -1415,19 +1418,32 @@ def compileCtes (env : CEnv) (recursive : Bool) : List Cte → Nat → CM (CEnv 
         let ns := if cols.isEmpty then ns else cols.toArray
         let info : CteInfo := { name, id, cols := ns, affs := affs.map fun _ => .none }
         let env2 := { env with ctes := { info with queue := true } :: env.ctes }
-        if rest2.length != 1 then throwC s!"lean-sqlite: recursive table {name} must be one SELECT UNION [ALL] one SELECT"
+        -- the recursive SELECTs: the last ones that name the table in their own FROM, joined by the last operator, UNION
+        -- or UNION ALL; the ones before, which do not read it, are the initial SELECT (select.c resolveFromTermToCte)
+        let lastOp := rest2.getLast?.map (·.1)
+        let recs := (rest2.reverse.takeWhile fun (op, c) =>
+          some op == lastOp && (op == .union || op == .unionAll) && coreReads c name > 0).reverse
+        if recs.isEmpty || (first :: (rest2.take (rest2.length - recs.length)).map (·.2)).any (coreReads · name > 0) then
+          throwC s!"circular reference: {name}"
+        if recs.any fun (_, c) => coreReads c name > 1 then
+          throwC s!"multiple references to recursive table: {name}"
         let (cq, _, _, _) ← compileSelectIn env2 true q fuel
-        pure (cq, info)
+        let .mk _ cores _ _ _ _ _ := cq
+        if (cores.extract (cores.size - recs.length) cores.size).any fun c => match c with
+            | .select _ _ _ _ _ _ _ _ _ _ isAgg _ _ _ => isAgg
+            | .values .. => false then
+          throwC "recursive aggregate queries not supported"
+        pure (cq, info, recs.length)
       else do
         let (cq, ns, affs, _) ← compileSelect env q fuel
         if !cols.isEmpty && cols.length != ns.size then
           throwC s!"table {name} has {ns.size} values for {cols.length} columns"
         let ns := if cols.isEmpty then ns else cols.toArray
         let body := if materialized == some true then none else some q
-        pure (cq, { name, id, cols := ns, affs, body, nscopes := env.scopes.length : CteInfo })
+        pure (cq, { name, id, cols := ns, affs, body, nscopes := env.scopes.length : CteInfo }, 0)
     let env := { env with ctes := info :: env.ctes }
     let (env, more) ← compileCtes env recursive rest fuel
-    return (env, #[.mk id cq selfRef (materialized == some true)] ++ more)
+    return (env, #[.mk id cq nrec (materialized == some true)] ++ more)
 termination_by structural _ fuel => fuel
 
 /-- One core: FROM, WHERE, GROUP BY, HAVING and the result columns (and, for a simple SELECT, ORDER BY). `arm`: it is
