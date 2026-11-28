@@ -740,6 +740,34 @@ where
       | .gt => go lo mid f
       | .eq => true
 
+/-- A recursive WITH table's queue entries under ORDER BY: by their keys, then in the order they came. -/
+def cmpQueued (dirs : Array (Bool × Bool × Collation)) (a b : Row × Nat) : Ordering :=
+  match cmpKeys dirs a.1 b.1 with
+  | .eq => compare a.2 b.2
+  | o => o
+
+/-- A recursive WITH table's queue (sqlite's Queue table). `fifo`: with no ORDER BY, every row queued, in order, the
+first `next` of them taken; `ordered`: under ORDER BY, the rows queued and not taken, by their keys and then by when
+they came (`seq`: how many were queued). -/
+inductive RecQueue (dirs : Array (Bool × Bool × Collation)) where
+  | fifo (rows : Array Row) (next : Nat)
+  | ordered (rows : Std.TreeMap (Row × Nat) Row (cmpQueued dirs)) (seq : Nat)
+
+/-- Queues a row with its ORDER BY keys. -/
+def RecQueue.push {dirs} : RecQueue dirs → Row → Row → RecQueue dirs
+  | .fifo rows next, r, _ => .fifo (rows.push r) next
+  | .ordered rows seq, r, keys => .ordered (rows.insert (keys, seq) r) (seq + 1)
+
+/-- The next row taken from the queue. -/
+def RecQueue.pop? {dirs} : RecQueue dirs → Option (Row × RecQueue dirs)
+  | .fifo rows next => rows[next]?.map fun r => (r, .fifo rows (next + 1))
+  | .ordered rows seq => rows.minEntry?.map fun (k, r) => (r, .ordered (rows.erase k) seq)
+
+/-- With no ORDER BY, how many rows were queued: they come out first, before any row queued later. -/
+def RecQueue.queued {dirs} : RecQueue dirs → Option Nat
+  | .fifo rows _ => some rows.size
+  | .ordered .. => none
+
 /-- Binary search for `v` in values sorted under `coll`. -/
 def memSorted (coll : Collation) (vals : Array Value) (v : Value) : Bool :=
   go 0 vals.size 64
@@ -1971,7 +1999,8 @@ def foldSel (env : Env) (pre? : Option Prep) : CSel → Nat → σ → (σ → B
       let .mk id q recursive materialize := c
       let e := env
       let rows := Thunk.mk fun _ =>
-        if recursive then foldRecursive e id q fuel #[] (fun _ => false) keepRow else foldSel e none q fuel #[] (fun _ => false) keepRow
+        if recursive > 0 then foldRecursive e id recursive q fuel #[] (fun _ => false) keepRow
+        else foldSel e none q fuel #[] (fun _ => false) keepRow
       let cte : CteRows := { rows, stream := if materialize then none else some (c, e.frames.size) }
       let cs := if env.ctes.size ≤ id then env.ctes ++ Array.replicate (id + 1 - env.ctes.size) {} else env.ctes
       env := { env with ctes := cs.setIfInBounds id cte }
@@ -2008,11 +2037,27 @@ def foldSel (env : Env) (pre? : Option Prep) : CSel → Nat → σ → (σ → B
         st ← runCore env cr ord core fuel st full take
         i := i + 1
       return st.1
+    let acc ← compoundRows env pre? cores ops fuel
+    let sorted := if dirs.isEmpty then acc else orderRows dirs (lim.map (· + off)) acc
+    let mut st := init
+    for (row, _) in sorted.extract off (match lim with | some l => off + l | none => sorted.size) do
+      if stop st then break
+      st ← emit st row
+    return st
+  termination_by _ fuel _ _ _ => fuel
+
+/-- The rows of cores joined by compound operators, computed whole, each with its ORDER BY keys (UNION, INTERSECT and
+EXCEPT give them sorted, as sqlite's). `pre?`: the SELECT prepared already. -/
+def compoundRows (env : Env) (pre? : Option Prep) : Array CCore → Array CompoundOp → Nat → EM (Array (Row × Row))
+  | _, _, 0 => .error "query nested too deeply"
+  | cores, ops, fuel+1 => do
     let mut acc : Array (Row × Row) := #[]
     let mut i := 0
     for core in cores do
-      let (core, cr) ← ready i core
-      let rs ← runCore env cr ord core fuel #[] (fun _ => false) fun rs r => do pure (rs.push (← r ()))
+      let (core, cr) ← match pre?.bind (·.cores[i]?) with
+        | some t => do let (c, r) ← t.get; pure (c, some r)
+        | none => do pure (← hoistCore env core fuel, none)
+      let rs ← runCore env cr none core fuel #[] (fun _ => false) fun rs r => do pure (rs.push (← r ()))
       if i == 0 then acc := rs else
         match ops[i - 1]? with
         | some .unionAll => acc := acc ++ rs
@@ -2025,72 +2070,81 @@ def foldSel (env : Env) (pre? : Option Prep) : CSel → Nat → σ → (σ → B
           acc := (sortedDistinct acc).filter fun x => !memRow r x.1
         | none => pure ()
       i := i + 1
-    let sorted := if dirs.isEmpty || ord.isSome then acc else orderRows dirs (lim.map (· + off)) acc
-    let mut st := init
-    for (row, _) in sorted.extract off (match lim with | some l => off + l | none => sorted.size) do
-      if stop st then break
-      st ← emit st row
-    return st
-  termination_by _ fuel _ _ _ => fuel
+    return acc
+  termination_by _ _ fuel => fuel
 
-/-- A recursive WITH table into a consumer: the initial rows, then the recursive SELECT run on each queued row (sqlite's
-queue) once the consumer has read it. -/
-def foldRecursive (env : Env) (id : Nat) : CSel → Nat → σ → (σ → Bool) → (σ → Row → EM σ) → EM σ
+/-- A recursive WITH table into a consumer, through sqlite's queue (select.c generateWithRecursiveQuery): the rows of its
+initial SELECT are queued; then each row taken from the queue goes to the consumer (past OFFSET's first rows, until
+LIMIT's are passed or the consumer stops), and its `nrec` recursive SELECTs, the last cores, run on it in turn and
+queue their rows. With ORDER BY the queue gives its least row next (ties in the order they came), else its oldest;
+under UNION a row queued once is not queued again. -/
+def foldRecursive (env : Env) (id nrec : Nat) : CSel → Nat → σ → (σ → Bool) → (σ → Row → EM σ) → EM σ
   | _, 0, _, _, _ => .error "query nested too deeply"
-  | .mk _ cores ops _ limit _ _, fuel+1, init, stop, emit => do
-    let some anchor := cores[0]? | return init
-    let some recur := cores[1]? | return init
-    let distinct := ops[0]? == some .union
+  | .mk _ cores ops dirs limit offset _, fuel+1, init, stop, emit => do
+    let nsetup := cores.size - nrec
+    let distinct := ops.back? == some .union
     let lim ← match limit with
       | some e => do let i ← limitInt (← eval env e fuel); pure (if i < 0 then none else some i.toNatClampNeg)
       | none => pure none
-    let anchor ← hoistCore env anchor fuel
-    let first ← runCore env none none anchor fuel #[] (fun _ => false) fun rs r => do pure (rs.push (← r ()).1)
-    -- the recursive core runs once per queued row, prepared at the first for all its runs (sqlite's one program for
-    -- the step): its uncorrelated subqueries hoisted, its expressions compiled, the rows and transient indexes of its
-    -- FROM items but the queue row made
-    let fresh := match recur with
+    -- LIMIT 0: nothing is run (not even OFFSET)
+    if lim == some 0 then return init
+    let off ← match offset with
+      | some e => do let i ← limitInt (← eval env e fuel); pure i.toNatClampNeg
+      | none => pure 0
+    let setup ← compoundRows env none (cores.extract 0 nsetup) (ops.extract 0 (nsetup - 1)) fuel
+    let recur := cores.extract nsetup cores.size
+    -- each recursive core runs once per row taken, prepared at its first run for all its runs (sqlite's one program
+    -- for the step): its uncorrelated subqueries hoisted, its expressions compiled, the rows and transient indexes of
+    -- its FROM items but the queue row made
+    let fresh := recur.map fun c => match c with
       | .select srcs .. => srcs.map fun s => match s with | .cte cid .. => cid == id | _ => false
       | .values .. => #[]
-    let mut prep : Option (CCore × CorePrep) := none
+    let mut preps : Array (Option (CCore × CorePrep)) := recur.map fun _ => none
     -- UNION: the rows seen, so a row already queued once is not queued again
     let mut seen : Std.TreeSet Row cmpRows := {}
-    let mut result := #[]
-    for r in first do
+    let mut queue : RecQueue dirs := if dirs.isEmpty then .fifo #[] 0 else .ordered {} 0
+    for (r, keys) in setup do
       if distinct then
         let (dup, s) := seen.containsThenInsert r
         seen := s
         if dup then continue
-      result := result.push r
-    let mut qi := 0
+      queue := queue.push r keys
+    let mut taken := 0
     let mut st := init
     for _ in [0:1000000000] do
-      if qi ≥ result.size || lim.any (qi ≥ ·) || stop st then break
-      let row := result.getD qi #[]
-      qi := qi + 1
-      st ← emit st row
-      if lim.any (result.size ≥ ·) || stop st then continue
+      if stop st then break
+      let some (row, rest) := queue.pop? | break
+      queue := rest
+      taken := taken + 1
+      if taken > off then
+        st ← emit st row
+        if lim.any (off + · ≤ taken) then break
+      -- with no ORDER BY, once the rows OFFSET and LIMIT take are queued, no row queued later comes out
+      if stop st || lim.any (fun l => queue.queued.any (off + l ≤ ·)) then continue
       let cs := if env.ctes.size ≤ id then env.ctes ++ Array.replicate (id + 1 - env.ctes.size) {} else env.ctes
       let env' := { env with ctes := cs.setIfInBounds id { rows := Thunk.pure (.ok #[row]) } }
-      let (core, p) ← match prep with
-        | some cp => pure cp
-        | none => do
-          let core ← hoistCore env recur fuel
-          let run := core.compile (fun q e => runSel e q fuel) fuel
-          let (subs, autos) ← match core with
-            | .select srcs _ _ _ _ _ _ _ _ _ _ _ width _ => do
-              let subs ← srcs.mapIdxM fun i s => if fresh.getD i true then pure none else itemRows env s fuel
-              pure (subs, srcs.mapIdx fun i s => if fresh.getD i true then none else itemAuto env width s (subs.getD i none))
-            | .values .. => pure (#[], #[])
-          pure (core, { run, fresh, subs, autos })
-      prep := some (core, p)
-      let rs ← runCore env' (some p) none core fuel #[] (fun _ => false) fun rs r => do pure (rs.push (← r ()).1)
-      for r in rs do
-        if distinct then
-          let (dup, s) := seen.containsThenInsert r
-          seen := s
-          if dup then continue
-        result := result.push r
+      for j in [0:recur.size] do
+        let some core0 := recur[j]? | continue
+        let fr := fresh.getD j #[]
+        let (core, p) ← match preps.getD j none with
+          | some cp => pure cp
+          | none => do
+            let core ← hoistCore env core0 fuel
+            let run := core.compile (fun q e => runSel e q fuel) fuel
+            let (subs, autos) ← match core with
+              | .select srcs _ _ _ _ _ _ _ _ _ _ _ width _ => do
+                let subs ← srcs.mapIdxM fun i s => if fr.getD i true then pure none else itemRows env s fuel
+                pure (subs, srcs.mapIdx fun i s => if fr.getD i true then none else itemAuto env width s (subs.getD i none))
+              | .values .. => pure (#[], #[])
+            pure (core, { run, fresh := fr, subs, autos })
+        preps := preps.setIfInBounds j (some (core, p))
+        let rs ← runCore env' (some p) none core fuel #[] (fun _ => false) fun rs r => do pure (rs.push (← r ()))
+        for (r, keys) in rs do
+          if distinct then
+            let (dup, s) := seen.containsThenInsert r
+            seen := s
+            if dup then continue
+          queue := queue.push r keys
     return st
   termination_by _ fuel _ _ _ => fuel
 
@@ -2133,7 +2187,7 @@ def runCore (env : Env) (prep? : Option CorePrep) (ord : Option (Array (Bool × 
       | some (.cte id _ _ _ _ _ keys) => if !keys.isEmpty then none else
         (env.ctes.getD id {}).stream.map fun (.mk cid q recursive _, depth) =>
           let e := { env with frames := env.frames.extract 0 depth }
-          if recursive then foldRecursive e cid q fuel else foldSel e none q fuel
+          if recursive > 0 then foldRecursive e cid recursive q fuel else foldSel e none q fuel
       | _ => none
     let streamed := (outer Unit).isSome
     -- the other FROM subqueries and WITH tables: computed whole, once
