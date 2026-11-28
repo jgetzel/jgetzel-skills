@@ -205,7 +205,7 @@ def slotsOf : CExpr → Nat → Array Nat × Bool
     let go (es : Array CExpr) : Array Nat × Bool :=
       es.foldl (fun (acc, c) x => let (s, c2) := slotsOf x fuel; (acc ++ s, c || c2)) (#[], false)
     match e with
-    | .lit _ | .agg _ => (#[], false)
+    | .lit _ | .agg _ | .once _ => (#[], false)
     | .col 0 s => (#[s], false)
     | .col _ _ => (#[], false)
     | .arith _ a b | .cmp _ a b _ _ | .and a b | .or a b => go #[a, b]
@@ -213,7 +213,7 @@ def slotsOf : CExpr → Nat → Array Nat × Bool
     | .fn _ args => go args
     | .case b ws e _ _ => go (((b.toArray ++ ws.map (·.1)) ++ ws.map (·.2)) ++ e.toArray)
     | .inList e items _ _ _ => go (#[e] ++ items)
-    | .inVals e _ _ _ _ _ => slotsOf e fuel
+    | .inVals e _ _ _ _ => slotsOf e fuel
     | .inSel e _ _ _ _ corr => let (s, c) := slotsOf e fuel; (s, c || corr)
     | .exists _ _ corr | .scalar _ corr => (#[], corr)
     | .matchE _ e p esc _ => go (#[e, p] ++ esc.toArray)
