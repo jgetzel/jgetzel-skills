@@ -1126,7 +1126,7 @@ def joinLoop : Nat → List Join → P (List Join)
     let k ← curKind
     let jk? : Option (JoinKind × Bool) ←
       match k with
-      | .comma => do advance; pure (some (.cross, false))
+      | .comma => do advance; pure (some (.inner, false))
       | .kJOIN => do advance; pure (some (.inner, false))
       | _ => if k.isJoinKw then do pure (some (← joinOp)) else pure none
     match jk? with

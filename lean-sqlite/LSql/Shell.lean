@@ -14,6 +14,8 @@ structure St where
   bail : Bool := false
   /-- .echo on: print each command before running it -/
   echo : Bool := false
+  /-- .lsql-plan on: print each SELECT's loops before running it (lean-sqlite's own, to compare with sqlite3's .eqp) -/
+  plan : Bool := false
 
 /-- Control bytes other than tab and newline as `^X`, as the shell prints them. -/
 def escapeCtrl (b : ByteArray) : ByteArray :=
@@ -103,6 +105,10 @@ def runSql (out err : IO.FS.Stream) (st : St) (sql : String) (line : Nat) : IO S
       -- 'now' is read once per statement
       let now ← Std.Time.Timestamp.now
       let db0 := { st.db with nowMs := some (now.toMillisecondsSinceUnixEpoch.val.toInt64) }
+      if st.plan then
+        match stmt with
+        | .select q => for l in planLines db0 q do out.putStrLn ("PLAN " ++ l)
+        | _ => pure ()
       st := { st with db := DB.placeholder }
       let (db, r, writes) := match stmt with
         | .pragma n _ =>
@@ -301,6 +307,7 @@ def dotCommand (out err : IO.FS.Stream) (st : St) (line : String) : IO St := do
       return { st with failed := true }
   | ".bail" => return { st with bail := onOff (arg 1) }
   | ".echo" => return { st with echo := onOff (arg 1) }
+  | ".lsql-plan" => return { st with plan := onOff (arg 1) }
   | ".print" =>
     out.putStrLn (" ".intercalate ((words.drop 1).map unq))
     return st

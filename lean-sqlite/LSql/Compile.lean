@@ -47,6 +47,8 @@ structure SrcInfo where
   flatCtes : List CteInfo := []
   flatPad : Nat := 0
   flatNull : Option Nat := none
+  /-- the right side of a CROSS JOIN: read after the items before it -/
+  cross : Bool := false
 end
 
 instance : Inhabited SrcInfo := ⟨{ name := "", cols := #[], affs := #[], colls := #[], base := 0, rowid := none, hidden := #[] }⟩
@@ -75,6 +77,8 @@ structure CState where
   cteReads : Array Nat := #[]
   /-- the deepest outer frame referred to since the last reset -/
   outer : Nat := 0
+  /-- each core's loops as EXPLAIN QUERY PLAN names them, when the shell asks for them (`.lsql-plan on`) -/
+  plan : Option (Array String) := none
 
 /-- A compile error: sqlite3's message, and the offset in the statement's text it points at when it has one. -/
 structure CErr where
@@ -221,9 +225,9 @@ def slotsOf : CExpr → Nat → Array Nat × Bool
     | .win _ => (#[], false)
     | .raise _ _ => (#[], false)
 
-/-- The FROM item that owns a slot. -/
+/-- The FROM item that owns a slot (`bases`: each item's first slot, increasing). -/
 def srcOfSlot (bases : Array Nat) (slot : Nat) : Nat :=
-  (bases.toList.zipIdx.filter (fun (b, _) => b ≤ slot)).getLast?.map (·.2) |>.getD 0
+  bases.countP (· ≤ slot) - 1
 
 /-- A conjunct as a constraint on slot `s`: `(op, other side, affinity, collation)` with the column on the left. -/
 def asConstraint (c : CExpr) : Option (Nat × BinOp × CExpr × Aff × Collation) :=
@@ -448,6 +452,331 @@ def pinsCol (s : Nat) (coll : Collation) (c : CExpr) : Bool :=
   | .cmp op (.col 0 t) e _ k => (op == .eq || op == .is) && t == s && const e && k == coll
   | .cmp op e (.col 0 t) _ k => (op == .eq || op == .is) && t == s && const e && k == coll
   | _ => false
+
+
+def CSource.base : CSource → Nat
+  | .table _ _ _ _ _ base .. | .sub _ _ base .. | .cte _ _ base .. | .tvf _ _ _ base .. => base
+
+/-! ## From a core to the planner's query (where.c) and back -/
+
+
+/-- A WHERE or ON conjunct as the planner reads it: its terms (with each one's other side, IN list and the comparison's
+affinity), the join it belongs to and whether that is an outer join. -/
+structure CondTerm where
+  term : Where.Term
+  rhs : CExpr := .lit .null
+  items : Option (Array CExpr) := none
+  aff : Aff := .none
+  deriving Inhabited
+
+/-- The planner's view of a core's FROM items `srcs` (with their scope entries `leaves`, by base slot) and conjuncts. -/
+structure PlanIn where
+  schema : Schema
+  srcs : Array CSource
+  leaves : Array SrcInfo
+  /-- each conjunct: the item whose ON clause holds it, whether that is an outer join's, and the expression -/
+  conds : Array (Option Nat × Bool × CExpr)
+  /-- the columns the core reads (item, column), and whether it holds a correlated subquery -/
+  used : Array (Nat × Nat)
+  corr : Bool
+  /-- ORDER BY (or GROUP BY, or DISTINCT's result columns) with direction, NULLs first, collation -/
+  ob : Array (CExpr × Bool × Bool × Collation)
+  obKind : Where.ObKind
+  nResult : Nat
+  distinct : Bool
+  queue : Nat → Bool
+  /-- each item's table and scope entry -/
+  tabs : Array (Option Table)
+  infoOf : Array SrcInfo
+  /-- each item's first slot -/
+  bases : Array Nat := srcs.map CSource.base
+
+namespace PlanIn
+
+def leaf (p : PlanIn) (j : Nat) : SrcInfo := p.infoOf.getD j default
+
+def table? (p : PlanIn) (j : Nat) : Option Table := p.tabs.getD j none
+
+/-- The item and column (-1: the rowid) of slot `s`. -/
+def colOfSlot (p : PlanIn) (s : Nat) : Option (Nat × Int) :=
+  let j := srcOfSlot p.bases s
+  match p.srcs[j]? with
+  | some (.table _ n ipk _ _ base _ _ _ _ _) =>
+    if s < base || s > base + n then none
+    else if s == base + n || ipk == some (s - base) then some (j, -1) else some (j, (s - base : Nat))
+  | some (.sub _ n base ..) | some (.cte _ n base ..) => if base ≤ s && s < base + n then some (j, (s - base : Nat)) else none
+  | _ => none
+
+def colOf (p : PlanIn) : CExpr → Option (Nat × Int)
+  | .col 0 s => p.colOfSlot s
+  | _ => none
+
+/-- The items an expression reads (all of them, for a correlated subquery). -/
+def mask (p : PlanIn) (e : CExpr) : Nat :=
+  let (ss, corr) := slotsOf e 64
+  if corr then Where.bit p.srcs.size - 1 else
+  ss.foldl (fun m s => m ||| Where.bit (srcOfSlot p.bases s)) 0
+
+def refs (p : PlanIn) (e : CExpr) : Array (Nat × Int) := (slotsOf e 64).1.filterMap p.colOfSlot
+
+/-- A column's affinity. -/
+def colAff (p : PlanIn) : Nat × Int → Aff
+  | (j, c) => if c < 0 then .integer else
+    match p.table? j with
+    | some t => t.affs.getD c.toNat .none
+    | none => (p.leaf j).affs.getD c.toNat .none
+
+def colColl (p : PlanIn) : Nat × Int → Collation
+  | (j, c) => if c < 0 then .binary else
+    match p.table? j with
+    | some t => t.colls.getD c.toNat .binary
+    | none => (p.leaf j).colls.getD c.toNat .binary
+
+def colNotNull (p : PlanIn) : Nat × Int → Bool
+  | (j, c) => c < 0 || match p.table? j with
+    | some t => (t.cols.getD c.toNat default).notNull
+    | none => false
+
+def exprAff (p : PlanIn) (e : CExpr) : Aff :=
+  match e with
+  | .cast _ a => a
+  | _ => match p.colOf e with
+    | some c => p.colAff c
+    | none => .none
+
+end PlanIn
+
+/-- whereexpr.c exprAnalyze over a core's conjuncts: the base terms in order, then the virtual ones (each comparison of
+two columns the other way round, a BETWEEN's two bounds), appended from the last base term back. -/
+def planTerms (p : PlanIn) : Array CondTerm × Nat :=
+  let flip : BinOp → BinOp
+    | .lt => .gt | .le => .ge | .gt => .lt | .ge => .le | o => o
+  let woOf : BinOp → Nat
+    | .eq => Where.woEq | .lt => Where.woLt | .le => Where.woLe | .gt => Where.woGt | .ge => Where.woGe
+    | .is => Where.woIs | _ => 0
+  let isOuterItem (j : Nat) : Bool := match p.srcs[j]? with | some s => isOuter s | none => false
+  -- (an ON term of an outer join: the item it joins, and the items before it, are its prerequisites)
+  let outerBits (join : Option Nat) (outer : Bool) : Nat × Nat :=
+    match join, outer with
+    | some j, true => (Where.bit j, Where.bit j - 1)
+    | _, _ => (0, 0)
+  let smallInt (e : CExpr) : Bool := match e with
+    | .lit (.int k) => k ≥ -1 && k ≤ 1
+    | _ => false
+  let base (join : Option Nat) (outer : Bool) (c : CExpr) : Where.Term :=
+    let (ob, _) := outerBits join outer
+    { prereqAll := p.mask c ||| ob, join, outer, refs := p.refs c, hasSub := (slotsOf c 64).2 }
+  -- a comparison with column `l` (item and column) on the left
+  let cmpTerm (t0 : Where.Term) (commuted : Bool) (lc : Nat × Int) (op : BinOp) (r : CExpr) (aff : Aff) (coll : Collation)
+      (affL : Aff) : CondTerm :=
+    let (_, xr) := outerBits t0.join t0.outer
+    { term := { t0 with left := some lc, op := woOf op, prereqRight := p.mask r ||| (if commuted then xr else 0),
+                        rightCol := p.colOf r, aff, coll, affLeft := affL, affRight := p.exprAff r, smallInt := smallInt r },
+      rhs := r, aff }
+  -- the base term, and the virtual terms it gives
+  let analyze (join : Option Nat) (outer : Bool) (c : CExpr) : CondTerm × Array CondTerm :=
+    let t0 := base join outer c
+    let isNullTerm (a : CExpr) : CondTerm × Array CondTerm :=
+      match p.colOf a with
+      | some la =>
+        -- (on a NOT NULL column it is false)
+        if !outer && !isOuterItem la.1 && p.colNotNull la then ({ term := { t0 with prereqAll := 0 } }, #[])
+        else ({ term := { t0 with left := some la, op := Where.woIsNull } }, #[])
+      | none => ({ term := t0 }, #[])
+    match c with
+    | .cmp .is a (.lit .null) _ _ => isNullTerm a
+    | .cmp op a b aff coll =>
+      if woOf op == 0 then ({ term := t0 }, #[]) else
+      -- (a comparison within one item's row can use no index)
+      let same := p.mask a &&& p.mask b != 0
+      let usable (x : CondTerm) : CondTerm := if same then { x with term := { x.term with op := 0 } } else x
+      match p.colOf a, p.colOf b with
+      | some la, some lb =>
+        let collOk := coll == .binary || (p.colColl la == coll && p.colColl lb == coll)
+        let equiv := (op == .eq || op == .is) && !outer && collOk &&
+          (p.colAff la == p.colAff lb || ((p.colAff la).isNumeric && (p.colAff lb).isNumeric))
+        let eqBit := if equiv then Where.woEquiv else 0
+        let x := cmpTerm t0 false la op b aff coll (p.colAff la)
+        let y := cmpTerm t0 true lb (flip op) a aff coll (p.colAff lb)
+        (usable { x with term := { x.term with op := x.term.op ||| eqBit } },
+         #[usable { y with term := { y.term with op := y.term.op ||| eqBit } }])
+      | some la, none => (usable (cmpTerm t0 false la op b aff coll (p.colAff la)), #[])
+      | none, some lb => (usable (cmpTerm t0 true lb (flip op) a aff coll (p.colAff lb)), #[])
+      | none, none => ({ term := t0 }, #[])
+    | .isNull a false => isNullTerm a
+    | .inList a items false aff coll =>
+      match p.colOf a with
+      | some la =>
+        let m := items.foldl (fun m e => m ||| p.mask e) 0
+        if items.size == 1 then
+          (cmpTerm t0 false la .eq (items.getD 0 default) aff coll (p.colAff la), #[])
+        else
+          ({ term := { t0 with left := some la, op := Where.woIn, prereqRight := m, aff, coll, inSize := some items.size },
+             items := some items, aff }, #[])
+      | none => ({ term := t0 }, #[])
+    | .inVals a _ false aff coll | .inSel a _ false aff coll _ =>
+      match p.colOf a with
+      | some la => ({ term := { t0 with left := some la, op := Where.woIn, prereqRight := Where.clear t0.prereqAll (p.mask a), aff, coll } }, #[])
+      | none => ({ term := t0 }, #[])
+    -- BETWEEN: its two bounds
+    | .and (.cmp o1 a1 b1 f1 k1) (.cmp o2 a2 b2 f2 k2) =>
+      let child (o : BinOp) (a b : CExpr) (f : Aff) (k : Collation) : Option CondTerm :=
+        match p.colOf a with
+        | some la => if woOf o == 0 then none else
+          some (cmpTerm t0 false la o b f k (p.colAff la))
+        | none => none
+      ({ term := t0 }, (child o1 a1 b1 f1 k1).toArray ++ (child o2 a2 b2 f2 k2).toArray)
+    | _ => ({ term := t0 }, #[])
+  let rs := p.conds.map fun (j, o, c) => analyze j (o && (j.map isOuterItem).getD false) c
+  let baseTs := rs.map (·.1)
+  let nBase := baseTs.size
+  let virt := (List.range nBase).reverse.foldl (fun acc i =>
+    acc ++ ((rs.getD i default).2.map fun v => { v with term := { v.term with virtual := true, parent := some i } })) #[]
+  (baseTs ++ virt, nBase)
+
+/-- The rowid as a probe of a table of `nRow` rows. -/
+def rowidProbe (nRow : Int) : Where.Idx :=
+  { cols := #[-1], nKeyCol := 1, colls := #[.binary], desc := #[false], unique := true, uniqNotNull := true,
+    rowEst := #[nRow, 0], szIdxRow := 3, ipk := true }
+
+/-- Item `j`'s probes, table `t`, beside the index behind each: the rowid (unless WITHOUT ROWID), the indexes `keep`
+admits (newest first, as sqlite lists them), then a WITHOUT ROWID table's primary key, with sqlite's default estimates. -/
+def tableProbes (p : PlanIn) (j : Nat) (t : Table) (keep : Index → Bool) : Array (Where.Idx × Option Index) :=
+  let sz := t.szEst
+  let usedCols := (p.used.filter (·.1 == j)).map (·.2)
+  let idxs := ((p.schema.indexesOfTable t).filter fun ix => ix.pred.isNone && !ix.hasExprs && keep ix).reverse
+  let tail : Array Nat := if t.withoutRowid then t.pkCols else #[]
+  let probeOf (ix : Index) : Where.Idx :=
+    let extra : Array Int := if t.withoutRowid then (tail.filter (!ix.cols.contains ·)).map Int.ofNat else #[-1]
+    let cols : Array Int := ix.cols.map Int.ofNat ++ extra
+    let colls := ix.colls ++ extra.map fun c => if c < 0 then .binary else t.colls.getD c.toNat .binary
+    let desc := ix.desc ++ extra.map fun _ => false
+    let szIdx := cols.foldl (fun a c => a + (if c < 0 then 1 else sz.getD c.toNat 1)) 0
+    { cols, nKeyCol := ix.cols.size, colls, desc, unique := ix.unique,
+      uniqNotNull := ix.unique && ix.cols.all (t.notNulls.getD · false),
+      rowEst := ix.rowEst, szIdxRow := Where.logEst (4 * szIdx),
+      covering := !p.corr && usedCols.all fun c => t.ipk == some c || ix.cols.contains c || tail.contains c }
+  let pkProbe : Array (Where.Idx × Option Index) := if !t.withoutRowid then #[] else
+    let rest := (List.range t.cols.size).toArray.filter (!t.pkCols.contains ·)
+    let cols : Array Int := t.pkCols.map Int.ofNat ++ rest.map Int.ofNat
+    let szIdx := cols.foldl (fun a c => a + sz.getD c.toNat 1) 0
+    #[({ cols, nKeyCol := t.pkCols.size, colls := t.pkColls ++ rest.map (t.colls.getD · .binary),
+         desc := t.pkDesc ++ rest.map fun _ => false, unique := true, uniqNotNull := true,
+         rowEst := defaultRowEst 200 t.pkCols.size true, szIdxRow := Where.logEst (4 * szIdx), covering := true, pk := true },
+       none)]
+  (if t.withoutRowid then #[] else #[(rowidProbe 200, none)]) ++ idxs.map (fun ix => (probeOf ix, some ix)) ++ pkProbe
+
+/-- The planner's FROM items: each table's probes (`tableProbes`), a view, subquery or WITH table's rows as an
+ephemeral table, a table-valued function's arguments. Returns, beside each item, the index behind each of its probes. -/
+def planItems (p : PlanIn) : Array (Where.Item × Array (Option Index)) :=
+  p.srcs.mapIdx fun j s =>
+    let leftK := isOuter s && !isRightOuter s
+    let right := isRightOuter s
+    match s with
+    | .table _ ncols _ _ _ _ _ _ _ _ _ =>
+      match p.table? j with
+      | none => ({ probes := #[rowidProbe 200], left := leftK, right, affs := Array.replicate ncols .none,
+                   notNull := Array.replicate ncols false, autoOk := false }, #[none])
+      | some t =>
+        let szTabRow := Where.logEst (4 * (t.szEst.foldl (· + ·) 0 + (if t.ipk.isNone then 1 else 0)))
+        let probes := tableProbes p j t fun _ => true
+        let firstCols := probes.filterMap (·.2.map (·.cols.getD 0 0)) ++ (if t.withoutRowid then t.pkCols.extract 0 1 else #[])
+        ({ szTabRow, probes := probes.map (·.1), rowid := !t.withoutRowid, left := leftK, right,
+           autoOk := !t.withoutRowid, affs := t.affs, notNull := t.notNulls,
+           goodAuto := (List.range t.cols.size).toArray.map fun c => !firstCols.contains c }, probes.map (·.2))
+    | .sub _ ncols .. | .cte _ ncols .. =>
+      let leaf := p.leaf j
+      ({ probes := #[rowidProbe 200], left := leftK, right, ephemeral := true, autoOk := !p.queue j,
+         affs := (List.range ncols).toArray.map (leaf.affs.getD · .none), notNull := Array.replicate ncols false }, #[none])
+    | .tvf _ args .. =>
+      ({ left := leftK, right, autoOk := false, vtab := some (args.foldl (fun m e => m ||| p.mask e) 0) }, #[])
+
+/-- The ORDER BY (or GROUP BY, or DISTINCT) terms as the planner reads them. -/
+def planOb (p : PlanIn) : Array Where.OB :=
+  p.ob.map fun (e, desc, nf, coll) =>
+    let (_, corr) := slotsOf e 64
+    let m := p.mask e
+    { col := p.colOf e, desc, coll, mask := m, const := m == 0 && !corr, bigNull := nf != !desc }
+
+/-- How item `j` is read in the plan: the access path loop `l` gives (`mPrior`: the items read before it). The path
+only narrows the rows read: every condition is still checked on each. -/
+def planAccess (p : PlanIn) (terms : Array CondTerm) (q : Where.Query) (idxs : Array (Option Index)) (l : Where.Loop)
+    (mPrior : Nat) : CSource :=
+  let s := p.srcs.getD l.item default
+  let tm (i : Nat) : CondTerm := terms.getD i default
+  let has := Where.hasAny l.flags
+  let autoKeys (base : Nat) : Array (Nat × CExpr × Aff × Collation) :=
+    if !has Where.fAuto then #[] else
+    terms.zipIdx.foldl (fun ks (ct, _) =>
+      let t := ct.term
+      if !Where.canDriveIndex q t l.item || !Where.subset t.prereqRight mPrior || !Where.hasAny t.op Where.woEq then ks else
+      match t.left with
+      | some (_, c) =>
+        let slot := base + c.toNat
+        if ks.any (·.1 == slot) then ks else ks.push (slot, ct.rhs, ct.aff, t.coll)
+      | none => ks) #[]
+  match s with
+  | .table root n ipk rc dv base _ left right layout on =>
+    let acc : Access CExpr :=
+      if right || !layout.isEmpty then .full
+      else if has Where.fAuto then (let ks := autoKeys base; if ks.isEmpty then .full else .auto ks)
+      else if has Where.fIpk then
+        if has Where.fColEq then .rowidEq (tm (l.terms.getD 0 0)).rhs
+        else if has Where.fColIn then
+          match (tm (l.terms.getD 0 0)).items with
+          | some items => .rowidIn items
+          | none => .full
+        else if has Where.fColRange then
+          let bound (i : Nat) : CExpr × Bool := let ct := tm i; (ct.rhs, Where.hasAny ct.term.op (Where.woGe ||| Where.woLe))
+          let lo := if l.nBtm > 0 then some (bound (l.terms.getD 0 0)) else none
+          let hi := if l.nTop > 0 then some (bound (l.terms.getD (l.terms.size - 1) 0)) else none
+          .rowidRange lo hi
+        else .full
+      else if has Where.fIndexed then
+        match l.probe.bind (idxs.getD · none) with
+        | none => .full
+        | some ix =>
+          -- the equalities up to the first IN, IS or IS NULL; then a range on an ascending column
+          let eqTerms := (l.terms.extract 0 l.nEq).toList.takeWhile fun i => Where.clear (tm i).term.op Where.woEquiv == Where.woEq
+          let eqs := eqTerms.toArray.map fun i => let ct := tm i; (ct.rhs, ct.aff)
+          let bound (i : Nat) : CExpr × Bool × Aff :=
+            let ct := tm i; (ct.rhs, Where.hasAny ct.term.op (Where.woGe ||| Where.woLe), ct.aff)
+          let rangeOk := eqs.size == l.nEq && has Where.fColRange && !(ix.desc.getD l.nEq false) && l.nEq < ix.cols.size
+          let lo := if rangeOk && l.nBtm > 0 then some (bound (l.terms.getD l.nEq 0)) else none
+          let hi := if rangeOk && l.nTop > 0 then some (bound (l.terms.getD (l.terms.size - 1) 0)) else none
+          .index ix.root ix.keyInfo eqs lo hi
+      else .full
+    .table root n ipk rc dv base acc left right layout on
+  | .sub cq n base left right on _ => .sub cq n base left right on (autoKeys base)
+  | .cte id n base left right on _ => .cte id n base left right on (autoKeys base)
+  | s => s
+
+/-- sqlite's join planner over a core's FROM items: the order to read them in, each with its access path; and its loops'
+costs, for `.lsql-plan`. -/
+def planJoin (p : PlanIn) (debug : Bool) : Array CSource × Array String :=
+  let (terms, nBase) := planTerms p
+  let ob := planOb p
+  let query (its : Array (Where.Item × Array (Option Index))) : Where.Query :=
+    { items := its.mapIdx (fun j (it, _) => { it with cross := (p.leaf j).cross }), terms := terms.map (·.term), nBase, ob,
+      obKind := p.obKind, nResult := p.nResult, wantDistinct := p.distinct }
+  -- whereShortCut, before any other probe is built: a lone table read by its rowid or a unique index, pinned by equalities
+  let lone : Option Table := if p.srcs.size == 1 then p.table? 0 else none
+  let short := lone.bind fun t =>
+    let probes := tableProbes p 0 t (·.unique)
+    let its := #[({ probes := probes.map (·.1), rowid := !t.withoutRowid, affs := t.affs }, probes.map (·.2))]
+    let q := query its
+    (Where.shortCut q).map fun l => (its, q, Where.onePlan q l)
+  let (its, q, pl) := short.getD <|
+    let its := planItems p
+    let q := query its
+    (its, q, if lone.isSome then Where.fullPlan q else Where.plan q)
+  let dump := if !debug then #[] else (Where.addAll q).map fun l =>
+    s!"# {l.item} probe={l.probe} f={l.flags} pre={l.prereq} cost {l.rSetup},{l.rRun},{l.nOut} terms={l.terms}"
+  let dump := if !debug then dump else dump ++ #[s!"# terms {(q.terms.map fun t => (t.left, t.op, t.prereqRight, t.prereqAll)).toList}"]
+  if pl.loops.size != p.srcs.size then (p.srcs, dump) else
+  let (out, _) := pl.loops.foldl (fun (acc : Array CSource × Nat) l =>
+    (acc.1.push (planAccess p terms q ((its.getD l.item default).2) l acc.2), acc.2 ||| Where.bit l.item)) (#[], 0)
+  (out, dump)
 
 /-- A join whose only aggregate is min() or max() of a column some WHERE term pins: the loop stops after its first row, so the
 bare columns are that row's (sqlite3 stops the whole join once the pinned column's order is satisfied). The source holding the
@@ -699,8 +1028,34 @@ inductive FlatPlan where
   | simple (dropOrder : Bool)
   | compound (n : Nat) (names : Array String) (affs : Array Aff) (colls : Array (Option (Collation × Bool)))
 
-def CSource.base : CSource → Nat
-  | .table _ _ _ _ _ base .. | .sub _ _ base .. | .cte _ _ base .. | .tvf _ _ _ base .. => base
+/-- The source read as an inner join's: no missing row, no ON conditions of its own. -/
+def CSource.setInner : CSource → CSource
+  | .table root n ipk rc dv base acc _ right layout _ => .table root n ipk rc dv base acc false right layout #[]
+  | .sub q n base _ right _ keys => .sub q n base false right #[] keys
+  | .cte id n base _ right _ keys => .cte id n base false right #[] keys
+  | .tvf f args n base _ right _ => .tvf f args n base false right #[]
+
+/-- Whether condition `e` is false or NULL whenever item `j`'s columns are all NULL (expr.c sqlite3ExprImpliesNonNullRow:
+a LEFT JOIN whose WHERE needs such a row is an inner join). -/
+def impliesNonNull (bases : Array Nat) (j : Nat) (e : CExpr) : Bool :=
+  top e 64
+where
+  top (e : CExpr) : Nat → Bool
+    | 0 => false
+    | f+1 => match e with
+      | .isNull a true => walk a f
+      | .and a b => top a f || top b f
+      | e => walk e f
+  walk (e : CExpr) : Nat → Bool
+    | 0 => false
+    | f+1 => match e with
+      | .col 0 s => srcOfSlot bases s == j
+      | .cmp op a b _ _ => if op == .is || op == .isNot then false else walk a f || walk b f
+      | .and a b | .or a b => walk a f && walk b f
+      | .arith _ a b => walk a f || walk b f
+      | .not a | .neg a | .bitNot a | .cast a _ => walk a f
+      | .inList a items _ _ _ => !items.isEmpty && walk a f
+      | _ => false
 
 /-- The source with a LEFT JOIN's missing row: NULLs when no row matches. -/
 def CSource.setLeft : CSource → CSource
@@ -1116,6 +1471,60 @@ def compileCore (env : CEnv) (core : Core) (orderBy : Option (List OrderTerm)) (
     compileSelectCore env distinct cols whereE groupBy having orderBy shape [] items fuel
 termination_by structural fuel => fuel
 
+/-- The FROM items behind `s`: itself, or the items of a subquery read in place. -/
+def SrcInfo.leaves : SrcInfo → Nat → Array SrcInfo
+  | _, 0 => #[]
+  | s, f+1 => if s.flat.isEmpty then #[s] else s.inner.foldl (fun acc i => acc ++ i.leaves f) #[]
+
+/-- Each FROM item's loop as sqlite's EXPLAIN QUERY PLAN names it (wherecode.c sqlite3WhereAddExplainText), in loop order:
+the plan dump the shell prints for `.lsql-plan on`. -/
+def explainLoops (schema : Schema) (infos : Array SrcInfo) (srcs : Array CSource) : Array String :=
+  let leaves := infos.foldl (fun acc i => acc ++ i.leaves 16) #[]
+  let nameOf (base : Nat) : String := ((leaves.find? (·.base == base)).map (·.name)).getD "?"
+  let colOf (base slot : Nat) : String :=
+    match leaves.find? (·.base == base) with
+    | some i => (i.cols[slot - base]?).getD "rowid"
+    | none => "?"
+  let autoText (base : Nat) (keys : Array (Nat × CExpr × Aff × Collation)) : String :=
+    " USING AUTOMATIC COVERING INDEX (" ++ " AND ".intercalate (keys.toList.map fun (s, _) => colOf base s ++ "=?") ++ ")"
+  srcs.map fun s =>
+    let lj := match s with
+      | .table _ _ _ _ _ _ _ l _ _ _ | .sub _ _ _ l _ _ _ | .cte _ _ _ l _ _ _ | .tvf _ _ _ _ l _ _ => if l then " LEFT-JOIN" else ""
+    match s with
+    | .table root _ _ _ _ base acc _ _ _ _ =>
+      let n := nameOf base
+      let t := tableOfRoot schema root
+      let acc := match acc with | .ordered _ a => a | a => a
+      let body := match acc with
+        | .full => "SCAN " ++ n
+        | .rowidEq _ | .rowidIn _ => "SEARCH " ++ n ++ " USING INTEGER PRIMARY KEY (rowid=?)"
+        | .rowidRange lo hi =>
+          "SEARCH " ++ n ++ " USING INTEGER PRIMARY KEY (" ++
+            (match lo, hi with
+             | some _, some _ => "rowid>? AND rowid<?"
+             | some _, none => "rowid>?"
+             | _, _ => "rowid<?") ++ ")"
+        | .index iroot _ eqs lo hi =>
+          let ix := t.bind fun t => (schema.indexesOfTable t).find? (·.root == iroot)
+          let iname := (ix.map (·.name)).getD "?"
+          let cname (k : Nat) : String := match ix, t with
+            | some ix, some t => match ix.cols[k]? with
+              | some c => if ix.exprs.getD k none |>.isSome then "<expr>" else ((t.cols[c]?).map (·.name)).getD "rowid"
+              | none => "rowid"
+            | _, _ => "?"
+          let parts := (List.range eqs.size).map (fun k => cname k ++ "=?")
+          let parts := parts ++ (if lo.isSome then [cname eqs.size ++ ">?"] else []) ++ (if hi.isSome then [cname eqs.size ++ "<?"] else [])
+          (if parts.isEmpty then "SCAN " else "SEARCH ") ++ n ++ " USING INDEX " ++ iname ++
+            (if parts.isEmpty then "" else " (" ++ " AND ".intercalate parts ++ ")")
+        | .auto keys => "SEARCH " ++ n ++ autoText base keys
+        | .ordered _ _ => "SCAN " ++ n
+      body ++ lj
+    | .sub _ _ base _ _ _ keys | .cte _ _ base _ _ _ keys =>
+      let n := nameOf base
+      (if keys.isEmpty then "SCAN " ++ n else "SEARCH " ++ n ++ autoText base keys) ++ lj
+    | .tvf _ _ _ base _ _ _ => "SCAN " ++ nameOf base ++ " VIRTUAL TABLE INDEX" ++ lj
+
+
 /-- A SELECT core over its FROM items (compileCore). When one of them is a UNION ALL subquery read in place, the core is
 compiled once for each of its arms (select.c flattenSubquery's compound-subquery flattening); `arms`: the arms
 chosen so far, in the order the FROM items read in place meet them. -/
@@ -1244,48 +1653,100 @@ def compileSelectCore (env : CEnv) (distinct : Bool) (cols : List ResultCol) (wh
     let bases := srcs.map (·.base)
     if (srcs.filter isRightOuter).size > 1 then throwC "lean-sqlite: only one RIGHT or FULL JOIN per SELECT is supported"
     -- (the WHERE of a subquery read in place comes first, as flattenSubquery puts it)
+    -- select.c: a LEFT JOIN whose missing row no WHERE term (or inner join's ON term) lets through is an inner join
+    let srcs := (List.range srcs.size).foldl (fun (srcs : Array CSource) j =>
+      let s := srcs.getD j default
+      if !isOuter s || isRightOuter s then srcs else
+      let ws := whereConds.map (·.1) ++ (onConds.filter fun (k, _) => !isOuter (srcs.getD k default)).map (·.2)
+      if ws.any (impliesNonNull bases j) then srcs.setIfInBounds j s.setInner else srcs) srcs
     let inner (jc : Nat × CExpr) : Option CExpr := if isOuter (srcs.getD jc.1 default) then none else some jc.2
     let allConds := fo.conds.filterMap inner ++ whereConds.map (fun (t : Typed) => t.1) ++ onConds.filterMap inner
     let leftOn : Array (Array CExpr) := (List.range srcs.size).toArray.map fun j =>
       ((fo.conds ++ onConds).filter fun (k, _) => k == j).map (·.2) |>.filter fun _ => isOuter (srcs.getD j default)
+    let srcs : Array CSource := srcs.mapIdx fun j s => match s with
+      | .table root n ipk rc dv base _ left right layout _ => .table root n ipk rc dv base .full left right layout (leftOn.getD j #[])
+      | .sub q n base left right _ _ => .sub q n base left right (leftOn.getD j #[]) #[]
+      | .cte id n base left right _ _ => .cte id n base left right (leftOn.getD j #[]) #[]
+      | .tvf tr args n base left right _ => .tvf tr args n base left right (leftOn.getD j #[])
+    let rcolls := colls.map fun k => (k.map (·.1)).getD .binary
+    let debug := (← get).plan.isSome
+    let isQueue (s : CSource) : Bool := match s with
+      | .cte id .. => env.ctes.any fun c => c.id == id && c.queue
+      | _ => false
+    -- sqlite's planner picks the order of the items and how each is read (with a RIGHT JOIN: as written, each table
+    -- through its best search, and an inner item read whole through a transient index)
+    let (srcs, dump) ← if srcs.any isRightOuter then
+        let srcs : Array CSource := srcs.mapIdx fun j s => match s with
+          | .table root n ipk rc dv base _ left right layout on =>
+            let conds := if left || right then leftOn.getD j #[] else allConds
+            let acc := match tableOfRoot env.schema root with
+              | some t => if right || t.withoutRowid then .full else chooseAccess t (env.schema.indexesOfTable t) base conds
+              | none => .full
+            .table root n ipk rc dv base acc left right layout on
+          | s => s
+        let oneRow (s : CSource) : Bool := s matches .table _ _ _ _ _ _ (.rowidEq _) _ _ _ _
+        let srcs : Array CSource := srcs.mapIdx fun j s =>
+          if j == 0 || isQueue s || (srcs.extract 0 j).all oneRow then s else
+          let keys (base n : Nat) (rowid : Option Nat) (left : Bool) (on : Array CExpr) :=
+            autoKeys base n rowid (if left then on else allConds)
+          match s with
+          | .table root n ipk rc dv base .full left false layout on =>
+            let ks := if layout.isEmpty then keys base n (ipk.map (base + ·)) left on else #[]
+            .table root n ipk rc dv base (if ks.isEmpty then .full else .auto ks) left false layout on
+          | .sub q n base left false on _ => .sub q n base left false on (keys base n none left on)
+          | .cte id n base left false on _ => .cte id n base left false on (keys base n none left on)
+          | s => s
+        pure (srcs, #[])
+      else if srcs.isEmpty then pure (srcs, #[]) else do
+      let leaves := infos.foldl (fun acc i => acc ++ i.leaves 16) #[]
+      let conds := fo.conds.map (fun (k, c) => (some k, true, c)) ++ whereConds.map (fun (t : Typed) => (none, false, t.1))
+        ++ onConds.map (fun (k, c) => (some k, true, c))
+      -- (an ORDER BY term that is a column, named by no number and with no COLLATE, has the column's collation)
+      let declColl (s : Nat) (coll : Collation) : Collation :=
+        ((leaves.find? fun (i : SrcInfo) => i.flat.isEmpty && i.base ≤ s && s < i.base + i.cols.size).map
+          fun i => i.colls.getD (s - i.base) coll).getD coll
+      let obOrder : Array (CExpr × Bool × Bool × Collation) := match orderBy with
+        | none | some [] => match fo.order with
+          | some (es, ds) => es.zip ds
+          | none => #[]
+        | some terms => (corder.zip terms.toArray).map fun (e, t) =>
+          let (d, nf, coll) := dirOf t names colls
+          match e, t with
+          | .col 0 s, .mk e0 _ _ =>
+            if (orderTermColl e0).isSome || e0 matches .lit (.int _) then (e, d, nf, coll) else (e, d, nf, declColl s coll)
+          | _, _ => (e, d, nf, coll)
+      let (ob, obKind) : Array (CExpr × Bool × Bool × Collation) × Where.ObKind :=
+        if !cgroup.isEmpty then (cgroup.zip gcolls |>.map fun (e, c) => (e, false, true, c), .groupBy)
+        else if isAgg then (#[], .order)
+        else if !obOrder.isEmpty then (obOrder, .order)
+        else if distinct then (ccols.zip rcolls |>.map fun (e, c) => (e, false, true, c), .distinctBy)
+        else (#[], .order)
+      let allExprs : Array CExpr := ccols ++ conds.map (·.2.2) ++ cgroup ++ chaving.toArray ++ corder
+        ++ aggs.foldl (fun acc (CAgg.mk _ _ _ args _ f) => acc ++ args ++ f.toArray) #[]
+        ++ wins.foldl (fun acc (CWin.mk _ _ _ args f part _ ord _ _ _ _ _) => acc ++ args ++ f.toArray ++ part ++ ord) #[]
+        ++ srcs.foldl (fun acc s => match s with | .tvf _ args .. => acc ++ args | _ => acc) #[]
+      let uses := allExprs.map (slotsOf · 64)
+      let pin : PlanIn :=
+        { schema := env.schema, srcs, leaves, conds, used := #[], corr := uses.any (·.2), ob, obKind,
+          nResult := ccols.size, distinct, queue := fun j => isQueue (srcs.getD j default),
+          tabs := srcs.map fun s => match s with | .table root .. => tableOfRoot env.schema root | _ => none,
+          infoOf := srcs.map fun s => (leaves.find? (·.base == s.base)).getD default }
+      let used := (uses.foldl (fun acc u => acc ++ u.1) #[]).filterMap fun s => match pin.colOfSlot s with
+        | some (j, c) => if c ≥ 0 then some (j, c.toNat) else none
+        | none => none
+      pure (planJoin { pin with used } debug)
+    -- each condition is checked once the items it reads are
+    let pos : Array Nat := bases.map fun b => (srcs.findIdx? (·.base == b)).getD 0
     let level (c : CExpr) : Option Nat :=
       let (ss, corr) := slotsOf c 64
       if corr then some (srcs.size - 1) else
-      ss.foldl (fun (acc : Option Nat) s => let j := srcOfSlot bases s; some (max (acc.getD 0) j)) none
+      ss.foldl (fun (acc : Option Nat) s => some (max (acc.getD 0) (pos.getD (srcOfSlot bases s) 0))) none
     let levels := allConds.map fun c => (c, level c)
     let pre := levels.filterMap fun (c, l) => if l.isNone || srcs.isEmpty then some c else none
     let filters := (List.range srcs.size).toArray.map fun j =>
       levels.filterMap fun (c, l) => if l == some j then some c else none
-    let srcs : Array CSource := srcs.mapIdx fun j s => match s with
-      | .table root n ipk rc dv base _ left right layout _ =>
-        let conds := if left || right then leftOn.getD j #[] else allConds
-        let tbl := tableOfRoot env.schema root
-        -- a RIGHT/FULL item is read whole (its unmatched rows are found after the join); so is a WITHOUT ROWID table
-        let acc := match tbl with
-          | some t => if right || t.withoutRowid then .full else chooseAccess t (env.schema.indexesOfTable t) base conds
-          | none => .full
-        .table root n ipk rc dv base acc left right layout (leftOn.getD j #[])
-      | .sub q n base left right _ _ => .sub q n base left right (leftOn.getD j #[]) #[]
-      | .cte id n base left right _ _ => .cte id n base left right (leftOn.getD j #[]) #[]
-      | .tvf tr args n base left right _ => .tvf tr args n base left right (leftOn.getD j #[])
-    -- an inner item read whole gets a transient index, unless each earlier item gives one row (a rowid lookup); a
-    -- recursive WITH table's queue row is one row, not indexed, but its runs share the indexes of the other items
-    let oneRow (s : CSource) : Bool := s matches .table _ _ _ _ _ _ (.rowidEq _) _ _ _ _
-    let isQueue (s : CSource) : Bool := match s with
-      | .cte id .. => env.ctes.any fun c => c.id == id && c.queue
-      | _ => false
-    let srcs : Array CSource := if srcs.size < 2 then srcs else srcs.mapIdx fun j s =>
-      if j == 0 || isQueue s || (srcs.extract 0 j).all oneRow then s else
-      let keys (base n : Nat) (rowid : Option Nat) (left : Bool) (on : Array CExpr) :=
-        autoKeys base n rowid (if left then on else allConds)
-      match s with
-      | .table root n ipk rc dv base .full left false layout on =>
-        let ks := if layout.isEmpty then keys base n (ipk.map (base + ·)) left on else #[]
-        .table root n ipk rc dv base (if ks.isEmpty then .full else .auto ks) left false layout on
-      | .sub q n base left false on _ => .sub q n base left false on (keys base n none left on)
-      | .cte id n base left false on _ => .cte id n base left false on (keys base n none left on)
-      | s => s
-    let rcolls := colls.map fun k => (k.map (·.1)).getD .binary
+    if debug then
+      modify fun st => { st with plan := st.plan.map (· ++ dump ++ #["CORE"] ++ explainLoops env.schema infos srcs) }
     return (#[.select srcs pre filters cgroup gcolls chaving ccols rcolls corder aggs isAgg distinct width wins], names, affs, colls,
       { order := match orderBy with | none | some [] => fo.order | _ => none, limit := fo.limit, ctes := fo.ctes })
 termination_by structural fuel => fuel
@@ -1410,7 +1871,7 @@ def compileFrom (env : CEnv) (shape : Shape) (slot0 j0 : Nat) (after : Option Jo
       | _, _ =>
         let (s, inf) ← compileItem env infos item slot left right fuel
         src := some s
-        info := inf
+        info := { inf with cross := kind == .cross }
       -- USING: an equality with the column of an earlier item; the later column is merged away
       -- NATURAL: the columns this item shares with the earlier ones
       let usingCols := if usingCols == ["*"] then
