@@ -190,6 +190,12 @@ def compileQ (q : Select) : XS (CSel × Array String × Array Aff) := do
   let ((cq, names, affs, _), _) ← liftC ((compileSelect { schema := s, scopes := ← scopesX } q fuel0).run {})
   return (cq, names, affs)
 
+/-- Each SELECT core's loops, as EXPLAIN QUERY PLAN names them, the outermost core's last ("CORE" before each). -/
+def planLines (db : DB) (q : Select) : Array String :=
+  match (compileSelect { schema := db.schema, scopes := db.ctxScopes } q fuel0).run { plan := some #[] } with
+  | .ok (_, st) => st.plan.getD #[]
+  | .error e => #["ERROR " ++ e.msg]
+
 /-- Runs a query: its column names and rows. -/
 def query (q : Select) : XS Result := do
   let (cq, names, _) ← compileQ q
