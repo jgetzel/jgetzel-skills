@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Benchmarks lean-sqlite against C sqlite3: each workload of bench/sql (bench/gen.sh) through each engine. An engine's
 # output must equal sqlite3's byte for byte, or the run fails. Records user-space instructions (perf stat) and the
-# minimum wall time of RUNS runs. Run it inside high-perf-lean's devshell (for perf): see README.md.
+# minimum wall time of RUNS runs. Builds each engine it runs first (a build with nothing changed is a no-op), so the
+# numbers are those of HEAD, and names the lean-sqlite and hpl commits it measured. Run it inside high-perf-lean's
+# devshell (for perf): see README.md.
 # usage: bench/run.sh [RUNS] [workload...]
 set -uo pipefail
 cd "$(dirname "$0")" || exit 1
@@ -13,7 +15,30 @@ trap 'rm -rf "$tmp"' EXIT
 declare -A bin=( [sqlite3]=$(command -v sqlite3) [stock]=../.lake/build/bin/lsqlite3 [stock-clang]=../clang/.lake/build/bin/lsqlite3
                  [hpl]=../hpl/.lake/build/bin/lsqlite3 [hpl-nounbox]=../hpl-nounbox/.lake/build/bin/lsqlite3 )
 engines=${ENGINES:-"sqlite3 stock stock-clang hpl hpl-nounbox"}
-for e in $engines; do [ -x "${bin[$e]}" ] || { echo "missing ${bin[$e]} (build it first)" >&2; exit 2; }; done
+H=${H:-$HOME/workspace/high-perf-lean}
+# a commit's short hash, plus -dirty when its tree has changes (not counting this script's own results.tsv)
+rev() { local d; d=$(git -C "$1" status --porcelain -- . ':!bench/results.tsv' 2>/dev/null | head -c1)
+        echo "$(git -C "$1" rev-parse --short HEAD 2>/dev/null || echo unknown)${d:+-dirty}"; }
+lsql=$(rev ..); hplrev=$(rev "$H")
+echo "lean-sqlite $lsql, hpl $hplrev"
+# builds engine $1; a failed build stops the run
+build() {
+  local dir=.. cmd=(lake build lsqlite3)
+  case $1 in
+    sqlite3) return 0;;
+    stock-clang) dir=../clang; cmd=(./build.sh);;
+    hpl) dir=../hpl; cmd=(lake build);;
+    hpl-nounbox) dir=../hpl-nounbox; cmd=(lake build);;
+  esac
+  case $1 in
+    stock-clang) (cd $dir && "${cmd[@]}") >$tmp/build.log 2>&1;;
+    *) (cd $dir && nix develop "$H" -c "${cmd[@]}") >$tmp/build.log 2>&1;;
+  esac || { tail -20 $tmp/build.log >&2; echo "build of $1 failed" >&2; exit 2; }
+}
+for e in $engines; do
+  build $e
+  [ -x "${bin[$e]}" ] || { echo "missing ${bin[$e]} after its build" >&2; exit 2; }
+done
 now() { date +%s%N; }
 # runs engine $1 on workload $2 once; stdout to $3; the database is :memory: or, for file-*, a fresh file
 run1() {
@@ -25,7 +50,7 @@ out=results.tsv
 {
   echo "# lean-sqlite benchmark $(date -Iseconds)"
   echo "# host $(uname -nrm), $(nproc) cpus, load at start: $(cut -d' ' -f1-3 /proc/loadavg)"
-  echo "# sqlite3 $(sqlite3 --version | cut -d' ' -f1-2); hpl $(git -C "$HOME/workspace/high-perf-lean" rev-parse --short HEAD 2>/dev/null)"
+  echo "# sqlite3 $(sqlite3 --version | cut -d' ' -f1-2); lean-sqlite $lsql; hpl $hplrev"
   printf "workload\tengine\tms_min\tinstructions\n"
 } > $out
 fail=0
