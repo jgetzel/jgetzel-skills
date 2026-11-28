@@ -52,6 +52,27 @@ def constDefault? : Expr → Option Value
   | .cast e t => (constDefault? e).map (castV (Aff.ofType t))
   | _ => none
 
+/-- sqlite's width estimate of a column of declared type `ty` (build.c sqlite3AffinityType's szEst). -/
+def colSzEst (ty : String) : Nat :=
+  let u := upperAscii ty
+  if u.isEmpty then 1
+  else if u == "TEXT" || u == "BLOB" then 5
+  else if u == "INT" || u == "INTEGER" || u == "REAL" || u == "ANY" then 1
+  else
+    let aff := Aff.ofType ty
+    if !(aff == .text || aff == .blob) then 1 else
+    let digitsAfter (key : String) : Option Nat :=
+      match u.splitOn key with
+      | _ :: rest@(_ :: _) =>
+        let s := (key.intercalate rest).toList.dropWhile (!·.isDigit)
+        let ds := s.takeWhile (·.isDigit)
+        some (ds.foldl (fun n c => n * 10 + (c.toNat - '0'.toNat)) 0)
+      | _ => none
+    let v := if (u.splitOn "CHAR").length > 1 then (digitsAfter "CHAR").getD 0
+      else if (u.splitOn "BLOB(").length > 1 then (digitsAfter "BLOB(").getD 0
+      else 16
+    min (v / 4 + 1) 255
+
 /-- A column's default as a stored value: a row older than the column (ALTER TABLE ADD COLUMN) reads it through the column's affinity. -/
 def columnDefault (c : Column) : Value := Value.applyAff c.aff ((c.default.bind constDefault?).getD .null)
 
@@ -74,19 +95,23 @@ structure Table where
   pkCols : Array Nat := #[]
   pkColls : Array Collation := #[]
   pkDesc : Array Bool := #[]
-  /-- each column's name, affinity and collation, whether it is REAL, and its stored default (`columnDefault`), computed
-  once with `cols` (`Table.withCols` changes the columns) -/
+  /-- each column's name, affinity and collation, whether it is REAL, its stored default (`columnDefault`) and its width
+  estimate (`colSzEst`), computed once with `cols` (`Table.withCols` changes the columns) -/
   names : Array String := cols.map (·.name)
   affs : Array Aff := cols.map (·.aff)
   colls : Array Collation := cols.map (·.coll)
   reals : Array Bool := cols.map (·.aff == .real)
   defaults : Array Value := cols.map columnDefault
+  szEst : Array Nat := cols.map (colSzEst ·.type)
+  /-- each column is NOT NULL, or the INTEGER PRIMARY KEY -/
+  notNulls : Array Bool := cols.mapIdx fun i c => c.notNull || ipk == some i
   deriving Inhabited
 
 /-- The table with columns `cols`. -/
 def Table.withCols (t : Table) (cols : Array Column) : Table :=
   { t with cols, names := cols.map (·.name), affs := cols.map (·.aff), colls := cols.map (·.coll),
-           reals := cols.map (·.aff == .real), defaults := cols.map columnDefault }
+           reals := cols.map (·.aff == .real), defaults := cols.map columnDefault,
+           szEst := cols.map (colSzEst ·.type), notNulls := cols.mapIdx fun i c => c.notNull || t.ipk == some i }
 
 /-- The table column of each record field: the key columns, then the rest (a WITHOUT ROWID table; empty otherwise). -/
 def Table.layout (t : Table) : Array Nat :=
@@ -114,6 +139,12 @@ def Table.strictError (t : Table) (row : Array Value) : Option String :=
     if ok then none else
     some s!"cannot store {upperAscii v.typeName} value in {upperAscii c.type} column {t.name}.{c.name}"
 
+/-- sqlite's default aiRowLogEst for an index of `nKeyCol` key columns on `nRow` rows (build.c sqlite3DefaultRowEst). -/
+def defaultRowEst (nRow : Int) (nKeyCol : Nat) (unique : Bool) : Array Int :=
+  let a := #[33, 32, 30, 28, 26]
+  let r := (List.range (nKeyCol + 1)).toArray.map fun i => if i == 0 then max nRow 99 else a.getD (i - 1) 23
+  if unique then r.setIfInBounds nKeyCol 0 else r
+
 structure Index where
   name : String
   table : String
@@ -132,6 +163,8 @@ structure Index where
   /-- an expression index's terms (none: the column `cols[i]` itself) -/
   exprs : Array (Option Expr) := #[]
   temp : Bool := false
+  /-- sqlite's default row estimates (aiRowLogEst), computed once with the index -/
+  rowEst : Array Int := defaultRowEst 200 cols.size unique
   deriving Inhabited
 
 def Index.hasExprs (i : Index) : Bool := i.exprs.any (·.isSome)
