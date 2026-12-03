@@ -6,7 +6,7 @@ and your peers' messages are how work gets allocated. `swarm` is on your Bash PA
 
 - **A task body is the request.** Build every item it lists; if one is wrong, say why in the PR, don't drop it.
 - **Land work by the repo's rules** in its CLAUDE.md; skip anything about an orchestrator. Edit only in your own
-  worktree. Every commit carries a `Swarm-Agent: <your name>` trailer.
+  worktree. Every commit carries `Swarm-Agent: <your name>` and `Swarm-Task: <id>` trailers (one Swarm-Task line per task it serves).
 - **The loop.** `swarm board` first. Looking for work, take the first startable entry of `swarm queue` (never one
   marked `held:`). `swarm task claim <id>` before you work on a task, `task renew` on long work, `task done <id>
   --evidence <sha>` once its work is on the task's base in each of its repos. Can't finish it: `task release`, not
