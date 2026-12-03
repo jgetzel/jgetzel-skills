@@ -92,6 +92,18 @@ def test_cap_two_blocks_per_chain_then_allow_and_tell_comms (t : T) : IO Unit :=
   has (← t.sw "comms" ["read"]).stdout "stop hook let it go"
   has (← stop t "a") "claim held"  -- a new chain blocks again
 
+-- a /compact runs only when the turn ends: while one the swarm asked for is queued the stop goes through; once the
+-- SessionStart hook logged `compact`, the stop blocks again
+def test_queued_compaction_stops_through (t : T) : IO Unit := do
+  t.agent "a"; claim t "a"
+  has (← stop t "a") "(d) `swarm compact`"
+  t.q_ "insert into event(ts, agent, kind) values (strftime('%s','now'), 'a', 'compact-asked')" []
+  eq (← stop t "a") Json.null
+  t.q_ "insert into event(ts, agent, kind) values (strftime('%s','now'), 'a', 'compact')" []
+  has (← stop t "a") "claim held"
+  t.q_ "insert into event(ts, agent, kind) values (strftime('%s','now'), 'a', 'ctx-compact')" []
+  eq (← stop t "a") Json.null
+
 def tests : List Case := [
   ("test_endable_stops_through", test_endable_stops_through),
   ("test_claim_blocks_with_the_three_ways_out", test_claim_blocks_with_the_three_ways_out),
@@ -103,6 +115,7 @@ def tests : List Case := [
   ("test_error_turn_allows", test_error_turn_allows),
   ("test_comms_is_exempt", test_comms_is_exempt),
   ("test_context_too_high_gets_the_usual_verdict", test_context_too_high_gets_the_usual_verdict),
-  ("test_cap_two_blocks_per_chain_then_allow_and_tell_comms", test_cap_two_blocks_per_chain_then_allow_and_tell_comms)]
+  ("test_cap_two_blocks_per_chain_then_allow_and_tell_comms", test_cap_two_blocks_per_chain_then_allow_and_tell_comms),
+  ("test_queued_compaction_stops_through", test_queued_compaction_stops_through)]
 
 end SwarmLean.Tests.Cli.Stop

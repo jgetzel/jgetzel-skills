@@ -110,6 +110,13 @@ def compacting (evs : List Event) (n : String) (last t : Int) : Bool :=
     t - a.ts.getD 0 < COMPACT_HOLD &&
       !mine.any (fun e => e.id > a.id && (e.kind == some "ctx-continue" || (e.kind == some "compact" && e.ts.getD 0 < last)))
 
+/-- A compaction the swarm asked of `n` (`compact-asked`, `ctx-compact`) has not run yet: no `compact` event (the
+SessionStart hook's) since. Claude Code runs a typed /compact only when the turn ends. -/
+def pending (evs : List Event) (n : String) : Bool :=
+  let mine := evs.filter (·.agent == some n)
+  let last (p : Event → Bool) : Nat := (mine.filter p).foldl (fun m e => max m e.id) 0
+  last (fun e => e.kind == some "compact-asked" || e.kind == some "ctx-compact") > last (·.kind == some "compact")
+
 /-- The nudge at the first threshold; `force`: say watchd compacts at the second. -/
 def nudgeText (k cAt : Int) (task : Option Int) (force : Bool) : String :=
   let id := match task with | some i => toString i | none => "<id>"
