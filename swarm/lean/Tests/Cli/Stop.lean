@@ -104,6 +104,15 @@ def test_queued_compaction_stops_through (t : T) : IO Unit := do
   t.q_ "insert into event(ts, agent, kind) values (strftime('%s','now'), 'a', 'ctx-compact')" []
   eq (← stop t "a") Json.null
 
+-- the hold runs 5 minutes from the first stop it let through, not from the request: then the stop blocks again
+def test_queued_compaction_hold_expires (t : T) : IO Unit := do
+  t.agent "a"; claim t "a"
+  t.q_ "insert into event(ts, agent, kind) values (strftime('%s','now') - 900, 'a', 'compact-asked')" []
+  eq (← stop t "a") Json.null
+  eq (← t.q "select 1 x from event where kind='compact-stop'").size 1
+  t.q_ "update event set ts = strftime('%s','now') - 400 where kind='compact-stop'" []
+  has (← stop t "a") "claim held"
+
 def tests : List Case := [
   ("test_endable_stops_through", test_endable_stops_through),
   ("test_claim_blocks_with_the_three_ways_out", test_claim_blocks_with_the_three_ways_out),
@@ -116,6 +125,7 @@ def tests : List Case := [
   ("test_comms_is_exempt", test_comms_is_exempt),
   ("test_context_too_high_gets_the_usual_verdict", test_context_too_high_gets_the_usual_verdict),
   ("test_cap_two_blocks_per_chain_then_allow_and_tell_comms", test_cap_two_blocks_per_chain_then_allow_and_tell_comms),
-  ("test_queued_compaction_stops_through", test_queued_compaction_stops_through)]
+  ("test_queued_compaction_stops_through", test_queued_compaction_stops_through),
+  ("test_queued_compaction_hold_expires", test_queued_compaction_hold_expires)]
 
 end SwarmLean.Tests.Cli.Stop
