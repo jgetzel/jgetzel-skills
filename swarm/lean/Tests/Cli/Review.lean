@@ -15,9 +15,14 @@ def col (t : T) (id : Nat) (c : String) : IO Json := return (← t.q1 s!"select 
 /-- A reviewer `n` holds review task `id`, as watchd's reviewer pass staffs it. -/
 def staff (t : T) (id : Nat) (n : String) : IO Unit := t.sw_ "comms" ["spawn", n, "--task", toString id, "--role", "reviewer"]
 
-def on (t : T) (extra : List (String × Json) := []) : IO Unit := do
+def cfg (t : T) (extra : List (String × Json) := []) : IO Unit := do
   IO.FS.createDirAll (t.repo ++ "/.claude")
   put (t.repo ++ "/.claude/swarm.json") (Json.mkObj [("review", Json.mkObj ([("code", toJson true), ("proposals", toJson true)] ++ extra))]).compress
+
+/-- Review on in the repo, and one reviewer for the swarm. -/
+def on (t : T) (extra : List (String × Json) := []) : IO Unit := do
+  cfg t extra
+  t.sw_ "comms" ["limits", "--reviewers", "1"]
 
 /-- comms is the communicator; a holds task 1, claimed. -/
 def setup (t : T) : IO Unit := do
@@ -33,6 +38,55 @@ def test_review_off_done_as_before (t : T) : IO Unit := do
   has (← t.sw "a" ["task", "done", "1", "--evidence", sha]).stdout "done #1"
   eq (← state t 1) "completed"
   eq ((← t.q1 "select count(*) n from task where review_of is not null").f "n") 0
+
+def test_no_reviewers_done_as_before (t : T) : IO Unit := do
+  setup t; cfg t
+  t.sw_ "a" ["task", "done", "1", "--evidence", ← rev t t.repo]
+  eq (← state t 1) "completed"
+  eq ((← t.q1 "select count(*) n from task where review_of is not null").f "n") 0
+
+def test_lander_done_files_a_review (t : T) : IO Unit := do
+  setup t; on t
+  let sha ← rev t t.repo
+  t.sw_ "b" ["role", "lander for premerge"]
+  t.sw_ "a" ["task", "land", "1", "--sha", sha]
+  has (← t.sw "b" ["task", "done", "1", "--evidence", sha]).stdout "fresh reviewer checks it (#2, round 1)"
+  eq (← state t 1) "in_review"; eq (← col t 2 "review_of") "1"
+  -- the communicator's done still closes it, and cancels the review
+  t.sw_ "comms" ["task", "done", "1", "--evidence", sha]
+  eq (← state t 1) "completed"; eq (← state t 2) "cancelled"
+
+def test_request_kept_for_older_tasks (t : T) : IO Unit := do
+  setup t; on t
+  t.q_ "update task set spec=null where id=1"
+  let sha ← rev t t.repo
+  t.sw_ "a" ["task", "done", "1", "--evidence", sha]
+  eq (← col t 1 "spec") "Done when:\n- it is fixed"
+  staff t 2 "r"
+  t.sw_ "r" ["task", "verdict", "1", "changes", "--why", "y.lean:9 is wrong"] { hc := some "hc1" }
+  t.sw_ "b" ["task", "claim", "1"]
+  t.sw_ "b" ["task", "done", "1", "--evidence", sha]
+  eq ((((← col t 3 "body").getStr?.toOption.getD "").splitOn "y.lean:9").length) 1
+
+def test_lost_reviewer_reserved_again (t : T) : IO Unit := do
+  setup t; on t
+  t.sw_ "a" ["task", "done", "1", "--evidence", ← rev t t.repo]
+  staff t 2 "r"
+  t.sw_ "r" ["task", "release", "2"] { hc := some "hc1" }
+  eq (← state t 2) "ready"; eq (← col t 2 "owner") Json.null
+  t.sw_ "comms" ["limits", "--reviewers", "0"]
+  t.tick
+  eq (← col t 2 "owner") "reviewer"
+
+def test_pass_frees_dependants (t : T) : IO Unit := do
+  setup t; on t
+  t.sw_ "comms" ["task", "add", "next", "--after", "1"]
+  let sha ← rev t t.repo
+  t.sw_ "a" ["task", "done", "1", "--evidence", sha]
+  hasnt (← t.sw "comms" ["queue"]).stdout "#2 startable"
+  staff t 3 "r"
+  t.sw_ "r" ["task", "verdict", "1", "pass"] { hc := some "hc1" }
+  has (← t.sw "comms" ["queue"]).stdout "#2 startable"
 
 def test_done_files_a_review (t : T) : IO Unit := do
   setup t; on t
@@ -112,10 +166,11 @@ def test_cap_goes_to_comms (t : T) : IO Unit := do
   let sha ← rev t t.repo
   t.sw_ "a" ["task", "done", "1", "--evidence", sha]
   staff t 2 "r"
-  t.sw_ "r" ["task", "verdict", "1", "changes", "--why", "no"] { hc := some "hc1" }
-  t.sw_ "b" ["task", "claim", "1"]
-  has (← t.sw "b" ["task", "done", "1", "--evidence", sha]).stdout "the communicator decides now"
+  -- the cap's round: straight to the communicator, no further implementation round
+  has (← t.sw "r" ["task", "verdict", "1", "changes", "--why", "z.lean:1 no"] { hc := some "hc1" }).stdout "In Review for the communicator"
   eq (← state t 1) "in_review"; eq (← col t 1 "lander") "comms"
+  has ((← col t 1 "body").getStr?.toOption.getD "") "z.lean:1 no"
+  eq (← state t 2) "completed"
   eq ((← t.q1 "select count(*) n from task where review_of is not null").f "n") 1
   has ((← t.q1 "select body from msg where dest='comms' order by id desc").f "body").compress "#2"
   t.sw_ "comms" ["task", "done", "1", "--evidence", sha]
@@ -176,6 +231,11 @@ def test_watchd_files_and_staffs (t : T) : IO Unit := do
 def tests : List Case := [
   ("test_review_off_done_as_before", test_review_off_done_as_before),
   ("test_done_files_a_review", test_done_files_a_review),
+  ("test_no_reviewers_done_as_before", test_no_reviewers_done_as_before),
+  ("test_lander_done_files_a_review", test_lander_done_files_a_review),
+  ("test_request_kept_for_older_tasks", test_request_kept_for_older_tasks),
+  ("test_lost_reviewer_reserved_again", test_lost_reviewer_reserved_again),
+  ("test_pass_frees_dependants", test_pass_frees_dependants),
   ("test_mechanical_skips_review", test_mechanical_skips_review),
   ("test_pass", test_pass),
   ("test_changes_requeue_then_new_round", test_changes_requeue_then_new_round),

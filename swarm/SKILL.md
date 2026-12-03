@@ -196,12 +196,12 @@ with subagents.
   reason appended to its body, the former owner and you told. An In Review task with neither for 2 h is told to you once.
 - **Fresh review.** A repo opts in with `.claude/swarm.json` `{"review": {"code": true, "proposals": true}}`, and the
   swarm staffs it with `swarm limits --reviewers N` (0 by default: nothing is reviewed; your or the user's word only).
-  Then `task done` puts a task In Review at its sha and files a review task reserved for a fresh reviewer (Opus;
+  Then `task done` (its owner's, or a lander's after `task land`; not yours or the user's) puts a task In Review at its sha and files a review task reserved for a fresh reviewer (Opus;
   `model`, or `model_if_same` when the implementer ran on it), which watchd spawns beside the auto-spawn number. The
   reviewer gets the request as filed, CLAUDE.md, the code, the board, `swarm task measure N` and the web, never an
   earlier round, and closes it: `swarm task verdict N pass`, or `changes --why "<blocking items>"` (Ready at the front
-  of the queue, High, the items appended to the body). After `cap` (3) rounds of changes it is yours, In Review with
-  you as its lander: `task done` or `task unland`. `proposals` files a fresh review per batch of Proposed tasks
+  of the queue, High, the items appended to the body). The `cap`th (3rd) round of changes makes it yours, In Review
+  with you as its lander: `task done` or `task unland`. `proposals` files a fresh review per batch of Proposed tasks
   filed since reviewers were first on: `ready`, `rewrite --body-file`, `fold --into M`, `reject`. You and the user
   can give any verdict yourselves, and your `task done` or `unland` cancels an open review. Other settings: `rounds`
   (`fresh`, or `checklist`: a later round gets the earlier items), `generality` (`tree`, or `diff`: only what the task
