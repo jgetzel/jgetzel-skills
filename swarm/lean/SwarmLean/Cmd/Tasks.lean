@@ -4,6 +4,7 @@ import SwarmLean.Db.Queue
 import SwarmLean.Db.Reuse
 import SwarmLean.Lib.Bases
 import SwarmLean.Lib.Machine
+import SwarmLean.Lib.Measure
 import SwarmLean.Lib.Msgs
 import SwarmLean.Db.Notes
 import SwarmLean.Lib.Workspaces
@@ -43,6 +44,7 @@ def taskSpec : Spec :=
     .mk "renew" helpTaskRenew [idArg] [leaseOpt] [] [] none,
     .mk "show" helpTaskShow [idArg] [flag "--json"] [] [] none,
     .mk "done" helpTaskDone [idArg] [{ opt "--evidence" with minCount := 1 }, { opt "--children" with choices := CHILDREN }] [] [] none,
+    .mk "measure" helpTaskMeasure [idArg] [flag "--json"] [] [] none,
     .mk "land" helpTaskLand [idArg] [{ opt "--sha" with minCount := 1 }, opt "--lander"] [] [] none,
     .mk "unland" helpTaskUnland [idArg] [{ opt "--why" with minCount := 1 }] [] [] none,
     .mk "block" helpTaskBlock [idArg, { name := "question" }] [] [] [] none,
@@ -287,6 +289,15 @@ def task (a : Parsed) : m UInt32 := do
           if k * 1000 < below && n > 0 then
             out s!"context ~{k}k: go idle. Once your work lands watchd offers you related startable tasks, if any; else it ends you."
           else out s!"context ~{k}k: go idle. watchd ends you once your work lands; a fresh agent takes new work."
+  | "measure" =>
+    let db ← Store.run (TaskTxn.showTxn id)
+    let some r := db.find id | die s!"no task #{d id}"
+    let cwd ← Env.cwd
+    let (repo, base) ← match (← Swarms.taskRepos r.id).head? with
+      | some (p, _) => pure (some p, ← Bases.forTask r p)
+      | none => pure (some cwd, ← Bases.baseFor r.base (some cwd))
+    let rep ← Measure.measure r repo base (← Clock.now)
+    out (if a.flag "json" then (Measure.json rep).compress else Measure.text rep)
   | "land" =>
     let given := (a.str "sha").getD ""
     let sha ← match (words given).head? with
