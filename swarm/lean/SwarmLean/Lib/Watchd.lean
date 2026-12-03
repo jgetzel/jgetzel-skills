@@ -2,6 +2,7 @@ import SwarmLean.Lib.Lifecycle
 import SwarmLean.Lib.Run
 import SwarmLean.Lib.Cost
 import SwarmLean.Lib.Spawn
+import SwarmLean.Lib.Review
 import SwarmModel.Decide
 
 /-! watchd.lua's passes: reap (keeps), the worktree sweep, the lifecycle (fate's verdicts acted on, digests,
@@ -833,7 +834,10 @@ def autoSpawn (t : Int) (comms : String) (opts : Opts) (offered : List Int := []
   let (_, mn, mx) := limits db envComms
   let some mn := mn | return none
   if let some h := opts.commsHold then return some ("auto-spawn holding: " ++ h)
-  let mut members := ((Agents.live db).filter (·.name != comms)).length
+  -- reviewers are staffed beside the auto-spawn number (`limits --reviewers`)
+  let revs ← Store.view [{ table := .task, cond := .notNull "review_of" }] fun db =>
+    (db.tasks.filter (·.status = .inProgress)).filterMap (·.owner)
+  let mut members := ((Agents.live db).filter fun a => a.name != comms && !revs.contains a.name).length
   let pre := if comms.endsWith "comms" then String.ofList (comms.toList.take (comms.length - 5)) else comms ++ "-"
   let mut top := (db.agents.filterMap (numbered pre ·.name)).foldl max 0
   -- "until,delay,name" after a failed launch
@@ -972,6 +976,7 @@ def lifecycleSels : List Sel :=
 ones related tasks (board #186), staffs the startable tasks not under an offer (watchd.lifecycle). -/
 def lifecycle (t : Int) (comms : String) (terms : Option (List Term)) (opts : Opts) (run : List Act → m Unit) :
     m Unit := do
+  Store.run (Txn.update [{ table := .task, cond := .notNull "review_of" }] [] fun db => (Review.rereserve db, ()))
   let all ← Workspaces.worktrees
   let every ← Workspaces.every
   let main ← Workspaces.main none
@@ -1012,6 +1017,9 @@ def lifecycle (t : Int) (comms : String) (terms : Option (List Term)) (opts : Op
     Store.view [Sels.live, Sels.all .task, { table := .event, cond := .eq "kind" (.text "digest") }] (Reuse.offered · t)
   let held ← if !pool.isEmpty then autoSpawn t comms opts offered else pure none
   Store.run (Txn.update [Sels.metas ["spawn_held"]] [] fun db => (heldStep t held db, ()))
+  -- fresh review: proposal reviews filed, then a reviewer for each review task waiting, up to `limits --reviewers`
+  if let some s ← env "SWARM" then discard <| Review.proposalPass s t
+  discard <| Review.spawnPass comms (← mineOf) opts.minFreeGib t
 
 -- ---------- machine ----------
 

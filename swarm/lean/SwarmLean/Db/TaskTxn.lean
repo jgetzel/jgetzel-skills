@@ -1,4 +1,5 @@
 import SwarmLean.Db.Queue
+import SwarmLean.Db.Review
 import SwarmLean.Db.Notes
 import SwarmLean.Db.Sels
 
@@ -77,7 +78,7 @@ def agents (ns : List (Option String)) : List Sel :=
 /-- `task add`: its deps, the creator's held tasks, the places (a new task goes to the end of Ready, or of Proposed for
 an agent: the communicator knob says who is in charge) and the next task id. -/
 def add (c : Ctx) (a : AddArgs) : Txn (Except String Nat) :=
-  Txn.update ([tasks a.deps, Sels.owned c.me, queuedSel, Sels.metas ["comms"]] ++ (if a.parent.isSome then [allTasks] else [])) [.task] (Tasks.add c a)
+  Txn.update ([tasks a.deps, Sels.owned c.me, queuedSel, Sels.metas ["comms"]] ++ (if a.parent.isSome then [allTasks] else [])) [.task] (Review.add c a)
 
 /-- The claim of task `id` on its slice: the task's row by a guarded update, then the rest with the
 held notes taken (`Notes.takeHeld`). -/
@@ -141,7 +142,13 @@ def release (c : Ctx) (id : Int) (af : Option (List Int)) : Txn (Except String (
 
 /-- `task edit` (and `label`): the task and its owner's row. -/
 def edit (c : Ctx) (id : Int) (a : EditArgs) : Txn (Except String (List String × Status)) :=
-  onTask id [.msg] (fun r => pure (agents [r.owner])) (Tasks.edit c id a)
+  onTask id [.msg] (fun r => pure (agents [r.owner] ++ [Sels.metas ["comms"]])) fun db =>
+    -- a body replaced before work starts, or by those in charge, is the request (column spec); an owner's is not
+    let ask := (db.find id).any fun r => r.status.preStart || inCharge db c.comms c.me
+    match Tasks.edit c id a db with
+    | (db', .ok x) =>
+      if ask && (a.body.isSome || a.bodyFile.isSome) then (db'.set id fun t => { t with spec := t.body }, .ok x) else (db', .ok x)
+    | r => r
 
 /-- `task drop`, its place gone: the task, the original it duplicates, the communicator, the agent's role, the waiters
 and the places. -/
@@ -195,6 +202,32 @@ def ready (c : Ctx) (id : Int) : Txn (Except String Unit) :=
 /-- `task assign`. -/
 def assign (c : Ctx) (id : Int) (who : Option String) : Txn (Except String Unit) :=
   Txn.update (moveSels id) [] (Queue.assign c id who)
+
+/-- `task done` of a task under code review: every task (the round count, the places, the sub-issues), the communicator and
+the live agents. -/
+def submit (c : Ctx) (cap : Nat) (id : Int) (sha title body model : String) : Txn (Except String Review.Submitted) :=
+  Txn.update [allTasks, Sels.metas ["comms"], Sels.live] [.task, .msg] fun db =>
+    match Review.submit c cap id sha title body model db with
+    | (db', .ok s) =>
+      match Queue.closeKids c db db' id with
+      | (_, .error e) => (db, .error e)
+      | (db', _) => (db', .ok s)
+    | r => r
+
+/-- `task verdict`: every task, the communicator and the live agents (of any swarm: a target's former owner). -/
+def verdict (c : Ctx) (cap : Nat) (id : Int) (v : Review.Verdict) : Txn (Except String String) :=
+  Txn.update [allTasks, Sels.metas ["comms"], { table := .agent, cond := .null "ended", inScope := false }] [.msg]
+    (Review.verdict c cap id v)
+
+/-- Why `c.me` may not close task `id` itself: a review of it is open (`Review.underReview`). -/
+def underReview (c : Ctx) (id : Int) : Txn (Option String) := do
+  let s ← Txn.slice [allTasks, Sels.metas ["comms"]]
+  return Review.underReview c s id
+
+/-- The open reviews of task `id` cancelled, after those in charge closed or gave it back. -/
+def cancelReviews (c : Ctx) (id : Int) : Txn Unit :=
+  Txn.update [allTasks, { table := .agent, cond := .null "ended", inScope := false }] [.msg] fun db =>
+    if (Review.openOf db id).isEmpty then (db, ()) else (Review.cancelOpen c.now c.me id db, ())
 
 /-- `rules set`: the communicator and the rules. -/
 def setRules (c : Ctx) (text : String) : Txn (Except String Unit) :=

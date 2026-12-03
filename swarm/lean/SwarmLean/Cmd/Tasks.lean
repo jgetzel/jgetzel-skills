@@ -4,12 +4,14 @@ import SwarmLean.Db.Queue
 import SwarmLean.Db.Reuse
 import SwarmLean.Lib.Bases
 import SwarmLean.Lib.Machine
+import SwarmLean.Lib.Measure
 import SwarmLean.Lib.Msgs
 import SwarmLean.Db.Notes
 import SwarmLean.Lib.Workspaces
 import SwarmLean.Db.TaskTxn
 import SwarmLean.Lib.Events
 import SwarmLean.Lib.Json
+import SwarmLean.Lib.Review
 
 /-! `swarm task …`, `swarm board` and `swarm rules` (tasks.lua's cmd_task, cmd_board, cmd_rules). -/
 
@@ -42,6 +44,7 @@ def taskSpec : Spec :=
     .mk "renew" helpTaskRenew [idArg] [leaseOpt] [] [] none,
     .mk "show" helpTaskShow [idArg] [flag "--json"] [] [] none,
     .mk "done" helpTaskDone [idArg] [{ opt "--evidence" with minCount := 1 }, { opt "--children" with choices := CHILDREN }] [] [] none,
+    .mk "measure" helpTaskMeasure [idArg] [flag "--json"] [] [] none,
     .mk "land" helpTaskLand [idArg] [{ opt "--sha" with minCount := 1 }, opt "--lander"] [] [] none,
     .mk "unland" helpTaskUnland [idArg] [{ opt "--why" with minCount := 1 }] [] [] none,
     .mk "block" helpTaskBlock [idArg, { name := "question" }] [] [] [] none,
@@ -55,6 +58,7 @@ def taskSpec : Spec :=
     .mk "drop" helpTaskDrop [idArg] [opt "--duplicate-of" none (some int), opt "--note", { opt "--children" with choices := CHILDREN }] [] [] none,
     .mk "backlog" helpTaskBacklog [idArg] [{ opt "--note" with minCount := 1 }] [] [] none,
     .mk "ready" helpTaskReady [idArg] [] [] [] none,
+    .mk "verdict" helpTaskVerdict [idArg, { name := "verdict" }] [opt "--why", opt "--into" none (some int), opt "--body-file"] [] [] none,
     .mk "assign" helpTaskAssign [idArg, { name := "who", minArgs := 0 }] [flag "--none"] [] [] none,
     -- the old verbs, out of the help: each fails naming its replacement (agents may still have the old SKILL.md)
     .mk "hold" helpTaskHold [idArg] [opt "--why"] [] [] none,
@@ -241,11 +245,40 @@ def task (a : Parsed) : m UInt32 := do
   | "done" =>
     let ev := (a.str "evidence").getD ""
     let r0 ← Store.view [TaskTxn.task id] (·.find id)
+    let cfg ← Review.cfgFor id
+    let rdb ← Store.view [TaskTxn.allTasks, Sels.live, Sels.metas (["comms"] ++ Review.KEYS)] _root_.id
+    if let some r := (rdb.find id).filter (Review.applies cfg rdb c.comms c.me) then
+      -- under code review: In Review at the evidence's commit, and a task for a fresh reviewer
+      let sha ← match (words ev).head? with
+        | some w => pure ((← Git.git ["rev-parse", "--verify", "-q", "--end-of-options", w ++ "^{commit}"] (some (← Env.cwd))).map strip)
+        | none => pure none
+      let onBase ← evidenceOnBase ev r
+      let some sha := sha.filter (fun _ => onBase)
+        | die s!"--evidence {ev}: not a commit on #{d id}'s base; land it first, then give the sha it landed as"
+      let db ← Store.view [TaskTxn.allTasks] _root_.id
+      let k := Review.round db id
+      let repos ← Swarms.taskRepos id
+      let base ← match repos.head? with
+        | some (repo, _) => Bases.forTask r repo
+        | none => Bases.baseFor r.base (some (← Env.cwd))
+      let body ← Review.codeBody db cfg r k sha base
+      let impl ← Store.view [Sels.agent c.me] fun db => (db.agent c.me).bind (·.model)
+      let title := s!"Review #{d id}: {r.title.getD ""}"
+      match ← step (TaskTxn.submit { c with onBase, children := a.str "children" } cfg.cap id sha title body (Review.modelFor cfg impl)) with
+      | .review rid k =>
+        Swarms.addTaskRepos rid (← repos.mapM fun (p, b) => do return (p, b, some (← Bases.default (some p))))
+        out s!"#{d id} In Review at {String.ofList (sha.toList.take 12)}: a fresh reviewer checks it (#{d rid}, round {k}). It is no longer yours: go idle. If the review asks for changes, the task comes back Ready at the front of the queue with the blocking items in its body."
+      | .cap rs =>
+        out s!"#{d id} In Review at {String.ofList (sha.toList.take 12)}: {rs.length} reviews asked for changes ({idsText rs}), so the communicator decides now. Go idle."
+      return 0
+    if let some e ← Store.run (TaskTxn.underReview c id) then die e
     let onBase ← match r0 with
       | some r => if r.status = .inReview then evidenceOnBase ev r else pure false
       | none => pure false
     match ← step (TaskTxn.done { c with onBase, children := a.str "children" } id ev) with
-    | .landed o => out s!"done #{d id}: landed{match py o with | some o => ", handed over by " ++ o | none => ""}"
+    | .landed o =>
+      Store.run (TaskTxn.cancelReviews c id)
+      out s!"done #{d id}: landed{match py o with | some o => ", handed over by " ++ o | none => ""}"
     | .red => out s!"#{d id} released: your fix is recorded, the task is in Backlog until a green run closes it (a newer red run moves it back to Ready). Go idle."
     | .done k stay n =>
       out s!"done #{d id}"
@@ -257,6 +290,15 @@ def task (a : Parsed) : m UInt32 := do
           if k * 1000 < below && n > 0 then
             out s!"context ~{k}k: go idle. Once your work lands watchd offers you related startable tasks, if any; else it ends you."
           else out s!"context ~{k}k: go idle. watchd ends you once your work lands; a fresh agent takes new work."
+  | "measure" =>
+    let db ← Store.run (TaskTxn.showTxn id)
+    let some r := db.find id | die s!"no task #{d id}"
+    let cwd ← Env.cwd
+    let (repo, base) ← match (← Swarms.taskRepos r.id).head? with
+      | some (p, _) => pure (some p, ← Bases.forTask r p)
+      | none => pure (some cwd, ← Bases.baseFor r.base (some cwd))
+    let rep ← Measure.measure r repo base (← Clock.now)
+    out (if a.flag "json" then (Measure.json rep).compress else Measure.text rep)
   | "land" =>
     let given := (a.str "sha").getD ""
     let sha ← match (words given).head? with
@@ -268,7 +310,9 @@ def task (a : Parsed) : m UInt32 := do
     if let some r ← Store.view [TaskTxn.task id] (·.find id) then out (← landingLine r)
     out s!"it is no longer yours: take the next task or go idle. Its lander closes it: `swarm task done {d id} --evidence <sha on its base>`, or `swarm task unland {d id} --why \"…\"`."
   | "unland" =>
+    if let some e ← Store.run (TaskTxn.underReview c id) then die e
     let u ← step (TaskTxn.unland c id ((a.str "why").getD ""))
+    Store.run (TaskTxn.cancelReviews c id)
     out s!"unlanded #{d id}: Ready again, priority {u.priority.name}{match py u.owner with | some o => ", " ++ o ++ " and the communicator told" | none => ""}"
   | "block" =>
     let away ← step (TaskTxn.block c id (clean ((a.str "question").getD "")))
@@ -317,6 +361,23 @@ def task (a : Parsed) : m UInt32 := do
     if a.flag "none" == who.isSome then die "usage: swarm task assign <id> <who>, or swarm task assign <id> --none"
     step (TaskTxn.assign c id who)
     out s!"#{d id} assignee: {who.getD "none"}"
+  | "verdict" =>
+    let why := ((a.str "why").map clean).getD ""
+    let v ← match (a.str "verdict").getD "" with
+      | "pass" => pure Review.Verdict.pass
+      | "changes" => pure (.changes why)
+      | "ready" => pure .ready
+      | "rewrite" => match a.str "body_file" with
+        | some p => match ← Fs.read p with
+          | some t => pure (.rewrite (clean t) why)
+          | none => die s!"can't read {p}"
+        | none => die "rewrite needs --body-file: the task's more general form"
+      | "fold" => match a.int "into" with
+        | some n => pure (.fold n why)
+        | none => die "fold needs --into <task>: the open task it belongs to"
+      | "reject" => pure (.reject why)
+      | w => die s!"unknown verdict '{w}': pass or changes (code review); ready, rewrite, fold or reject (proposal review)"
+    out (← step (TaskTxn.verdict c (← Review.cfgFor id).cap id v))
   | "hold" => die s!"`task hold` is gone: `swarm task backlog {d id} --note \"…\"` moves a task to Backlog"
   | "unhold" => die s!"`task unhold` is gone: `swarm task ready {d id}` moves a Backlog task to Ready"
   | act => die s!"unknown task action {act}"
@@ -347,7 +408,10 @@ def board (a : Parsed) : m UInt32 := do
     if r.status = .needsInput then
       pure s!"#{d r.id} needs input from {who}: {cont (r.question.getD "None")}  {cont (r.title.getD "")}{pr}{prog}"
     else if r.status = .inReview then
-      pure s!"{← landingLine r}  {cont (r.title.getD "")}{pr}{prog}"
+      let rv := match (Review.openOf db r.id).head? with
+        | some t => s!"  [review #{d t.id}{match py t.owner with | some o => " by " ++ o | none => ", waiting for a reviewer"}]"
+        | none => ""
+      pure s!"{← landingLine r}  {cont (r.title.getD "")}{pr}{prog}{rv}"
     else
       let lease := if r.status = .inProgress && r.owner != some Agents.HUMAN then
         let left := r.lease_until.getD 0 - now
