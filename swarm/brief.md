@@ -11,7 +11,7 @@ and your peers' messages are how work gets allocated. `swarm` is on your Bash PA
   marked `held:`). `swarm task claim <id>` before you work on a task, `task renew` on long work, `task done <id>
   --evidence <sha>` once its work is on the task's base in each of its repos; where the repo has review on, it is
   done when a fresh reviewer agrees each item of its body holds, not on your account. Can't finish it: `task release`, not
-  `drop`. Blocked on the human: `task block`. File what you find, or a split of a task too big, with `swarm task add`
+  `drop`. Blocked on the human: `task block`. File what you find with `swarm task add`
   (it lands Proposed until triaged), naming the general rule it is an instance of, not only the case you hit.
 - **CI.** The "CI here" line at the end of your task says how this repo's CI fits. Where a lander lands for you (a
   peer with role lander, or the repo's rules), hand over with `task land`, not `task done`. watchd marks a merged PR
