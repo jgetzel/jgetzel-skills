@@ -110,6 +110,25 @@ def compacting (evs : List Event) (n : String) (last t : Int) : Bool :=
     t - a.ts.getD 0 < COMPACT_HOLD &&
       !mine.any (fun e => e.id > a.id && (e.kind == some "ctx-continue" || (e.kind == some "compact" && e.ts.getD 0 < last)))
 
+/-- How long after the first stop a pending compaction let through it lets stops through. -/
+def PENDING_HOLD : Int := 300
+
+/-- The id of the last compaction the swarm asked of `n` (`compact-asked`, `ctx-compact`) when it has not run yet: no
+`compact` event (the SessionStart hook's) since. Claude Code runs a typed /compact only when the turn ends. -/
+def pendingAsk (evs : List Event) (n : String) : Option Nat :=
+  let mine := evs.filter (·.agent == some n)
+  let last (p : Event → Bool) : Nat := (mine.filter p).foldl (fun m e => max m e.id) 0
+  let a := last fun e => e.kind == some "compact-asked" || e.kind == some "ctx-compact"
+  if a > last (·.kind == some "compact") then some a else none
+
+/-- The stop hook on `n`'s pending compaction at `t`: none, there is none or PENDING_HOLD has passed since the first
+stop it let through (its `compact-stop`); some true, this is that first stop; some false, a later one in the hold. -/
+def stopPending (evs : List Event) (n : String) (t : Int) : Option Bool := do
+  let a ← pendingAsk evs n
+  match (evs.filter fun e => e.agent == some n && e.kind == some "compact-stop" && e.id > a).head? with
+  | none => some true
+  | some s => if t - s.ts.getD 0 < PENDING_HOLD then some false else none
+
 /-- The nudge at the first threshold; `force`: say watchd compacts at the second. -/
 def nudgeText (k cAt : Int) (task : Option Int) (force : Bool) : String :=
   let id := match task with | some i => toString i | none => "<id>"
