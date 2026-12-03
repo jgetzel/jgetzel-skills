@@ -8,6 +8,7 @@ import SwarmLean.Lib.Workspaces
 import SwarmLean.Lib.Machine
 import SwarmLean.Sys
 import SwarmLean.Db.Sels
+import SwarmLean.Db.Compact
 
 /-! `swarm hook <event>` (hook.lua's hook): the hook payload's JSON on stdin, the hook's JSON answer on stdout. -/
 
@@ -186,6 +187,9 @@ def stopBlock (name : String) (p : Json) : m (Option String) := do
   if isC then return none
   if ← errorTurn (str? p "transcript_path") then return none
   let some row := row | return none
+  let evs ← Store.view [Sels.lastEv name "compact-asked", Sels.lastEv name "ctx-compact", Sels.lastEv name "compact"]
+    (·.events)
+  if Compact.pending evs name then return none
   let (db, f) ← Lifecycle.readsOf name
   let rs ← Lifecycle.endableReasons db row f
   let bg := match p.getObjVal? "background_tasks" with
@@ -201,7 +205,7 @@ def stopBlock (name : String) (p : Json) : m (Option String) := do
   let capped ← Store.run (capTxn name key active envComms t)
   if capped then return none
   let head := "You are not endable: " ++ "\n".intercalate (rs.map (·.text))
-  return some (head ++ "\n\nEnd this by changing state, not by arguing: (a) finish and land (`swarm task done`); (b) drop: `swarm task release <id>` and commit, ignore or delete what is listed (pushing the branch counts as handing off commits); (c) declare the wait: `swarm task block <id> \"<question>\"` or `swarm stay \"<what>\" --until <cond>`.")
+  return some (head ++ "\n\nEnd this by changing state, not by arguing: (a) finish and land (`swarm task done`); (b) drop: `swarm task release <id>` and commit, ignore or delete what is listed (pushing the branch counts as handing off commits); (c) declare the wait: `swarm task block <id> \"<question>\"` or `swarm stay \"<what>\" --until <cond>`; (d) `swarm compact`: a queued compaction lets this stop through.")
 
 /-- What a compacted agent other than the communicator is told as its compaction ends (SessionStart, source compact). -/
 def POST_COMPACT : String :=
