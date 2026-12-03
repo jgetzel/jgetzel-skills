@@ -19,7 +19,7 @@ create table if not exists task(id integer primary key autoincrement, title text
   effort text, created_at int, first_claimed_at int, done_at int, dropped_at int, pr int, merged_at int,
   ci_conclusion text, ci_green_at int, claim_ctx int, done_ctx int, answer text, base text, stop_to text, stop_msg int,
   priority int default 3, qpos int, hold text, labels text, parents text, land_sha text, lander text, landing_at int,
-  dup_of int, parent int);
+  dup_of int, parent int, review_of text, spec text);
 create table if not exists lock(repo text not null default '', path text not null, agent text, reason text, since int,
   lease_until int, seen int default 0, primary key(repo, path));
 create table if not exists conflict(a text, b text, path text, since int, primary key(a,b,path));
@@ -51,7 +51,7 @@ db is at the current version; a db made before the version existed reads 0 and i
 Bump it, with an entry in `dbMigrations`, whenever `WF` or the schema changes: an older binary then refuses to write
 (`Real.checkWritable`), so the "only our code writes" assumption under `wf_reach` (sw-global-proofs.md §3.7) holds across
 binaries built at different commits. -/
-def DB_VERSION : Nat := 4
+def DB_VERSION : Nat := 5
 
 /-- Version 2 (Linear's states): the task states renamed (open → ready, claimed → in_progress, blocked → needs_input,
 landing → in_review, done → completed, dropped → cancelled); a held open task, and with a swarm's queue-only on an
@@ -102,10 +102,16 @@ statement: the column is text and every state is a value of it, but a binary fro
 no state, so it must refuse the db (`Real.checkWritable`) once a newer binary has connected. -/
 def migrateV4 : List String := []
 
+/-- Version 5 (review): a review task's targets (column review_of) and a task's request as filed (column spec). Like
+version 3's column, these are added by this migration alone: version 2's rebuild leaves them out. -/
+def migrateV5 : List String := [
+  "alter table task add column review_of text",
+  "alter table task add column spec text"]
+
 /-- The migrations: `(v, sqls)` takes a db at version `v - 1` to `v`, run in order by `connect` in one BEGIN IMMEDIATE.
 Obligation (for the proofs phase): if `WF_{v-1} db` then `WF_v` holds of the db after `sqls`, where `WF_v` is `WF` at
 the commit that bumped `DB_VERSION` to `v`. -/
-def dbMigrations : List (Nat × List String) := [(2, migrateV2), (3, migrateV3), (4, migrateV4)]
+def dbMigrations : List (Nat × List String) := [(2, migrateV2), (3, migrateV3), (4, migrateV4), (5, migrateV5)]
 
 /-- The meta keys of the machine (scope `''`); every other key is a swarm's (scope: its name). -/
 def machineKeys : List String := ["watchd", "watchd_tick", "watchd_up", "watchd_run", "machines", "jobs"]

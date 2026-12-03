@@ -427,6 +427,11 @@ structure Task where
   parents : Option String := none
   /-- its goal parent, a task it is a sub-issue of (column parent); none at the top level -/
   parent : Option Int := none
+  /-- a review task's targets, comma-separated ids (column review_of): the task it reviews, or the Proposed tasks of a
+  proposal review -/
+  review_of : Option String := none
+  /-- the request: the body as filed, or as the communicator or the user last replaced it; none before version 5 -/
+  spec : Option String := none
   deriving DecidableEq, Repr, Inhabited
 
 /-- The task's state's name. -/
@@ -455,13 +460,14 @@ instance : Row Task where
   cols := ["id", "title", "body", "state", "owner", "lease_until", "created_by", "evidence", "deps", "model", "question",
     "effort", "created_at", "first_claimed_at", "done_at", "dropped_at", "pr", "merged_at", "ci_conclusion",
     "ci_green_at", "claim_ctx", "done_ctx", "answer", "base", "stop_to", "stop_msg", "priority", "qpos", "hold",
-    "labels", "parents", "land_sha", "lander", "landing_at", "dup_of", "parent"]
+    "labels", "parents", "land_sha", "lander", "landing_at", "dup_of", "parent", "review_of", "spec"]
   nkey := 1
   enc t := [.int t.id, oS t.title, oS t.body, .text t.status.text, oS t.assignee, oI t.lease_until, oS t.created_by,
     oS t.evidence, oS t.deps, oS t.model, oS t.question, oS t.effort, oI t.created_at, oI t.first_claimed_at,
     oI t.done_at, oI t.dropped_at, oI t.pr, oI t.merged_at, oS (t.ci_conclusion.map Conclusion.text), oI t.ci_green_at, oI t.claim_ctx,
     oI t.done_ctx, oS t.answer, oS t.base, oS t.stop_to, oI t.stop_msg, .int t.priority.num, oI t.pos,
-    oS t.note, oS t.labels, oS t.parents, oS t.land_sha, oS t.lander, oI t.landing_at, oI (t.dupOf.map fun n => (n : Int)), oI t.parent]
+    oS t.note, oS t.labels, oS t.parents, oS t.land_sha, oS t.lander, oI t.landing_at, oI (t.dupOf.map fun n => (n : Int)), oI t.parent,
+    oS t.review_of, oS t.spec]
   dec v := do
     let st ← match ← (col v 3).os with
       | some s => Status.ofText s
@@ -480,7 +486,8 @@ instance : Row Task where
            claim_ctx := ← (col v 20).oi, done_ctx := ← (col v 21).oi, answer := ← (col v 22).os,
            base := ← (col v 23).os, stop_to := ← (col v 24).os, stop_msg := ← (col v 25).oi,
            priority := ← Priority.ofNum (← (col v 26).oi), pos := ← (col v 27).oi, note := ← (col v 28).os,
-           labels := ← (col v 29).os, parents := ← (col v 30).os, parent := ← (col v 35).oi }
+           labels := ← (col v 29).os, parents := ← (col v 30).os, parent := ← (col v 35).oi,
+           review_of := ← (col v 36).os, spec := ← (col v 37).os }
 
 /-- An agent row's status in the db. -/
 inductive AgentStatus
