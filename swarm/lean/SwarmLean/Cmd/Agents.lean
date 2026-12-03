@@ -6,6 +6,7 @@ import SwarmLean.Lib.Machine
 import SwarmLean.Lib.Spawn
 import SwarmLean.Lib.Lifecycle
 import SwarmLean.Lib.Swarms
+import SwarmLean.Db.Review
 
 /-! `swarm join`, `leave`, `role`, `stay`, `limits`, `away`, `who` and `machine` (agents.lua's commands and
 machine.cmd_machine). -/
@@ -31,7 +32,7 @@ def staySpec : Spec := .mk "stay" helpStay [many "text"] [flag "--end", opt "--u
 def limitsSpec : Spec := .mk "limits" helpLimits []
   [opt "--min" none (some int), opt "--max" none (some int), { opt "--queue-only" with choices := ["on", "off"] },
    opt "--ctx-nudge" none (some int), opt "--ctx-compact" none (some int),
-   { opt "--compact-stayers" with choices := ["on", "off"] }, opt "--reuse-below" none (some int)] [] [] none
+   { opt "--compact-stayers" with choices := ["on", "off"] }, opt "--reuse-below" none (some int), opt "--reviewers" none (some int)] [] [] none
 /-- `swarm away`'s parser. -/
 def awaySpec : Spec := .mk "away" helpAway [many "note"] [flag "--back"] [] [] none
 /-- `swarm spawn`'s parser. -/
@@ -194,24 +195,34 @@ structure LimitsReq where
   compact : Option Int := none
   stayers : Option Bool := none
   reuse : Option Int := none
+  reviewers : Option Int := none
 
 /-- `swarm limits`'s flags as one request, every one checked before anything is set. -/
 def limitsReq (a : Parsed) : Except String LimitsReq := do
   let q : LimitsReq :=
     { min := a.int "min", max := a.int "max",
       nudge := a.int "ctx_nudge", compact := a.int "ctx_compact", stayers := (a.str "compact_stayers").map (· == "on")
-      reuse := a.int "reuse_below" }
+      reuse := a.int "reuse_below", reviewers := a.int "reviewers" }
   if (a.str "queue_only").isSome then
     throw "--queue-only is gone: Ready is the one staffing list; `swarm task backlog <id> --note …` keeps a task out of it"
   if q.nudge.any (· < 0) || q.compact.any (· < 0) || q.reuse.any (· < 0) then throw "a context threshold is tokens, 0 for off"
+  if q.reviewers.any (· < 0) then throw "--reviewers is a count of agents, 0 for none"
   pure q
 
 /-- The meta keys `swarm limits` reads and sets. -/
-def LIMITS_KEYS : List String := Sels.LIMIT_KEYS ++ ["ctx_nudge", "ctx_compact", "compact_stayers", "reuse_below"]
+def LIMITS_KEYS : List String := Sels.LIMIT_KEYS ++ ["ctx_nudge", "ctx_compact", "compact_stayers", "reuse_below"] ++ Review.KEYS
+
+/-- `reviewers: N …`: the reviewer count, as `swarm limits` prints it. -/
+def reviewersLine (db : Db) : String :=
+  match metaNum db "reviewers" with
+  | some n => if n > 0 then s!"reviewers: up to {n} live, beside the auto-spawn number (repos with `review` on in .claude/swarm.json)"
+    else "reviewers: 0 (no fresh review is staffed)"
+  | none => "reviewers: 0 (no fresh review is staffed)"
 
 /-- `swarm limits` by `me` as one step: sets what `q` asks (all or nothing: an auto-spawn number above the max refuses
 the whole request) and returns the three lines it prints. -/
 def limitsStep (envComms : Option String) (me : String) (q : LimitsReq) (now : Int) (db : Db) : Db × Except String String :=
+  let db0 := db
   let (db', r) := if q.min.isSome || q.max.isSome then setLimits db envComms me q.min q.max now else (db, .ok ())
   match r with
   | .error e => (db, .error e)
@@ -220,7 +231,15 @@ def limitsStep (envComms : Option String) (me : String) (q : LimitsReq) (now : I
     let db := if q.nudge.isSome || q.compact.isSome || q.stayers.isSome then
       Compact.setLimits db me q.nudge q.compact q.stayers now else db
     let db := match q.reuse with | some r => Reuse.setBelow db me r now | none => db
-    (db, .ok (limitsLine db envComms ++ "\n" ++ Compact.limitsLine db ++ "\n" ++ Reuse.limitsLine db))
+    match q.reviewers with
+    | some n =>
+      if !inCharge db envComms me then (db0, .error s!"only the communicator or the user sets --reviewers; you are {me}") else
+      let db := db.setMeta "reviewers" (some (d n))
+      -- proposal review covers what is filed from the first time reviewers are on, not the backlog before it
+      let db := if n > 0 && (db.getMeta "review_since").isNone then db.setMeta "review_since" (some (d now)) else db
+      let db := db.log now (some me) "limits" none (some s!"reviewers {d n}")
+      (db, .ok (limitsLine db envComms ++ "\n" ++ Compact.limitsLine db ++ "\n" ++ Reuse.limitsLine db ++ "\n" ++ reviewersLine db))
+    | none => (db, .ok (limitsLine db envComms ++ "\n" ++ Compact.limitsLine db ++ "\n" ++ Reuse.limitsLine db ++ "\n" ++ reviewersLine db))
 
 /-- `swarm limits [--min N] [--max M] [--ctx-nudge N] [--ctx-compact N] [--compact-stayers on|off]
 [--reuse-below N]` (agents.cmd_limits): every flag checked, then one transaction. -/

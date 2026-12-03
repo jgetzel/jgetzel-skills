@@ -6,11 +6,13 @@ import Tests.Cli.Core
 import Tests.Cli.Herdr
 import Tests.Cli.Land
 import Tests.Cli.Lifecycle
+import Tests.Cli.Measure
 import Tests.Cli.Notes
 import Tests.Cli.Panel
 import Tests.Cli.Proposed
 import Tests.Cli.Queue
 import Tests.Cli.Refuse
+import Tests.Cli.Review
 import Tests.Cli.Scale
 import Tests.Cli.Spawn
 import Tests.Cli.Stay
@@ -39,11 +41,13 @@ def specs : List (String × List Case) := [
   ("herdr_mods_spec", Herdr.tests),
   ("cli_land_spec", Land.tests),
   ("cli_lifecycle_spec", Lifecycle.tests),
+  ("cli_measure_spec", Measure.tests),
   ("cli_notes_spec", Notes.tests),
   ("cli_panel_spec", Panel.tests),
   ("cli_proposed_spec", Proposed.tests),
   ("cli_queue_spec", Queue.tests),
   ("cli_refuse_spec", Refuse.tests),
+  ("cli_review_spec", Review.tests),
   ("cli_scale_spec", Scale.tests),
   ("cli_spawn_spec", Spawn.tests),
   ("cli_stay_spec", Stay.tests),
