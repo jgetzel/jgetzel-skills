@@ -8,6 +8,7 @@ import SwarmLean.Lib.Workspaces
 import SwarmLean.Lib.Machine
 import SwarmLean.Sys
 import SwarmLean.Db.Sels
+import SwarmLean.Db.Compact
 
 /-! `swarm hook <event>` (hook.lua's hook): the hook payload's JSON on stdin, the hook's JSON answer on stdout. -/
 
@@ -178,6 +179,16 @@ def capTxn (name key : String) (active : Bool) (envComms : Option String) (t : I
   Txn.exec (slicePlan d db)
   return true
 
+/-- A compaction the swarm asked of `name` is queued (`Compact.stopPending`): true lets the stop through, the first
+one logged `compact-stop`. -/
+def pendingStop (name : String) : m Bool := do
+  let evs ← Store.view (["compact-asked", "ctx-compact", "compact", "compact-stop"].map (Sels.lastEv name ·)) (·.events)
+  let t ← Clock.now
+  match Compact.stopPending evs name t with
+  | some true => Store.run (Txn.exec [logStmt t (some name) "compact-stop" none none]); return true
+  | some false => return true
+  | none => return false
+
 /-- The Stop hook's verdict: none lets the stop through, else why it continues (hook.stop_block). -/
 def stopBlock (name : String) (p : Json) : m (Option String) := do
   let envComms ← env "SWARM_COMMS"
@@ -201,7 +212,7 @@ def stopBlock (name : String) (p : Json) : m (Option String) := do
   let capped ← Store.run (capTxn name key active envComms t)
   if capped then return none
   let head := "You are not endable: " ++ "\n".intercalate (rs.map (·.text))
-  return some (head ++ "\n\nEnd this by changing state, not by arguing: (a) finish and land (`swarm task done`); (b) drop: `swarm task release <id>` and commit, ignore or delete what is listed (pushing the branch counts as handing off commits); (c) declare the wait: `swarm task block <id> \"<question>\"` or `swarm stay \"<what>\" --until <cond>`.")
+  return some (head ++ "\n\nEnd this by changing state, not by arguing: (a) finish and land (`swarm task done`); (b) drop: `swarm task release <id>` and commit, ignore or delete what is listed (pushing the branch counts as handing off commits); (c) declare the wait: `swarm task block <id> \"<question>\"` or `swarm stay \"<what>\" --until <cond>`; (d) `swarm compact`: a queued compaction lets stops through for 5 minutes from the first.")
 
 /-- What a compacted agent other than the communicator is told as its compaction ends (SessionStart, source compact). -/
 def POST_COMPACT : String :=
@@ -253,7 +264,8 @@ def hook (ev : String) : m UInt32 := do
     Store.run (Sels.onAgent name fun db =>
       let db := setStatus db name here now .idle fun a => match k with | some k => { a with ctx_tokens := some k } | none => a
       (if k.isNone then db.setAgent name ({ · with ctx_tokens := none }) else db, ()))
-    if let some why ← stopBlock name p then Env.out ("{\"decision\": \"block\", \"reason\": " ++ jstr why ++ "}")
+    if ← pendingStop name then pure ()
+    else if let some why ← stopBlock name p then Env.out ("{\"decision\": \"block\", \"reason\": " ++ jstr why ++ "}")
   | "stop-failure" =>  -- the turn ended on an API error: no Stop hook runs
     let txt := (← errorText transcript).getD (tostr p "error")
     Store.run (Sels.onAgent name fun db =>
