@@ -246,7 +246,8 @@ def task (a : Parsed) : m UInt32 := do
     let ev := (a.str "evidence").getD ""
     let r0 ← Store.view [TaskTxn.task id] (·.find id)
     let cfg ← Review.cfgFor id
-    if let some r := r0.filter (Review.applies cfg c.me) then
+    let rdb ← Store.view [TaskTxn.allTasks, Sels.live, Sels.metas (["comms"] ++ Review.KEYS)] _root_.id
+    if let some r := (rdb.find id).filter (Review.applies cfg rdb c.comms c.me) then
       -- under code review: In Review at the evidence's commit, and a task for a fresh reviewer
       let sha ← match (words ev).head? with
         | some w => pure ((← Git.git ["rev-parse", "--verify", "-q", "--end-of-options", w ++ "^{commit}"] (some (← Env.cwd))).map strip)
@@ -376,7 +377,7 @@ def task (a : Parsed) : m UInt32 := do
         | none => die "fold needs --into <task>: the open task it belongs to"
       | "reject" => pure (.reject why)
       | w => die s!"unknown verdict '{w}': pass or changes (code review); ready, rewrite, fold or reject (proposal review)"
-    out (← step (TaskTxn.verdict c id v))
+    out (← step (TaskTxn.verdict c (← Review.cfgFor id).cap id v))
   | "hold" => die s!"`task hold` is gone: `swarm task backlog {d id} --note \"…\"` moves a task to Backlog"
   | "unhold" => die s!"`task unhold` is gone: `swarm task ready {d id}` moves a Backlog task to Ready"
   | act => die s!"unknown task action {act}"

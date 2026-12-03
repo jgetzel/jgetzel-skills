@@ -976,6 +976,7 @@ def lifecycleSels : List Sel :=
 ones related tasks (board #186), staffs the startable tasks not under an offer (watchd.lifecycle). -/
 def lifecycle (t : Int) (comms : String) (terms : Option (List Term)) (opts : Opts) (run : List Act → m Unit) :
     m Unit := do
+  Store.run (Txn.update [{ table := .task, cond := .notNull "review_of" }] [] fun db => (Review.rereserve db, ()))
   let all ← Workspaces.worktrees
   let every ← Workspaces.every
   let main ← Workspaces.main none

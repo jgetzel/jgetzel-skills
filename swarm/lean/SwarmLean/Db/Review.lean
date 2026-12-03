@@ -76,9 +76,24 @@ def request (r : Task) : String := (py r.spec).getD ((py r.body).getD "")
 
 /-- `task done` of `r` by `me` goes to code review under `cfg`: an agent's claimed task, not a review, a main red
 task or one with a label that skips review. -/
-def applies (cfg : Cfg) (me : String) (r : Task) : Bool :=
-  cfg.code && me != HUMAN && r.status = .inProgress && r.owner == some me && !isReview r &&
-    !(r.title.getD "").startsWith RED_TASK && !(labelsOf r).any cfg.skipLabels.contains
+def applies (cfg : Cfg) (db : Db) (comms : Option String) (me : String) (r : Task) : Bool :=
+  cfg.code && (metaNum db "reviewers").any (· > 0) && me != HUMAN && !isReview r &&
+    !(r.title.getD "").startsWith RED_TASK && !(labelsOf r).any cfg.skipLabels.contains &&
+    -- its owner's done, or a lander's done of a task handed over with `task land` (not the communicator's or the user's)
+    ((r.status = .inProgress && r.owner == some me) ||
+     (r.status = .inReview && !inCharge db comms me && isLander db comms me r && (openOf db r.id).isEmpty))
+
+/-- In Review at `sha` with lander `lander`, from In Progress (`landF`) or from a landing a lander closed. -/
+def toReview (sha : String) (lander : Option String) (now : Int) (t : Task) : Task :=
+  match t.state with
+  | .inReview o _ => { t with state := .inReview o ⟨sha, lander, now⟩ }
+  | _ => landF sha lander now t
+
+/-- Review tasks left Ready with no assignee (a reviewer's claim reopened or released) reserved for a reviewer again, so
+auto-spawn's pool never takes them. -/
+def rereserve (db : Db) : Db :=
+  db.tasks.foldl (fun db t => if isReview t && t.status = .ready && t.assignee.isNone then
+    db.set t.id fun x => { x with state := .ready (some REVIEWER) } else db) db
 
 /-- The reviewer's model for a task its implementer ran on `impl`. -/
 def modelFor (cfg : Cfg) (impl : Option String) : String :=
@@ -121,7 +136,7 @@ def submit (c : Ctx) (cap : Nat) (id : Int) (sha title body model : String) (db 
     let prior := changesRounds db id
     if prior.length ≥ cap then
       let k := commsOf db c.comms
-      let db := db.set id (landF sha k c.now)
+      let db := db.set id (toReview sha k c.now)
       let db := db.log c.now (some c.me) "review-cap" none (some s!"#{d id} {sha}")
       let rs := prior.map fun t => (t.id : Int)
       let db := match k with
@@ -131,7 +146,8 @@ def submit (c : Ctx) (cap : Nat) (id : Int) (sha title body model : String) (db 
         | none => db
       (db, .ok (.cap rs))
     else
-      let db := db.set id (landF sha none c.now)
+      -- the request as filed, before any round's items are appended to the body (tasks from before version 5)
+      let db := db.set id fun t => { toReview sha none c.now t with spec := t.spec.orElse fun _ => t.body }
       let (db, rid) := file c.now c.me CODE [id] title body model r.base r.priority db
       (db.log c.now (some c.me) "review-open" none (some s!"#{d id} #{d rid} round {prior.length + 1} at {sha}"), .ok (.review rid (prior.length + 1)))
 
@@ -163,7 +179,8 @@ def Verdict.code : Verdict → Bool
 /-- Closes each open review task of `id` whose targets all have a verdict, its evidence the last verdict (`ev`). -/
 def closeDone (now : Int) (id : Int) (ev : String) (db : Db) : Db :=
   let waits (t : Task) : Bool := (targets t).any fun x => (db.find x).any fun r =>
-    if (labelsOf t).contains CODE then r.status = .inReview else r.status = .proposed
+    -- a target In Review with a lander (the communicator, past the cap) no longer waits for a reviewer
+    if (labelsOf t).contains CODE then r.status = .inReview && r.lander.isNone else r.status = .proposed
   (openOf db id).foldl (fun db t =>
     if waits t then db else
     (db.set t.id fun x => { x with state := x.state.toCompleted, evidence := some ev, done_at := some now }).log now
@@ -171,7 +188,7 @@ def closeDone (now : Int) (id : Int) (ev : String) (db : Db) : Db :=
 
 /-- `task verdict`: verdict `v` on task `id` by its reviewer (or the communicator, or the user); the verdict logged and
 noted on the task, its review closed once each of its targets has one. -/
-def verdict (c : Ctx) (id : Int) (v : Verdict) (db : Db) : Db × Except String String :=
+def verdict (c : Ctx) (cap : Nat) (id : Int) (v : Verdict) (db : Db) : Db × Except String String :=
   match db.find id with
   | none => (db, .error s!"no task #{d id}")
   | some r =>
@@ -198,6 +215,21 @@ def verdict (c : Ctx) (id : Int) (v : Verdict) (db : Db) : Db × Except String S
           let p : Priority := if t.priority = .urgent then .urgent else .high
           let b := (match py t.body with | some b => b ++ "\n\n" | none => "") ++ items
           { t with state := .ready none, priority := p, body := some b }
+        if k ≥ cap then
+          -- the last round the cap allows: the communicator decides now, with every round's items in the body
+          let sha := r.land_sha.getD ""
+          let rs := ((changesRounds db id).map fun t => (t.id : Int)) ++ (rid.map fun x => (x : Int)).toList
+          let comms := commsOf db c.comms
+          let db := db.set id fun t => { toReview sha comms c.now t with
+            body := some ((match py t.body with | some b => b ++ "\n\n" | none => "") ++ items) }
+          let db := db.log c.now (some c.me) "review-cap" none (some s!"#{d id} {sha}")
+          let db := match comms with
+            | some k' => (Msgs.post db c.now .system (.agent k') (s!"#{d id} {cont (r.title.getD "")}: {rs.length} fresh reviews " ++
+                s!"asked for changes ({idsText rs}), the cap; the items are in its body. It is In Review for you to decide: " ++
+                s!"`swarm task done {d id} --evidence {sha}` or `swarm task unland {d id} --why \"…\"` (Ready again).") true (some "notice")).1
+            | none => db
+          .ok (db, s!"#{d id} asked for changes {rs.length} times, the cap: it is In Review for the communicator")
+        else
         let db := db.set id back
         let db := front id db
         let db := db.log c.now (some c.me) "review-changes" none (some s!"#{d id} {oneLine w}")
