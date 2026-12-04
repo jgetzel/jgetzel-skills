@@ -515,7 +515,7 @@ and API-error passes. Without a communicator only reap and hc's prompts run: nob
 def swarmTick (p : Plan) (sw : Swarms.Row) (terms : Option (List Term)) (opts : Opts) (t : Int) : m (List String) := do
   let home := p.home sw
   let pre := s!"{sw.name}: "
-  let live := terms.map fun ts => ts.filterMap fun x => if x.state == some "live" then x.address else none
+  let live := terms.map liveAddrs
   let hs : Scope := { swarm := sw.name, repo := home }
   let comms := sw.comms
   let foreign := (p.agents.filter (·.2.1 != sw.name)).map (·.1)
