@@ -228,7 +228,8 @@ def lockSel (l : Lock) : Sel :=
 /-- Reopens expired task leases whose owner neither keeps them for its work nor lives (`reapClaim`): a kept one is told
 to its owner, then maybe the communicator (`leaseLate`); a hung owner's reopened one is told to the communicator. A
 claim of an agent of another swarm (`foreign`) is left to that swarm's reap. Drops expired locks of `repo`, ends the
-agents whose bound terminal hc no longer lists and asks for the kill of the terminal of an ended row hc still lists
+agents whose bound terminal hc no longer lists (on a list read after the rows: `live` is read before them, and a
+spawn may bind a new terminal in between) and asks for the kill of the terminal of an ended row hc still lists
 (`live`: none skips both) (watchd.reap). One read of the scope, then one transaction per task, lock and agent, each
 deciding on the rows it reads; `t` stamps the writes. What it did, and the kills for `runActs`. -/
 def reap (live : Option (List String)) (t : Int) (comms : Option String) (foreign : List String := [])
@@ -247,11 +248,14 @@ def reap (live : Option (List String)) (t : Int) (comms : Option String) (foreig
   for l in db.locks.filter (·.lease_until.any (· < t)) do
     if ← Store.run (Txn.update [lockSel l] [] (reapLock l t t)) then out := out ++ [s!"lock {l.path}"]
   let some up := live | return (out, [])
-  for a in Agents.live db do
-    let some h := py a.hc | continue
-    if up.contains h then continue
-    if ← Store.run (Txn.update (Sels.release a.name) [.msg] (reapGone a.name h t)) then out := out ++ [s!"agent {a.name}"]
-  -- an ended row whose terminal hc still lists and no live row is bound to: its end stopped before the kill
+  let looks := (Agents.live db).filterMap fun a => (py a.hc).bind fun h => if up.contains h then none else some (a.name, h)
+  let now ← if looks.isEmpty then pure none else pure ((← hcTerminals).map liveAddrs)
+  for (n, h) in looks do
+    let some now := now | break
+    if now.contains h then continue
+    if ← Store.run (Txn.update (Sels.release n) [.msg] (reapGone n h t)) then out := out ++ [s!"agent {n}"]
+  -- an ended row whose terminal hc still lists and no live row is bound to: its end stopped before the kill (a stale
+  -- `up` only lacks a terminal launched since, or lists one gone since, whose kill is a no-op)
   let mut acts : List Act := []
   for a in db.agents do
     let some h := py a.hc | continue
