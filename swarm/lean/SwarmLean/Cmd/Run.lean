@@ -189,15 +189,24 @@ def wrapFull (cfg : Json) (cs line src pdir : String) : String :=
 def mkJob (unit : String) (memFlag : Option Int) (fl : String) : String :=
   (memFlag.map fun kb => Claims.memCap unit kb).getD id (Claims.lowPrio fl)
 
+/-- This binary's path to re-exec: `/proc/self/exe`'s link, less the ` (deleted)` Linux adds once a build replaced the file
+(board #2415), when a file is there; else (no /proc on macOS, or no file) the launcher above this binary, so a test's run
+resumes in the swarm under test, not PATH's. -/
+def selfExe : m String := do
+  let launcher := return ((← Proc.launcherDir).map (· ++ "/swarm")).getD "swarm"
+  match ← Sys.readlink "/proc/self/exe" with
+  | some e =>
+    let del := " (deleted)"
+    let e := if e.endsWith del then (e.take (e.length - del.length)).toString else e
+    if (← Sys.kind e true) == .file then pure e else launcher
+  | none => launcher
+
 /-- `run --detach` once the claim is held and the job id allocated: the rest of the run goes on in a background process
 (the same `swarm run`, `SWARM_RUN_RESUME` carrying the claim), and this returns once it is up (board #205). Its own
 function, as `finishJob` and `runRemote`, so Crash.lean's walk of `run` applies its lemma instead of walking it inline. -/
 def detachStart (a : Parsed) (argv : List String) (claimId jid jobs unit cwd : String) (chosen : Option String)
     (gotCores gotMem waitS : Int) (estF : Option Int) : m UInt32 := do
-  -- no /proc on macOS: the launcher above this binary, so a test's run resumes in the swarm under test, not PATH's
-  let exe ← match ← Sys.readlink "/proc/self/exe" with
-    | some e => pure e
-    | none => pure (((← Proc.launcherDir).map (· ++ "/swarm")).getD "swarm")
+  let exe ← selfExe
   let cargs := ["run"] ++ (if a.flag "no_devshell" then ["--no-devshell"] else []) ++ ((a.str "on").elim [] (["--on", ·])) ++
     ((a.str "cores").elim [] (["--cores", ·])) ++ ((a.str "mem").elim [] (["--mem", ·])) ++ ((a.strs "env").flatMap (["--env", ·])) ++ ["--"] ++ argv
   let rj := Json.encode (obj [("claim", some (.str claimId)), ("machine", chosen.map .str), ("cores", some (Json.int gotCores)),
