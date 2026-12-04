@@ -97,7 +97,8 @@ def ensureComms (comms : String) (terms : Option (List Term)) (t : Int) : m (Opt
   if ((db.getMeta "comms_hc").bind (·.v)).isNone then return none
   let some sw ← env "SWARM" | return none
   let some terms := terms | return none
-  if commsPresent (db.agent comms) terms then return none
+  -- a communicator whose row does not decode is there, unread: none is launched
+  if commsPresent (db.agent comms) terms || db.skips "agent" comms then return none
   let mine ← Swarms.staffable sw  -- work of its repos (sw-global §2), as auto-spawn staffs it
   if !(Queue.staffing db).any (mine.contains ·.id) then return none
   if let some bo := (db.getMeta "comms_backoff").bind (·.v) then
@@ -597,6 +598,70 @@ def backup (t : Int) : m Unit := do
 /-- The machine's scope: its own meta keys and events (and every swarm's job events), every swarm's agents. -/
 def machineScope : Scope := { swarm := "", repo := "", every := true }
 
+/-- The meta key, in a swarm's scope, that remembers the skipped row `name` its communicator was told of. -/
+def skipKey (name : String) : String := "skipped_row " ++ name
+
+/-- A key cell as JSON: an integer, a text, else null. -/
+def cellJson : Sqlite.Val → Lean.Json
+  | .int i => Json.int i
+  | .text s => .str s
+  | _ => .null
+
+/-- What `skipKey` holds: the row's table, key columns and key cells, and the refusal told, as JSON. -/
+def skipJson (s : Skipped) : String :=
+  Json.encode (Lean.Json.mkObj [("table", .str s.table), ("cols", .arr (s.keyCols.map Lean.Json.str).toArray),
+    ("key", .arr (s.key.map cellJson).toArray), ("error", .str s.err)])
+
+/-- The refusal a `skipKey` value told. -/
+def skipErr (v : Option String) : Option String := (v.bind Json.decode).bind (Json.fstr · "error")
+
+/-- The select of the row a `skipKey` value names, by its key, in every swarm's scope; none when it names none. -/
+def skipSel (v : Option String) : Option Sel := do
+  let j ← v.bind Json.decode
+  let t ← (Json.fstr j "table").bind Table.ofName
+  let cols := (Json.items ((Json.field j "cols").getD .null)).filterMap Json.str?
+  let key := (Json.items ((Json.field j "key").getD .null)).map fun c => match Json.int? c, Json.str? c with
+    | some i, _ => Sqlite.Val.int i
+    | none, some s => .text s
+    | none, none => .null
+  guard (!cols.isEmpty && cols.length == key.length)
+  let cond := (cols.zip key).foldl (fun c (k, x) => Cond.and c (.eq k x)) Cond.all
+  pure { table := t, cond, inScope := false }
+
+/-- What the communicator is told of skipped row `s`. -/
+def skipLine (s : Skipped) : String :=
+  s!"watchd skips a row it cannot read and leaves it as it is: {s.err}. Its passes go on without it until it is repaired: \
+    with a swarm command, never sqlite3 (swarm/SKILL.md, \"Repairing a row\")."
+
+/-- The rows the tick's reads skipped (`Store.skipped`), each told to the communicator of each live swarm it belongs to
+once per row and refusal: the swarm's meta `skipKey` remembers what was told (so a restart does not tell it again),
+with a `skipped-row` event. A remembered row that this tick did not skip is read again by its key: once it decodes, or
+is gone, it is forgotten (`skipped-row-fixed`), so breaking it again is told again. A row of no live swarm is only
+written to stderr. `t` stamps the writes. -/
+def reportSkipped (t : Int) : m Unit := do
+  let bad ← Store.skipped
+  for s in bad.filter (·.swarms.isEmpty) do Env.err s!"watchd: skipped {s.err}"
+  for sw in (← Swarms.list).filter (·.ended.isNone) do
+    let mine := bad.filter (·.swarms.contains sw.name)
+    Scoped.within { swarm := sw.name, repo := "" } do
+      let told ← Store.view [Sels.metaPre (skipKey "")] (·.metas)
+      for mt in told do
+        if mine.any (skipKey ·.name == mt.k) then continue
+        let still ← match skipSel mt.v with
+          | some sel => Store.view [sel] fun db => !db.bad.isEmpty
+          | none => pure false
+        if !still then
+          Store.run (Txn.update [Sels.metas [mt.k]] [] fun db =>
+            ((delMeta db mt.k).log t none "skipped-row-fixed" (some (mt.k.drop (skipKey "").length).toString) none, ()))
+      if mine.isEmpty then return
+      Store.run (Txn.update [Sels.metaPre (skipKey "")] [.msg] fun db =>
+        (mine.foldl (fun db s =>
+          if skipErr ((db.getMeta (skipKey s.name)).bind (·.v)) == some s.err then db else
+          let db := (db.setMeta (skipKey s.name) (some (skipJson s))).log t none "skipped-row" (some s.name) (some s.err)
+          match sw.comms with
+          | some c => say db t (.agent c) (skipLine s) false "notice"
+          | none => db) db, ()))
+
 /-- One tick (sw-global §4): each live swarm's passes, each repo's, then the machine's (pressure, oom bias, orphans,
 remote machines and jobs, the backup); each pass under its own guard, an error ending its pass alone; the errors
 joined, or none (watchd.watchd_tick). -/
@@ -626,6 +691,7 @@ def tick (opts : Opts) (st : St) : m (St × Option String) := do
     errs ← pass errs "gone: " (Run.goneTick t none (t % 300 < opts.interval))
     errs ← pass errs "detached: " (Run.detachedTick t)
     errs ← pass errs "backup: " (backup t)
+    errs ← pass errs "skipped rows: " (reportSkipped t)
     return (st, if errs.isEmpty then none else some ("; ".intercalate errs))
 
 /-- An error out of a tick: to stderr, and logged and told to every live swarm's communicator once per distinct message

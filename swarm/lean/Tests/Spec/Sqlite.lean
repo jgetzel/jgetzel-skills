@@ -368,6 +368,19 @@ def sqlite_txn (t : T) : IO Unit := do
   let before ← loaded
   sqliteRun c sc0 (Txn.update [{ table := .agent, cond := .all }] [] fun d => (d, ()))
   eq (decide ((← loaded) = before)) true "sqlite_txn: a decision that changes nothing writes nothing"
+  -- board #2402: a row that does not decode, read leniently, is skipped, and a plan that would write it is refused
+  discard <| c.exec "insert into agent(name, swarm, status, last_active) values('x1', ?, 'idle', 'soon')" [.text sc0.swarm]
+  let cells : IO (List String) := return texts (← c.query "select quote(status) || '|' || quote(last_active) from agent where name='x1'")
+  let skip ← IO.mkRef ([] : List Skipped)
+  let add : Txn Unit := Txn.update [{ table := .agent, cond := .all }] [] fun d =>
+    ({ d with agents := d.agents ++ [{ name := "x1", status := some .idle }] }, ())
+  let refused ← try sqliteRun c sc0 add (skip := some skip); pure false catch _ => pure true
+  eq refused true "sqlite_txn: a plan that inserts a skipped row's key is refused"
+  eq (((← skip.get).map (·.name)).contains "agent x1") true "sqlite_txn: the lenient read names the row it skipped"
+  eq (← cells) ["'idle'|'soon'"] "sqlite_txn: and the row is as it was"
+  let strict ← try discard (sqliteRun c sc0 add); pure "" catch e => pure (toString e)
+  eq (subIn strict "agent x1: last_active: not an integer: 'soon'") true "sqlite_txn: a strict read refuses it, naming the column"
+  discard <| c.exec "delete from agent where name='x1'"
 
 /-- A board for the task transactions: deps, places, a Backlog task, a reserved one, a task In Review, one that needs
 input, a cancelled dep, a stop not yet read, a held note, and ids whose digits prefix one another (#1, #12). -/

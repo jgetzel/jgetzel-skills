@@ -25,7 +25,7 @@ def stateOf (s : Option String) : Option Status := s.bind fun x => (Status.ofTex
 /-- The refusal for a task row whose state cell (column `i` of `r`, its id in column 0) is not a state: the view reads
 states from a narrower select than `Row.dec`'s, so it checks this cell as the decoder does. -/
 def checkState (r : Array Val) (i : Nat) : Except String Unit :=
-  let name := s!"swarm.db: task #{(Swarms.int r[0]?).getD 0}"
+  let name := s!"swarm.db: task #{(Swarms.int r[0]?).getD 0}: state"
   match Swarms.txt r[i]? with
   | none => .error s!"{name}: NULL task state"
   | some s => (Status.ofText s).mapError (s!"{name}: " ++ ·) |>.map fun _ => ()

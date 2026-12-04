@@ -45,6 +45,12 @@ create index if not exists event_swarm_agent on event(swarm, agent, id);
 create index if not exists msg_frm on msg(frm, id);
 "
 
+/- No `CHECK(typeof(col) in ('integer','null'))` on task's integer columns (board #2402): it would refuse a raw text in
+one at the write, but not a state misfit (#979, a duplicate with no dup_of), so a raw write could still leave a row the
+code cannot read; it needs a rebuild of `task` (as `migrateV2`) and a db version bump, and a bump has deadlocked a
+running watchd that could no longer write its tick lease. What holds instead: only swarm's commands write the db
+(swarm/SKILL.md), and watchd skips and reports a row that does not decode (`decodeSome`, `Watchd.reportSkipped`). -/
+
 /-- The invariant version of the db, stored in `pragma user_version` (a db header field: it is read and set in the same
 transaction as the migration, needs no table, and a binary can read it before it knows the schema). A fresh or current
 db is at the current version; a db made before the version existed reads 0 and is raised at connect.

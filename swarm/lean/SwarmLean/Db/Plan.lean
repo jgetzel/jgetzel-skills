@@ -47,9 +47,52 @@ def rowName [Row α] (v : Array Val) : String :=
 def decodeRow [Row α] (v : Array Val) : Except String α :=
   (Row.dec v : Except String α).mapError fun e => s!"swarm.db: {rowName (α := α) v}: {e}"
 
-/-- The rows a select of `Row.cols α` from `Row.table α` returned, decoded, in key order. -/
+/-- A row a select returned that does not decode: its table, key columns and key cells, its name (`task #42`), the
+refusal (`swarm.db: task #42: priority: not an integer: 'High'`), the swarm whose scope read it (`''`: none), and the
+live swarms it belongs to (filled in when it is reported, `Store.skipped`). -/
+structure Skipped where
+  table : String
+  keyCols : List String
+  key : List Val
+  name : String
+  err : String
+  readBy : String := ""
+  swarms : List String := []
+  /-- the agent a skipped task, lock or worktree row names (its owner or agent): it is kept as if it held the row -/
+  holder : Option String := none
+
+/-- The skipped row's key cells as text, as `Db.bad` holds them: `2401`, `lsql-fix3`, `/repo path`. -/
+def Skipped.keyText (s : Skipped) : String := " ".intercalate (s.key.map Sqlite.Val.keyText)
+
+/-- The rows a select of `Row.cols α` from `Row.table α` returned: those that decode, in key order, and those that do
+not, in the order returned. -/
+def decodeSome [Row α] (rows : List (Array Val)) : List α × List Skipped :=
+  let heldBy : Option String := match Row.table α with
+    | "task" => some "owner"
+    | "lock" | "workspace" => some "agent"
+    | _ => none
+  let holder (v : Array Val) : Option String := heldBy.bind fun c => ((Row.cols α).findIdx? (· == c)).bind fun i =>
+    match v[i]? with
+    | some (.text s) => some s
+    | _ => none
+  let skip (v : Array Val) (e : String) : Skipped :=
+    { table := Row.table α, keyCols := (Row.cols α).take (Row.nkey α), key := v.toList.take (Row.nkey α)
+      name := rowName (α := α) v, err := e, holder := holder v }
+  let (good, bad) := rows.foldr (init := (([] : List α), ([] : List Skipped))) fun v (g, b) =>
+    match decodeRow (α := α) v with
+    | .ok r => (r :: g, b)
+    | .error e => (g, skip v e :: b)
+  (sortRows good, bad)
+
+/-- Each skipped row once: the first of each name. -/
+def Skipped.dedup (l : List Skipped) : List Skipped :=
+  l.foldl (fun acc s => if acc.any (·.name == s.name) then acc else acc ++ [s]) []
+
+/-- The rows a select of `Row.cols α` from `Row.table α` returned, decoded, in key order; or the first refusal. -/
 def decodeRows [Row α] (rows : List (Array Val)) : Except String (List α) :=
-  sortRows <$> rows.mapM decodeRow
+  match decodeSome (α := α) rows with
+  | (rs, []) => .ok rs
+  | (_, s :: _) => .error s.err
 
 /-- A statement the store runs. -/
 inductive Stmt
@@ -66,6 +109,12 @@ inductive Stmt
 
 /-- `k1=? and k2=? …` -/
 def whereKey (ks : List String) : String := " and ".intercalate (ks.map (· ++ "=?"))
+
+/-- Whether statement `st` writes skipped row `s`: a delete or update by its key, or an insert of its key. -/
+def Stmt.writes (s : Skipped) : Stmt → Bool
+  | .del t ks k | .upd t ks k _ _ => t == s.table && ks == s.keyCols && k.map Val.ord == s.key.map Val.ord
+  | .ins t cs vs => t == s.table && s.keyCols.map (fun c => ((cs.zip vs).lookup c).map Val.ord) == s.key.map (some ∘ Val.ord)
+  | _ => false
 
 /-- The SQL a statement runs, each with its parameters. -/
 def Stmt.sql : Stmt → List (String × List Val)

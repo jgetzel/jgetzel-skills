@@ -57,6 +57,26 @@ class Row (α : Type) where
 /-- The value of column `i`. -/
 def col (v : Array Val) (i : Nat) : Val := v.getD i .null
 
+/-- A cell with its column's name, which its refusals carry: `priority: not an integer: 'High'`. -/
+structure Cell where
+  name : String
+  val : Val
+
+/-- Cell `i` of row `v` whose columns are `cols`. -/
+def cellAt (cols : List String) (v : Array Val) (i : Nat) : Cell := ⟨cols.getD i s!"column {i}", col v i⟩
+
+/-- The cell read by `f`; a refusal names the column. -/
+def Cell.get (c : Cell) (f : Val → Except String β) : Except String β := (f c.val).mapError fun e => s!"{c.name}: {e}"
+
+/-- `Val.os`, naming the column. -/
+def Cell.os (c : Cell) : Except String (Option String) := c.get Sqlite.Val.os
+/-- `Val.oi`, naming the column. -/
+def Cell.oi (c : Cell) : Except String (Option Int) := c.get Sqlite.Val.oi
+/-- `Val.key`, naming the column. -/
+def Cell.key (c : Cell) : Except String String := c.get Sqlite.Val.key
+/-- `Val.id`, naming the column. -/
+def Cell.id (c : Cell) : Except String Nat := c.get Sqlite.Val.id
+
 /-- A task's state (task.state): Linear's states, each in a fixed category (`Status.category`). -/
 inductive Status
   | backlog | proposed | ready | inProgress | needsInput | inReview | completed | cancelled | duplicate
@@ -455,12 +475,16 @@ def Task.lander (t : Task) : Option String := t.state.hand.bind (·.lander)
 /-- When it was handed to a lander. -/
 def Task.landing_at (t : Task) : Option Int := t.state.hand.map (·.since)
 
+/-- The columns of table task, key columns first. -/
+def Task.columns : List String :=
+  ["id", "title", "body", "state", "owner", "lease_until", "created_by", "evidence", "deps", "model", "question",
+   "effort", "created_at", "first_claimed_at", "done_at", "dropped_at", "pr", "merged_at", "ci_conclusion",
+   "ci_green_at", "claim_ctx", "done_ctx", "answer", "base", "stop_to", "stop_msg", "priority", "qpos", "hold",
+   "labels", "parents", "land_sha", "lander", "landing_at", "dup_of", "parent", "review_of", "spec"]
+
 instance : Row Task where
   table := "task"
-  cols := ["id", "title", "body", "state", "owner", "lease_until", "created_by", "evidence", "deps", "model", "question",
-    "effort", "created_at", "first_claimed_at", "done_at", "dropped_at", "pr", "merged_at", "ci_conclusion",
-    "ci_green_at", "claim_ctx", "done_ctx", "answer", "base", "stop_to", "stop_msg", "priority", "qpos", "hold",
-    "labels", "parents", "land_sha", "lander", "landing_at", "dup_of", "parent", "review_of", "spec"]
+  cols := Task.columns
   nkey := 1
   enc t := [.int t.id, oS t.title, oS t.body, .text t.status.text, oS t.assignee, oI t.lease_until, oS t.created_by,
     oS t.evidence, oS t.deps, oS t.model, oS t.question, oS t.effort, oI t.created_at, oI t.first_claimed_at,
@@ -469,25 +493,26 @@ instance : Row Task where
     oS t.note, oS t.labels, oS t.parents, oS t.land_sha, oS t.lander, oI t.landing_at, oI (t.dupOf.map fun n => (n : Int)), oI t.parent,
     oS t.review_of, oS t.spec]
   dec v := do
-    let st ← match ← (col v 3).os with
+    let c := cellAt Task.columns v
+    let st ← (c 3).get fun x => do match ← x.os with
       | some s => Status.ofText s
       | none => throw "NULL task state"
-    let st ← TaskState.ofCols st (← (col v 4).os) (← (col v 5).oi) (← (col v 10).os) (← (col v 31).os) (← (col v 32).os)
-      (← (col v 33).oi) (← match ← (col v 34).oi with
+    let st ← TaskState.ofCols st (← (c 4).os) (← (c 5).oi) (← (c 10).os) (← (c 31).os) (← (c 32).os)
+      (← (c 33).oi) (← (c 34).get fun x => do match ← x.oi with
         | some (.ofNat n) => pure (some n)
-        | some i => throw s!"negative dup_of {i}"
+        | some i => throw s!"negative {i}"
         | none => pure none)
-    pure { id := ← (col v 0).id, title := ← (col v 1).os, body := ← (col v 2).os, state := st,
-           created_by := ← (col v 6).os,
-           evidence := ← (col v 7).os, deps := ← (col v 8).os, model := ← (col v 9).os,
-           effort := ← (col v 11).os, created_at := ← (col v 12).oi, first_claimed_at := ← (col v 13).oi,
-           done_at := ← (col v 14).oi, dropped_at := ← (col v 15).oi, pr := ← (col v 16).oi,
-           merged_at := ← (col v 17).oi, ci_conclusion := (← (col v 18).os).map Conclusion.ofText, ci_green_at := ← (col v 19).oi,
-           claim_ctx := ← (col v 20).oi, done_ctx := ← (col v 21).oi, answer := ← (col v 22).os,
-           base := ← (col v 23).os, stop_to := ← (col v 24).os, stop_msg := ← (col v 25).oi,
-           priority := ← Priority.ofNum (← (col v 26).oi), pos := ← (col v 27).oi, note := ← (col v 28).os,
-           labels := ← (col v 29).os, parents := ← (col v 30).os, parent := ← (col v 35).oi,
-           review_of := ← (col v 36).os, spec := ← (col v 37).os }
+    pure { id := ← (c 0).id, title := ← (c 1).os, body := ← (c 2).os, state := st,
+           created_by := ← (c 6).os,
+           evidence := ← (c 7).os, deps := ← (c 8).os, model := ← (c 9).os,
+           effort := ← (c 11).os, created_at := ← (c 12).oi, first_claimed_at := ← (c 13).oi,
+           done_at := ← (c 14).oi, dropped_at := ← (c 15).oi, pr := ← (c 16).oi,
+           merged_at := ← (c 17).oi, ci_conclusion := (← (c 18).os).map Conclusion.ofText, ci_green_at := ← (c 19).oi,
+           claim_ctx := ← (c 20).oi, done_ctx := ← (c 21).oi, answer := ← (c 22).os,
+           base := ← (c 23).os, stop_to := ← (c 24).os, stop_msg := ← (c 25).oi,
+           priority := ← (c 26).get fun x => do Priority.ofNum (← x.oi), pos := ← (c 27).oi, note := ← (c 28).os,
+           labels := ← (c 29).os, parents := ← (c 30).os, parent := ← (c 35).oi,
+           review_of := ← (c 36).os, spec := ← (c 37).os }
 
 /-- An agent row's status in the db. -/
 inductive AgentStatus
@@ -523,19 +548,24 @@ structure Agent where
   stay : Option String := none
   deriving DecidableEq, Repr, Inhabited
 
+/-- The columns of table agent, key columns first. -/
+def Agent.columns : List String :=
+  ["name", "hc", "model", "cwd", "status", "last_active", "ctx_tokens", "compacted_at", "started", "ended", "snap",
+   "waiter", "wt", "claude_pid", "role", "stay"]
+
 instance : Row Agent where
   table := "agent"
-  cols := ["name", "hc", "model", "cwd", "status", "last_active", "ctx_tokens", "compacted_at", "started", "ended", "snap",
-    "waiter", "wt", "claude_pid", "role", "stay"]
+  cols := Agent.columns
   nkey := 1
   enc a := [.text a.name, oS a.hc, oS a.model, oS a.cwd, oS (a.status.map (·.text)), oI a.last_active, oI a.ctx_tokens,
     oI a.compacted_at, oI a.started, oI a.ended, oS a.snap, oI a.waiter, oS a.wt, oI a.claude_pid, oS a.role, oS a.stay]
   dec v := do
-    pure { name := ← (col v 0).key, hc := ← (col v 1).os, model := ← (col v 2).os, cwd := ← (col v 3).os,
-           status := ← (← (col v 4).os).mapM AgentStatus.ofText, last_active := ← (col v 5).oi, ctx_tokens := ← (col v 6).oi,
-           compacted_at := ← (col v 7).oi, started := ← (col v 8).oi, ended := ← (col v 9).oi,
-           snap := ← (col v 10).os, waiter := ← (col v 11).oi, wt := ← (col v 12).os, claude_pid := ← (col v 13).oi,
-           role := ← (col v 14).os, stay := ← (col v 15).os }
+    let c := cellAt Agent.columns v
+    pure { name := ← (c 0).key, hc := ← (c 1).os, model := ← (c 2).os, cwd := ← (c 3).os,
+           status := ← (c 4).get fun x => do (← x.os).mapM AgentStatus.ofText, last_active := ← (c 5).oi, ctx_tokens := ← (c 6).oi,
+           compacted_at := ← (c 7).oi, started := ← (c 8).oi, ended := ← (c 9).oi,
+           snap := ← (c 10).os, waiter := ← (c 11).oi, wt := ← (c 12).os, claude_pid := ← (c 13).oi,
+           role := ← (c 14).os, stay := ← (c 15).os }
 
 /-- One message (table msg). -/
 structure Msg where
@@ -548,14 +578,18 @@ structure Msg where
   kind : Option String := none
   deriving DecidableEq, Repr, Inhabited
 
+/-- The columns of table msg, key columns first. -/
+def Msg.columns : List String := ["id", "ts", "frm", "dest", "body", "urgent", "kind"]
+
 instance : Row Msg where
   table := "msg"
-  cols := ["id", "ts", "frm", "dest", "body", "urgent", "kind"]
+  cols := Msg.columns
   nkey := 1
   enc m := [.int m.id, oI m.ts, oS m.frm, oS m.dest, oS m.body, oI m.urgent, oS m.kind]
   dec v := do
-    pure { id := ← (col v 0).id, ts := ← (col v 1).oi, frm := ← (col v 2).os, dest := ← (col v 3).os,
-           body := ← (col v 4).os, urgent := ← (col v 5).oi, kind := ← (col v 6).os }
+    let c := cellAt Msg.columns v
+    pure { id := ← (c 0).id, ts := ← (c 1).oi, frm := ← (c 2).os, dest := ← (c 3).os,
+           body := ← (c 4).os, urgent := ← (c 5).oi, kind := ← (c 6).os }
 
 /-- How far an agent has read its messages (table cursor). -/
 structure Cursor where
@@ -563,12 +597,17 @@ structure Cursor where
   last_msg_id : Option Int := some 0
   deriving DecidableEq, Repr, Inhabited
 
+/-- The columns of table cursor, key columns first. -/
+def Cursor.columns : List String := ["agent", "last_msg_id"]
+
 instance : Row Cursor where
   table := "cursor"
-  cols := ["agent", "last_msg_id"]
+  cols := Cursor.columns
   nkey := 1
   enc c := [.text c.agent, oI c.last_msg_id]
-  dec v := do pure { agent := ← (col v 0).key, last_msg_id := ← (col v 1).oi }
+  dec v := do
+    let c := cellAt Cursor.columns v
+    pure { agent := ← (c 0).key, last_msg_id := ← (c 1).oi }
 
 /-- A path lock (table lock): keyed by its repo (the main worktree's toplevel) and the path relative to it. -/
 structure Lock where
@@ -581,14 +620,18 @@ structure Lock where
   seen : Option Int := some 0
   deriving DecidableEq, Repr, Inhabited
 
+/-- The columns of table lock, key columns first. -/
+def Lock.columns : List String := ["repo", "path", "agent", "reason", "since", "lease_until", "seen"]
+
 instance : Row Lock where
   table := "lock"
-  cols := ["repo", "path", "agent", "reason", "since", "lease_until", "seen"]
+  cols := Lock.columns
   nkey := 2
   enc l := [.text l.repo, .text l.path, oS l.agent, oS l.reason, oI l.since, oI l.lease_until, oI l.seen]
   dec v := do
-    pure { repo := ← (col v 0).key, path := ← (col v 1).key, agent := ← (col v 2).os, reason := ← (col v 3).os,
-           since := ← (col v 4).oi, lease_until := ← (col v 5).oi, seen := ← (col v 6).oi }
+    let c := cellAt Lock.columns v
+    pure { repo := ← (c 0).key, path := ← (c 1).key, agent := ← (c 2).os, reason := ← (c 3).os,
+           since := ← (c 4).oi, lease_until := ← (c 5).oi, seen := ← (c 6).oi }
 
 /-- A conflict notice between two agents on a path (table conflict). -/
 structure Conflict where
@@ -598,12 +641,17 @@ structure Conflict where
   since : Option Int := none
   deriving DecidableEq, Repr, Inhabited
 
+/-- The columns of table conflict, key columns first. -/
+def Conflict.columns : List String := ["a", "b", "path", "since"]
+
 instance : Row Conflict where
   table := "conflict"
-  cols := ["a", "b", "path", "since"]
+  cols := Conflict.columns
   nkey := 3
   enc c := [.text c.a, .text c.b, .text c.path, oI c.since]
-  dec v := do pure { a := ← (col v 0).key, b := ← (col v 1).key, path := ← (col v 2).key, since := ← (col v 3).oi }
+  dec v := do
+    let c := cellAt Conflict.columns v
+    pure { a := ← (c 0).key, b := ← (c 1).key, path := ← (c 2).key, since := ← (c 3).oi }
 
 /-- The last conflict state seen for a pair of agents (table pairkey). -/
 structure Pairkey where
@@ -612,12 +660,17 @@ structure Pairkey where
   key : Option String := none
   deriving DecidableEq, Repr, Inhabited
 
+/-- The columns of table pairkey, key columns first. -/
+def Pairkey.columns : List String := ["a", "b", "key"]
+
 instance : Row Pairkey where
   table := "pairkey"
-  cols := ["a", "b", "key"]
+  cols := Pairkey.columns
   nkey := 2
   enc p := [.text p.a, .text p.b, oS p.key]
-  dec v := do pure { a := ← (col v 0).key, b := ← (col v 1).key, key := ← (col v 2).os }
+  dec v := do
+    let c := cellAt Pairkey.columns v
+    pure { a := ← (c 0).key, b := ← (c 1).key, key := ← (c 2).os }
 
 /-- A key-value setting (table meta). -/
 structure Meta where
@@ -625,12 +678,17 @@ structure Meta where
   v : Option String := none
   deriving DecidableEq, Repr, Inhabited
 
+/-- The columns of table meta, key columns first. -/
+def Meta.columns : List String := ["k", "v"]
+
 instance : Row Meta where
   table := "meta"
-  cols := ["k", "v"]
+  cols := Meta.columns
   nkey := 1
   enc m := [.text m.k, oS m.v]
-  dec v := do pure { k := ← (col v 0).key, v := ← (col v 1).os }
+  dec v := do
+    let c := cellAt Meta.columns v
+    pure { k := ← (c 0).key, v := ← (c 1).os }
 
 /-- One line of the event log (table event). -/
 structure Event where
@@ -642,14 +700,18 @@ structure Event where
   data : Option String := none
   deriving DecidableEq, Repr, Inhabited
 
+/-- The columns of table event, key columns first. -/
+def Event.columns : List String := ["id", "ts", "agent", "kind", "path", "data"]
+
 instance : Row Event where
   table := "event"
-  cols := ["id", "ts", "agent", "kind", "path", "data"]
+  cols := Event.columns
   nkey := 1
   enc e := [.int e.id, oI e.ts, oS e.agent, oS e.kind, oS e.path, oS e.data]
   dec v := do
-    pure { id := ← (col v 0).id, ts := ← (col v 1).oi, agent := ← (col v 2).os, kind := ← (col v 3).os,
-           path := ← (col v 4).os, data := ← (col v 5).os }
+    let c := cellAt Event.columns v
+    pure { id := ← (c 0).id, ts := ← (c 1).oi, agent := ← (c 2).os, kind := ← (c 3).os,
+           path := ← (c 4).os, data := ← (c 5).os }
 
 /-- A swarm worktree, who works in it and the repo it is a worktree of (table workspace). -/
 structure Workspace where
@@ -662,14 +724,18 @@ structure Workspace where
   repo : String := ""
   deriving DecidableEq, Repr, Inhabited
 
+/-- The columns of table workspace, key columns first. -/
+def Workspace.columns : List String := ["path", "agent", "branch", "base", "ro", "repo"]
+
 instance : Row Workspace where
   table := "workspace"
-  cols := ["path", "agent", "branch", "base", "ro", "repo"]
+  cols := Workspace.columns
   nkey := 2
   enc w := [.text w.path, .text w.agent, oS w.branch, oS w.base, oI w.ro, .text w.repo]
   dec v := do
-    pure { path := ← (col v 0).key, agent := ← (col v 1).key, branch := ← (col v 2).os, base := ← (col v 3).os,
-           ro := ← (col v 4).oi, repo := ← (col v 5).key }
+    let c := cellAt Workspace.columns v
+    pure { path := ← (c 0).key, agent := ← (c 1).key, branch := ← (c 2).os, base := ← (c 3).os,
+           ro := ← (c 4).oi, repo := ← (c 5).key }
 
 /-- One CI run watchd polled (table ci). -/
 structure Ci where
@@ -687,15 +753,19 @@ structure Ci where
 /-- A run that finished and was not cancelled. -/
 def Ci.finished (c : Ci) : Bool := c.status == some .completed && c.conclusion.any (· != .cancelled)
 
+/-- The columns of table ci, key columns first. -/
+def Ci.columns : List String := ["id", "sha", "status", "conclusion", "url", "created", "updated", "failed", "workflow"]
+
 instance : Row Ci where
   table := "ci"
-  cols := ["id", "sha", "status", "conclusion", "url", "created", "updated", "failed", "workflow"]
+  cols := Ci.columns
   nkey := 1
   enc c := [.int c.id, oS c.sha, oS (c.status.map RunStatus.text), oS (c.conclusion.map Conclusion.text), oS c.url, oS c.created, oS c.updated, oS c.failed,
     oS c.workflow]
   dec v := do
-    pure { id := ← (col v 0).id, sha := ← (col v 1).os, status := (← (col v 2).os).map RunStatus.ofText, conclusion := (← (col v 3).os).map Conclusion.ofText,
-           url := ← (col v 4).os, created := ← (col v 5).os, updated := ← (col v 6).os, failed := ← (col v 7).os,
-           workflow := ← (col v 8).os }
+    let c := cellAt Ci.columns v
+    pure { id := ← (c 0).id, sha := ← (c 1).os, status := (← (c 2).os).map RunStatus.ofText, conclusion := (← (c 3).os).map Conclusion.ofText,
+           url := ← (c 4).os, created := ← (c 5).os, updated := ← (c 6).os, failed := ← (c 7).os,
+           workflow := ← (c 8).os }
 
 end SwarmLean
