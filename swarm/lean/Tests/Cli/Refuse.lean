@@ -17,9 +17,9 @@ def test_refuse_task_row (t : T) : IO Unit := do
   t.agent "a"
   t.sw_ "a" ["task", "add", "t1"]
   t.q_ "update task set state='clamed' where id=1"
-  refuses t ["task", "show", "1"] "swarm.db: task #1: unknown task state 'clamed'"
-  refuses t ["board"] "swarm.db: task #1: unknown task state 'clamed'"
-  refuses t ["state", "--json", "--view", "swarms"] "swarm.db: task #1: unknown task state 'clamed'"
+  refuses t ["task", "show", "1"] "swarm.db: task #1: state: unknown task state 'clamed'"
+  refuses t ["board"] "swarm.db: task #1: state: unknown task state 'clamed'"
+  refuses t ["state", "--json", "--view", "swarms"] "swarm.db: task #1: state: unknown task state 'clamed'"
 
 def test_refuse_agent_row (t : T) : IO Unit := do
   t.agent "a"

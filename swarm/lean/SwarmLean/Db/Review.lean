@@ -311,7 +311,7 @@ def lapse (now : Int) (k : Option String) (db : Db) : Db :=
       match last with
       | some e =>
         if t.status ≠ .ready || e.kind != some "review-reserve" || e.data != some (key ++ o) then db else
-        let gone := !db.agents.any fun x => x.name == o && x.ended.isNone
+        let gone := !db.agents.any (fun x => x.name == o && x.ended.isNone) && !db.skips "agent" o  -- skipped: there, unread
         if !gone && now - e.ts.getD 0 < RESERVE_TTL then db else
         let db := (db.set t.id fun x => { x with state := .ready none }).log now none "review-unreserve" none (some s!"#{d t.id} {o}")
         tellUnstaffed now k t.id (t.title.getD "")

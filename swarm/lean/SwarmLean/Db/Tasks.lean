@@ -113,6 +113,9 @@ def depsOf (r : Task) : List Int := (commaPieces (r.deps.getD "")).filterMap par
 def undone (db : Db) (r : Task) : List Task :=
   (depsOf r).filterMap fun i => (db.find i).filter (·.status ≠ .completed)
 
+/-- The deps of `r` whose rows the read skipped (they do not decode): not known done, so `r` waits on them. -/
+def unreadDeps (db : Db) (r : Task) : List Int := (depsOf r).filter fun i => db.skips "task" (toString i)
+
 /-- Ready, Proposed and Backlog tasks whose deps name `tid` (tasks.waiters). -/
 def waiters (db : Db) (tid : Int) : List Task :=
   db.tasks.filter fun t => t.status.preStart && match t.deps with
@@ -166,7 +169,7 @@ def boardLe (red : Task → Nat) (a b : Task) : Bool :=
 
 /-- Ready tasks with every dep completed and no pending stop, red first then by place (tasks.pool). -/
 def pool (db : Db) : List Task :=
-  ((db.tasks.filter fun t => t.status = .ready && !blockedByDeps db t).mergeSort (boardLe redKey)).filter
+  ((db.tasks.filter fun t => t.status = .ready && !blockedByDeps db t && (unreadDeps db t).isEmpty).mergeSort (boardLe redKey)).filter
     (!stopPending db ·)
 
 /-- `#3, #5` (tasks.ids). -/

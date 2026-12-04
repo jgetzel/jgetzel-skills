@@ -214,6 +214,7 @@ end Rec
 instance : Store (RecM M) where
   run t := modifyGet fun s => let (db, a) := t.onDb s.db; (a, { s with db, commits := s.commits ++ [db] })
   view ss f := modifyGet fun s => (f (s.db.slice ss []), s)
+  skipped := pure []
 instance : Clock (RecM M) where
   now := Rec.ask M.now
   hhmm t := Rec.ask (M.hhmm · t)

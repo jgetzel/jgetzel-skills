@@ -206,6 +206,8 @@ def claimSels (r : Task) : List Sel :=
 lease's end); else reopened (`reapTask`), and a hung owner's reopen told to the communicator. True when it reopened it. -/
 def reapClaim (r : Task) (t : Int) (hhmm : String) (comms : Option String) (bg : List String)
     (live : Option (List String)) (db : Db) : Db × Bool :=
+  -- an owner whose row does not decode is there, unread: its claim is kept
+  if r.owner.any (db.skips "agent") then (db, false) else
   let o := r.owner.bind db.agent
   let comp := o.any fun a => Compact.compacting db.events a.name (a.last_active.getD 0) t
   let hung := o.any (hungNow db.events)
@@ -301,6 +303,8 @@ def sweep (comms : Option String) (dry : Bool) (notLanded : List String) (dir : 
   let some first := lines.head? | return ([], notLanded)
   let main ← real (first.drop 9).toString
   let db ← Store.view sweepSels id
+  -- a live agent whose row does not decode may work in any of them: sweep none
+  if !(db.skipped "agent").isEmpty then return ([], notLanded)
   let prot ← Workspaces.protectedOf db (some main)
   let bs ← Bases.refs prot (some main)
   let wts ← (wtLines lines.tail).mapM fun (p, br) => return (← real p, br)
@@ -451,6 +455,7 @@ def quietSels : Txn (List Sel) := do
 re-armed by a task add or claim since the last `quiet`): the stayers, by name. A task is the swarm's as its board lists
 it (`mine`, `Swarms.mineIds`) or when its agent lands it (`ofSwarm`, board #135); without a swarm every task is. -/
 def quietEdge (envComms : Option String) (comms : String) (mine : Option (Std.HashSet Int)) (db : Db) : Option (List Agent) :=
+  if !(db.skipped "task").isEmpty then none else  -- an open task that does not decode may be the swarm's
   if db.tasks.any fun x => (x.status = .ready || x.status = .inProgress || x.status = .needsInput || x.status = .inReview) &&
       (mine.all (·.contains (x.id : Int)) || ofSwarm db x) then none else
   let q := ((db.events.filter (·.kind == some "quiet")).getLast?.map (·.id)).getD 0
@@ -843,7 +848,7 @@ def autoSpawn (t : Int) (comms : String) (opts : Opts) (offered : List Int := []
     (db.tasks.filter (·.status = .inProgress)).filterMap (·.owner)
   let mut members := ((Agents.live db).filter fun a => a.name != comms && !revs.contains a.name).length
   let pre := if comms.endsWith "comms" then String.ofList (comms.toList.take (comms.length - 5)) else comms ++ "-"
-  let mut top := (db.agents.filterMap (numbered pre ·.name)).foldl max 0
+  let mut top := ((db.agents.map (·.name) ++ db.skipped "agent").filterMap (numbered pre)).foldl max 0
   -- "until,delay,name" after a failed launch
   let (boUntil, boDelay, boName) : Int × Int × Option String := match (db.getMeta "spawn_backoff").bind (·.v) with
     | some v => match v.splitOn "," with
@@ -923,10 +928,10 @@ def repoSweep (comms : Option String) (notLanded : List String) : m (List String
   if let some mn := main then sweepBranches mn ((db0.agents.filter (·.ended.isSome)).map (·.name)) prot
   return notLanded
 
-/-- Repo lock `l` dropped if its holder is no live agent of any swarm and the lock is still its (read before); true when
-it dropped it. -/
+/-- Repo lock `l` dropped if its holder is no live agent of any swarm (a holder whose row does not decode may be one)
+and the lock is still its (read before); true when it dropped it. -/
 def reapHolderGone (l : Lock) (t : Int) (db : Db) : Db × Bool :=
-  if (Agents.live db).any (some ·.name == l.agent) || !db.locks.any (fun x => x.path == l.path && x.agent == l.agent) then (db, false)
+  if (Agents.live db).any (some ·.name == l.agent) || l.agent.any (db.skips "agent") || !db.locks.any (fun x => x.path == l.path && x.agent == l.agent) then (db, false)
   else
     let db := { db with locks := db.locks.filter fun x => !(x.path == l.path && x.agent == l.agent) }
     (db.log t l.agent "reap" (some l.path) (some "holder gone"), true)

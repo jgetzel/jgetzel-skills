@@ -1,4 +1,5 @@
 import Tests.Cli.Away
+import Tests.Cli.BadRows
 import Tests.Cli.Bases
 import Tests.Cli.Comms
 import Tests.Cli.Compute
@@ -34,6 +35,7 @@ namespace SwarmLean.Tests.Cli
 /-- (spec, its tests). -/
 def specs : List (String × List Case) := [
   ("cli_away_spec", Away.tests),
+  ("cli_badrows_spec", BadRows.tests),
   ("cli_bases_spec", Bases.tests),
   ("cli_comms_spec", Comms.tests),
   ("cli_compute_spec", Compute.tests),

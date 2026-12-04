@@ -35,6 +35,8 @@ def main (args0 : List String) : IO UInt32 := do
     | none => noCommand args
     | some (g, spec) =>
       let ctx : Ctx := (← Ctx.new)
+      -- watchd's reads skip a row that does not decode, and its tick reports it; a command's refuse it
+      if w == "watchd" then ctx.lenient.set true
       try
         match ← (Dispatch.run g spec rest).run ctx with
         | .ok code => pure code
