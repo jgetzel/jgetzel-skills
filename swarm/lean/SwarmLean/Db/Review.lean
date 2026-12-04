@@ -176,6 +176,11 @@ def Verdict.code : Verdict → Bool
   | .pass | .changes _ => true
   | _ => false
 
+/-- A note held on task `id` for its next owner: the whole `text`, as a message to `#id` and its `task-note` event. -/
+def holdNote (now : Int) (me : String) (id : Int) (text : String) (db : Db) : Db :=
+  let db := (Msgs.post db now (Msgs.Who.ofText me) (.task id.toNat) text false (some "task-note")).1
+  db.log now (some me) "task-note" (some (Notes.box id)) (some s!"#{d id} {text}")
+
 /-- Closes each open review task of `id` whose targets all have a verdict, its evidence the last verdict (`ev`). -/
 def closeDone (now : Int) (id : Int) (ev : String) (db : Db) : Db :=
   let waits (t : Task) : Bool := (targets t).any fun x => (db.find x).any fun r =>
@@ -184,7 +189,7 @@ def closeDone (now : Int) (id : Int) (ev : String) (db : Db) : Db :=
   (openOf db id).foldl (fun db t =>
     if waits t then db else
     (db.set t.id fun x => { x with state := x.state.toCompleted, evidence := some ev, done_at := some now }).log now
-      t.owner "done" none (some s!"#{d t.id} {ev}")) db
+      t.owner "done" none (some s!"#{d t.id} {oneLine ev}")) db
 
 /-- `task verdict`: verdict `v` on task `id` by its reviewer (or the communicator, or the user); the verdict logged and
 noted on the task, its review closed once each of its targets has one. -/
@@ -210,7 +215,7 @@ def verdict (c : Ctx) (cap : Nat) (id : Int) (v : Verdict) (db : Db) : Db × Exc
         .ok (db.log c.now (some c.me) "done" none (some s!"#{d id} {sha} review passed"), s!"#{d id} passed review: completed")
       | .changes w =>
         let k := (round db id)
-        let items := s!"Review round {k}{match rid with | some x => s!" (#{d x})" | none => ""} asked for changes: {oneLine w}"
+        let items := s!"Review round {k}{match rid with | some x => s!" (#{d x})" | none => ""} asked for changes:\n{w}"
         let back (t : Task) : Task :=
           let p : Priority := if t.priority = .urgent then .urgent else .high
           let b := (match py t.body with | some b => b ++ "\n\n" | none => "") ++ items
@@ -242,32 +247,32 @@ def verdict (c : Ctx) (cap : Nat) (id : Int) (v : Verdict) (db : Db) : Db × Exc
       | .ready =>
         let db := Queue.toEnd id (db.set id fun t => { t with state := .ready t.assignee })
         .ok (db.log c.now (some c.me) "task-ready" none (some s!"#{d id} by review"), s!"#{d id} Ready")
-      | .rewrite b _ =>
+      | .rewrite b w =>
         let old := (py r.body).getD ""
         let db := db.set id fun t => { t with state := .ready t.assignee, body := some b, spec := some b }
-        let db := (Msgs.post db c.now (Msgs.Who.ofText c.me) (.task id.toNat) s!"The body before the proposal review rewrote it:\n{old}" false (some "task-note")).1
-        let db := db.log c.now (some c.me) "task-note" (some (Notes.box id)) (some s!"#{d id} the body before the rewrite: {oneLine old}")
+        let why := (py (some (strip w))).map (fun w => s!" ({w})") |>.getD ""
+        let db := holdNote c.now c.me id s!"The proposal review rewrote the body{why}. The body before:\n{old}" db
         let db := Queue.toEnd id db
         .ok (db.log c.now (some c.me) "task-ready" none (some s!"#{d id} rewritten by review"), s!"#{d id} rewritten and Ready")
-      | .fold into _ =>
+      | .fold into w =>
         match db.find into with
         | none => .error s!"no task #{d into}"
         | some m =>
           if m.status.closed || into == id then .error s!"#{d into} is {m.status.name}; fold into an open task"
           else
           let db := db.set id fun t => { t with state := t.state.toDuplicate into.toNat, dropped_at := some c.now }
-          let fold := s!"Folded from #{d id} by review: {cont (r.title.getD "")}\n{request r}"
-          let db := (Msgs.post db c.now (Msgs.Who.ofText c.me) (.task into.toNat) fold false (some "task-note")).1
-          let db := db.log c.now (some c.me) "task-note" (some (Notes.box into)) (some s!"#{d into} {oneLine fold}")
+          let fold := s!"Folded from #{d id} by review: {cont (r.title.getD "")}\nWhy: {strip w}\n{request r}"
+          let db := holdNote c.now c.me into fold db
           .ok (db.log c.now (some c.me) "task-duplicate" none (some s!"#{d id} #{d into}"), s!"#{d id} folded into #{d into}")
       | .reject w =>
         let db := db.set id fun t => { t with state := t.state.toCancelled, dropped_at := some c.now, note := some (oneLine w) }
+        let db := holdNote c.now c.me id s!"Rejected by review: {w}" db
         .ok (db.log c.now (some c.me) "drop" none (some s!"#{d id} rejected by review"), s!"#{d id} rejected")
     match res with
     | .error e => (db, .error e)
     | .ok (db, out) =>
       let db := db.log c.now (some c.me) "task-note" none (some s!"#{d id} {text}")
-      let ev := match v with | .changes w => s!"changes: {oneLine w}" | .pass => "pass" | _ => "triaged"
+      let ev := match v with | .changes w => s!"changes: {w}" | .pass => "pass" | _ => "triaged"
       (Queue.tidy (closeDone c.now id ev db), .ok out)
 
 /-- Why `c.me` may not close or give back task `id` itself while a review of it is open (none: it may). -/
