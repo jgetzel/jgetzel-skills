@@ -44,6 +44,7 @@ where
     let some r := db.find tid | throw (.die s!"no task #{d tid}")
     let u := undone db r
     if !u.isEmpty then throw (.die s!"#{d tid} waits on {idsText (u.map (·.id : Task → Int))}")
+    if !(unreadDeps db r).isEmpty then throw (.die s!"#{d tid} waits on {idsText (unreadDeps db r)}, which do not decode")
     if r.status ≠ .ready then throw (.lost s!"task #{d tid} is {r.status.name}{owned r}")
     if stopPending db r then throw (.lost s!"task #{d tid} waits for {r.stop_to.getD "nil"} to read its stop")
     let db := db.set tid fun t => { t with state := .inProgress name (now + LEASE),

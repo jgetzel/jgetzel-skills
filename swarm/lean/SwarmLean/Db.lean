@@ -22,12 +22,29 @@ structure Db where
   msgNext : Nat := 1
   eventNext : Nat := 1
   swarm : String := ""
+  /-- the rows the read skipped because they do not decode (watchd's reads only, `Store.skipped`), as (table, key
+  cells as text): they are there, unread; nothing may take one for gone -/
+  bad : List (String × String) := []
+  /-- the agents a skipped task, lock or worktree row names: kept as if they held it (nothing ends them for want of it) -/
+  held : List String := []
   deriving DecidableEq, Repr, Inhabited
 
 /-- A table of the schema. -/
 inductive Table
   | agent | msg | cursor | task | lock | conflict | pairkey | «meta» | event | workspace | ci
   deriving DecidableEq, Repr
+
+/-- The table named `t` in the schema. -/
+def Table.ofName : String → Option Table
+  | "agent" => some .agent | "msg" => some .msg | "cursor" => some .cursor | "task" => some .task | "lock" => some .lock
+  | "conflict" => some .conflict | "pairkey" => some .pairkey | "meta" => some .«meta» | "event" => some .event
+  | "workspace" => some .workspace | "ci" => some .ci | _ => none
+
+/-- Whether the read skipped row `key` of table `t`: it is in the db but does not decode. -/
+def Db.skips (db : Db) (t key : String) : Bool := db.bad.contains (t, key)
+
+/-- The keys of the rows of table `t` the read skipped. -/
+def Db.skipped (db : Db) (t : String) : List String := db.bad.filterMap fun (x, k) => if x == t then some k else none
 
 /-- The task with id `i`. -/
 def Db.find (db : Db) (i : Int) : Option Task := db.tasks.find? (fun t => (t.id : Int) == i)

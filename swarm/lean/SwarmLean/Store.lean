@@ -8,6 +8,9 @@ writes nothing. -/
 class Store (m : Type → Type) where
   run {α : Type} : Txn α → m α
   view {α : Type} : List Sel → (Db → α) → m α
+  /-- The rows the reads skipped since the last call, each once, with the swarms it belongs to: only a store that reads
+  leniently (watchd's) skips a row that does not decode; the others refuse the read. -/
+  skipped : m (List Skipped)
 
 /-- What a command's transactions see of the machine's db: one swarm's agents, knobs and events, and one repo's locks,
 CI runs and worktrees. Swarm `''` is a repo's own (watchd's per-repo loop): its knobs at meta scope `repo:<path>`, its

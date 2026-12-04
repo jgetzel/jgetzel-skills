@@ -164,6 +164,7 @@ def whyNot (db : Db) (t : Task) : Option String :=
   else if let some a := py t.assignee then some s!"assigned to {a}"
   else if isContainer db t then some "has open sub-issues"
   else if (pool db).any (·.id == t.id) then none
+  else if !(unreadDeps db t).isEmpty then some s!"waiting on {idsText (unreadDeps db t)} (rows that do not decode)"
   else match undone db t with
     | [] => if stopPending db t then some s!"waits for {t.stop_to.getD "nil"} to read its stop" else some t.status.name
     | u => some ("waiting on " ++ idsText (u.map fun x => (x.id : Int)) ++

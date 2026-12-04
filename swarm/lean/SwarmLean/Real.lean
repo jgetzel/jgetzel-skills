@@ -9,13 +9,18 @@ import Lean.Data.Json
 namespace SwarmLean
 open Sqlite
 
-/-- What the real monad carries: the connection, opened at the first transaction, and the scope, resolved then. -/
+/-- What the real monad carries: the connection, opened at the first transaction, and the scope, resolved then;
+whether reads skip the rows that do not decode (`lenient`: watchd's process, `Main`), and those they skipped since
+`Store.skipped` last took them. -/
 structure Ctx where
   conn : IO.Ref (Option Conn)
   scope : IO.Ref (Option Scope)
+  lenient : IO.Ref Bool
+  skipped : IO.Ref (List Skipped)
 
-/-- A context with no connection yet and the scope unresolved. -/
-def Ctx.new : IO Ctx := return { conn := ← IO.mkRef none, scope := ← IO.mkRef none }
+/-- A context with no connection yet, the scope unresolved, and reads that refuse a row that does not decode. -/
+def Ctx.new : IO Ctx :=
+  return { conn := ← IO.mkRef none, scope := ← IO.mkRef none, lenient := ← IO.mkRef false, skipped := ← IO.mkRef [] }
 
 /-- The real monad: IO with the connection, and an early exit. -/
 abbrev App := ExceptT Exit (ReaderT Ctx IO)
@@ -184,11 +189,20 @@ def nextId (c : Conn) (t : String) : IO Nat := do
   let get (rows : Array (Array Val)) : Nat := match rows[0]?.bind (·[0]?) with | some (Val.int i) => i.toNat | _ => 0
   return max (get seq) (get mx) + 1
 
-/-- The rows of a row type's table that `cond` (a where clause over `ps`) selects, in key order. -/
-def loadWhere [Row α] (c : Conn) (cond : String) (ps : List Val) : IO (List α) := do
+/-- The rows a select returned, decoded in key order: with `lenient`, those that do not decode are skipped and
+returned beside them; else the first of them fails the read. -/
+def decodeAs [Row α] (lenient : Bool) (rows : Array (Array Val)) : IO (List α × List Skipped) :=
+  if lenient then return decodeSome rows.toList else return (← IO.ofExcept (decodeRows rows.toList), [])
+
+/-- The rows of a row type's table that `cond` (a where clause over `ps`) selects, in key order (`decodeAs`). -/
+def loadWhereSome [Row α] (c : Conn) (lenient : Bool) (cond : String) (ps : List Val) : IO (List α × List Skipped) := do
   let cols := Row.cols α
   let rows ← c.query s!"select {", ".intercalate cols} from {Row.table α} where {cond} order by {", ".intercalate (cols.take (Row.nkey α))}" ps
-  IO.ofExcept (decodeRows rows.toList)
+  decodeAs lenient rows
+
+/-- The rows of a row type's table that `cond` (a where clause over `ps`) selects, in key order. -/
+def loadWhere [Row α] (c : Conn) (cond : String) (ps : List Val) : IO (List α) :=
+  return (← loadWhereSome c false cond ps).1
 
 /-- The meta rows swarm `s` sees that `cond` selects: the machine's keys and those of meta scope `ms` (the swarm's own
 by default), and `comms` from its swarm row. -/
@@ -256,83 +270,157 @@ def scopeCond (sc : Scope) : Table → Option (String × List Val)
     else some ("(repo=? or agent in (select name from agent where swarm=?))", [.text sc.repo, .text sc.swarm])
   | _ => none
 
-/-- The rows of a row type's table that select `s` picks, in the scope `sc`, in key order: one indexed select. -/
-def selRows [Row α] (c : Conn) (sc : Scope) (s : Sel) : IO (List α) := do
+/-- The rows of a row type's table that select `s` picks, in the scope `sc`, in key order: one indexed select; with
+`lenient`, those that do not decode beside them (`decodeAs`). -/
+def selRows [Row α] (c : Conn) (sc : Scope) (lenient : Bool) (s : Sel) : IO (List α × List Skipped) := do
   let (w, ps) := s.cond.sql
   let (w, ps) := match if s.inScope then scopeCond sc s.table else none with
     | some (sw, sps) => (s!"{sw} and ({w})", sps ++ ps)
     | none => (w, ps)
   let ks := (Row.cols α).take (Row.nkey α)
   match s.last with
-  | none => loadWhere c w ps
+  | none => loadWhereSome c lenient w ps
   | some n =>
     let rows ← c.query s!"select {", ".intercalate (Row.cols α)} from {Row.table α} where {w} order by {", ".intercalate (ks.map (· ++ " desc"))} limit {n}" ps
-    IO.ofExcept (decodeRows rows.toList)
+    decodeAs lenient rows
 
 /-- Rows in key order with one of each key. -/
 def dedupKeys [Row α] : List α → List α
   | a :: b :: l => if Row.key a == Row.key b then dedupKeys (a :: l) else a :: dedupKeys (b :: l)
   | l => l
 
-/-- The rows of table `t` that any of the selects `ss` of it picks, in scope `sc`. -/
-def unionRows [Row α] (c : Conn) (sc : Scope) (t : Table) (ss : List Sel) : IO (List α) := do
+/-- The rows of table `t` that any of the selects `ss` of it picks, in scope `sc`; with `lenient`, those that do
+not decode beside them, each once. -/
+def unionRows [Row α] (c : Conn) (sc : Scope) (lenient : Bool) (t : Table) (ss : List Sel) : IO (List α × List Skipped) := do
   match ss.filter (·.table == t) with
-  | [] => return []
-  | [s] => selRows c sc s
-  | l => return dedupKeys (sortRows (← l.flatMapM (selRows c sc)))
+  | [] => return ([], [])
+  | [s] => selRows c sc lenient s
+  | l =>
+    let rs ← l.mapM (selRows (α := α) c sc lenient)
+    return (dedupKeys (sortRows (rs.flatMap (·.1))), Skipped.dedup (rs.flatMap (·.2)))
 
 /-- The meta rows scope `sc` sees that select `sel` picks (`loadMetasWhere`, filtered). -/
 def selMetas (c : Conn) (sc : Scope) (sel : Sel) : IO (List Meta) :=
   return sel.pick (← loadMetasWhere c sc.swarm sel.cond sc.metaName)
 
-/-- The slice of the db the selects `ss` pick in scope `sc`, with the next ids of `next` (`Db.slice` of the model). -/
-def readSlice (c : Conn) (sc : Scope) (ss : List Sel) (next : List Table) : IO Db := do
+/-- The slice of the db the selects `ss` pick in scope `sc`, with the next ids of `next` (`Db.slice` of the model);
+with `lenient`, the rows that do not decode are left out of it, named in its `bad`, and returned beside it. -/
+def readSliceSome (c : Conn) (sc : Scope) (lenient : Bool) (ss : List Sel) (next : List Table) : IO (Db × List Skipped) := do
   let metas ← match ss.filter (·.table == .«meta») with
     | [] => pure []
     | l => do pure (dedupKeys (sortRows (← l.flatMapM (selMetas c sc))))
-  return {
-    agents := ← unionRows c sc .agent ss, msgs := ← unionRows c sc .msg ss, cursors := ← unionRows c sc .cursor ss,
-    tasks := ← unionRows c sc .task ss, locks := ← unionRows c sc .lock ss, conflicts := ← unionRows c sc .conflict ss,
-    pairkeys := ← unionRows c sc .pairkey ss, metas, events := ← unionRows c sc .event ss,
-    workspaces := ← unionRows c sc .workspace ss, cis := ← unionRows c sc .ci ss,
+  let (agents, b1) ← unionRows c sc lenient .agent ss
+  let (msgs, b2) ← unionRows c sc lenient .msg ss
+  let (cursors, b3) ← unionRows c sc lenient .cursor ss
+  let (tasks, b4) ← unionRows c sc lenient .task ss
+  let (locks, b5) ← unionRows c sc lenient .lock ss
+  let (conflicts, b6) ← unionRows c sc lenient .conflict ss
+  let (pairkeys, b7) ← unionRows c sc lenient .pairkey ss
+  let (events, b8) ← unionRows c sc lenient .event ss
+  let (workspaces, b9) ← unionRows c sc lenient .workspace ss
+  let (cis, b10) ← unionRows c sc lenient .ci ss
+  let bad := (b1 ++ b2 ++ b3 ++ b4 ++ b5 ++ b6 ++ b7 ++ b8 ++ b9 ++ b10).map ({ · with readBy := sc.swarm })
+  let db : Db := {
+    agents, msgs, cursors, tasks, locks, conflicts, pairkeys, metas, events, workspaces, cis
     taskNext := ← if next.contains .task then nextId c "task" else pure 0
     msgNext := ← if next.contains .msg then nextId c "msg" else pure 0
     eventNext := ← if next.contains .event then nextId c "event" else pure 0
-    swarm := sc.swarm }
+    swarm := sc.swarm
+    bad := bad.map fun s => (s.table, s.keyText)
+    held := bad.filterMap (·.holder) }
+  return (db, bad)
+
+/-- The slice of the db the selects `ss` pick in scope `sc`, with the next ids of `next`; a row that does not
+decode fails the read. -/
+def readSlice (c : Conn) (sc : Scope) (ss : List Sel) (next : List Table) : IO Db :=
+  return (← readSliceSome c sc false ss next).1
+
+/-- Refuses plan `p` when it writes a row the transaction skipped (`Stmt.writes`): such a row stays as it is. -/
+def refuseSkipped (bad : List Skipped) (p : List Stmt) : IO Unit :=
+  match bad.find? fun s => p.any (·.writes s) with
+  | some s => throw (IO.userError s!"{s.err} (a row that does not decode is never written)")
+  | none => pure ()
 
 /-- Runs a transaction's program on the connection, in scope `sc`. With `writes` false (a read transaction) it stops
-at the first write or guarded update, with none: the caller runs it again under BEGIN IMMEDIATE. -/
-def runTxnOn (c : Conn) (sc : Scope) (writes : Bool) : Txn α → IO (Option α)
+at the first write or guarded update, with none: the caller runs it again under BEGIN IMMEDIATE. With `skip`, its
+reads leave out the rows that do not decode and add them to it; `bad` are those it left out so far, which no
+statement of it may write (`refuseSkipped`). -/
+def runTxnOn (c : Conn) (sc : Scope) (writes : Bool) (skip : Option (IO.Ref (List Skipped)))
+    (bad : List Skipped := []) : Txn α → IO (Option α)
   | .done a => return some a
-  | .read ss n k => do runTxnOn c sc writes (k (← readSlice c sc ss n))
+  | .read ss n k => do
+    let (db, sk) ← readSliceSome c sc skip.isSome ss n
+    if let some r := skip then r.modify (· ++ sk)
+    runTxnOn c sc writes skip (bad ++ sk) (k db)
   | .write p k => do
-    if p.isEmpty then return ← runTxnOn c sc writes k
+    if p.isEmpty then return ← runTxnOn c sc writes skip bad k
     if !writes then return none
+    refuseSkipped bad p
     runStmts c (← (p.flatMap (scopeStmts sc)).mapM (agentSwarm c sc))
-    runTxnOn c sc writes k
+    runTxnOn c sc writes skip bad k
   | .guard s cond k => do
     if !writes then return none
+    refuseSkipped bad [s]
     let (w, cps) := cond.sql
     let mut n := 0
     for (q, ps) in (scopeStmt sc s).sql do
       n := n + (← c.exec (q ++ s!" and ({w})") (ps ++ cps))
-    runTxnOn c sc writes (k (n > 0))
+    runTxnOn c sc writes skip bad (k (n > 0))
 
 /-- The statement store's transaction (sw-global §3): the reads and the decision in a read transaction (BEGIN, no
 write lock), which ends there when it writes nothing; one that writes runs again, reads, decision and plan, in one BEGIN
-IMMEDIATE (the decision is pure, so the second run is the transaction). Any error rolls back. -/
-def sqliteRun (c : Conn) (sc : Scope) (t : Txn α) (mine : Nat := DB_VERSION) : IO α := do
-  if let some a ← inTxn c "begin" (runTxnOn c sc false t) then return a
-  match ← inTxn c "begin immediate" (do checkWritable c mine; runTxnOn c sc true t) with
+IMMEDIATE (the decision is pure, so the second run is the transaction). Any error rolls back. With `skip`, the reads
+skip the rows that do not decode into it (`runTxnOn`). -/
+def sqliteRun (c : Conn) (sc : Scope) (t : Txn α) (mine : Nat := DB_VERSION) (skip : Option (IO.Ref (List Skipped)) := none) :
+    IO α := do
+  if let some a ← inTxn c "begin" (runTxnOn c sc false skip [] t) then return a
+  match ← inTxn c "begin immediate" (do checkWritable c mine; runTxnOn c sc true skip [] t) with
   | some a => return a
   | none => throw (IO.userError "swarm: a transaction stopped short under BEGIN IMMEDIATE")
 
+/-- Where a lenient read records what it skips: the context's list, or none when reads refuse such a row. -/
+def skipRef : App (Option (IO.Ref (List Skipped))) := do
+  let ctx ← read
+  return if ← ctx.lenient.get then some ctx.skipped else none
+
+/-- The live swarms a skipped row belongs to: an agent's, cursor's or worktree's agent's swarm, a task's through its
+repos (`task_repo`, `swarm_repo`: a repo two swarms staff gives both), an event's, a message's addressee's, a lock's
+repo's, a conflict's first agent's; else its holder's (a task's owner, a lock's agent); else the swarm whose scope
+read it, if any. -/
+def ownerSwarms (c : Conn) (s : Skipped) : IO (List String) := do
+  let live := "(select name from swarm where ended is null)"
+  let at_ (i : Nat) : List Val := (s.key[i]?).toList
+  let q (sql : String) (ps : List Val) : IO (List String) := return texts (← c.query sql ps)
+  let l ← match s.table with
+    | "agent" | "cursor" | "conflict" | "pairkey" => q s!"select swarm from agent where name = ? and swarm in {live}" (at_ 0)
+    | "workspace" => q s!"select swarm from agent where name = ? and swarm in {live}" (at_ 1)
+    | "task" => q s!"select distinct sr.swarm from task_repo tr join swarm_repo sr on sr.repo = tr.repo where tr.task = ? \
+        and sr.swarm in {live} order by sr.swarm" (at_ 0)
+    | "event" => q s!"select swarm from event where id = ? and swarm in {live}" (at_ 0)
+    | "msg" => q s!"select a.swarm from msg m join agent a on a.name = m.dest where m.id = ? and a.swarm in {live}" (at_ 0)
+    | "lock" => q s!"select swarm from swarm_repo where repo = ? and swarm in {live} order by swarm" (at_ 0)
+    | _ => pure []
+  let l ← if !l.isEmpty then pure l else match s.holder with
+    | some h => q s!"select swarm from agent where name = ? and swarm in {live}" [.text h]
+    | none => pure []
+  return if l.isEmpty && s.readBy != "" then [s.readBy] else l
+
 instance : Store App where
-  run t := do sqliteRun (← theConn) (← theScope) t
+  run t := do sqliteRun (← theConn) (← theScope) t (skip := ← skipRef)
   view ss f := do
     let c ← theConn
     let sc ← theScope
-    return f (← inTxn c "begin" (readSlice c sc ss []))
+    let skip ← skipRef
+    let (db, sk) ← inTxn c "begin" (readSliceSome c sc skip.isSome ss [])
+    if let some r := skip then r.modify (· ++ sk)
+    return f db
+  skipped := do
+    let r := (← read).skipped
+    let l := Skipped.dedup (← r.get)
+    r.set []
+    if l.isEmpty then return []
+    let c ← theConn
+    l.mapM fun s => do return { s with swarms := ← ownerSwarms c s }
 
 instance : Scoped App where
   within sc x := ExceptT.mk fun ctx => do
