@@ -151,6 +151,34 @@ def test_changes_requeue_then_new_round (t : T) : IO Unit := do
   let body := ((← col t 3 "body").getStr?.toOption.getD "")
   eq ((body.splitOn "x.lean:3").length) 1
 
+/-- A --why over 2,000 characters with newlines, as a reviewer's blocking items are. -/
+def longWhy : String :=
+  "Blocking items (review round 1):\n" ++ "\n".intercalate ((List.range 30).map fun i =>
+    s!"{i + 1}. x.lean:{i} keeps the special case the request asks to remove; the rule: one general path, no case by name.")
+
+def test_changes_keeps_whole_why (t : T) : IO Unit := do
+  setup t; on t [("rounds", toJson "checklist")]
+  let sha ← rev t t.repo
+  t.sw_ "a" ["task", "done", "1", "--evidence", sha]
+  staff t 2 "r"
+  t.sw_ "r" ["task", "verdict", "1", "changes", "--why", longWhy] { hc := some "hc1" }
+  if longWhy.length ≤ 2000 then throw (IO.userError "longWhy is short")
+  has ((← col t 1 "body").getStr?.toOption.getD "") longWhy
+  -- the next round's checklist has every item too
+  t.sw_ "b" ["task", "claim", "1"]
+  t.sw_ "b" ["task", "done", "1", "--evidence", sha]
+  has ((← col t 3 "body").getStr?.toOption.getD "") "30. x.lean:29 keeps"
+  -- the review's evidence holds the items; on the board its lines are continuations, none a line of its own
+  let b := (← t.sw "comms" ["board", "--all"]).stdout
+  eq ((splitlines b).filter (·.startsWith "2. x.lean")).length 0
+
+def test_cap_keeps_whole_why (t : T) : IO Unit := do
+  setup t; on t [("cap", toJson 1)]
+  t.sw_ "a" ["task", "done", "1", "--evidence", ← rev t t.repo]
+  staff t 2 "r"
+  t.sw_ "r" ["task", "verdict", "1", "changes", "--why", longWhy] { hc := some "hc1" }
+  has ((← col t 1 "body").getStr?.toOption.getD "") longWhy
+
 def test_checklist_rounds (t : T) : IO Unit := do
   setup t; on t [("rounds", toJson "checklist")]
   let sha ← rev t t.repo
@@ -194,13 +222,16 @@ def test_proposal_verdicts (t : T) : IO Unit := do
   t.sw_ "comms" ["task", "verdict", "2", "ready"]
   eq (← state t 2) "ready"
   put (t.d ++ "/b.md") "the general form"
-  t.sw_ "comms" ["task", "verdict", "3", "rewrite", "--body-file", t.d ++ "/b.md", "--why", "wider"]
+  t.sw_ "comms" ["task", "verdict", "3", "rewrite", "--body-file", t.d ++ "/b.md", "--why", longWhy]
   eq (← col t 3 "body") "the general form"; eq (← col t 3 "spec") "the general form"; eq (← state t 3) "ready"
-  has (← t.sw "comms" ["task", "show", "3"]).stdout "the body before the rewrite"
-  t.sw_ "comms" ["task", "verdict", "4", "fold", "--into", "1", "--why", "part of it"]
+  has (← t.sw "comms" ["task", "show", "3"]).stdout "The proposal review rewrote the body"
+  has (← t.sw "comms" ["task", "show", "3", "--json"]).stdout "30. x.lean:29 keeps"
+  t.sw_ "comms" ["task", "verdict", "4", "fold", "--into", "1", "--why", longWhy]
+  has (← t.sw "comms" ["task", "show", "1", "--json"]).stdout "30. x.lean:29 keeps"
   eq (← state t 4) "duplicate"; eq (← col t 4 "dup_of") 1
-  t.sw_ "comms" ["task", "verdict", "5", "reject", "--why", "not needed"]
+  t.sw_ "comms" ["task", "verdict", "5", "reject", "--why", longWhy]
   eq (← state t 5) "cancelled"
+  has (← t.sw "comms" ["task", "show", "5", "--json"]).stdout "30. x.lean:29 keeps"
 
 def test_reviewers_knob (t : T) : IO Unit := do
   t.q_ "update swarm set comms='comms' where name='t'"
@@ -239,6 +270,8 @@ def tests : List Case := [
   ("test_mechanical_skips_review", test_mechanical_skips_review),
   ("test_pass", test_pass),
   ("test_changes_requeue_then_new_round", test_changes_requeue_then_new_round),
+  ("test_changes_keeps_whole_why", test_changes_keeps_whole_why),
+  ("test_cap_keeps_whole_why", test_cap_keeps_whole_why),
   ("test_checklist_rounds", test_checklist_rounds),
   ("test_cap_goes_to_comms", test_cap_goes_to_comms),
   ("test_comms_closes_and_cancels_review", test_comms_closes_and_cancels_review),

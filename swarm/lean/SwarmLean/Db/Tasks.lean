@@ -515,8 +515,8 @@ def unland (c : Ctx) (id : Int) (why : String) (db : Db) : Db × Except String U
     else if !isLander db c.comms c.me r then (db, .error (notLander id r))
     else if strip why == "" then (db, .error "--why is empty: say why it did not land")
     else
-      let why := oneLine why
       let db := db.set id (unlandF c.me why)
+      let why := oneLine why
       let p := (((db.find id).map (·.priority)).getD .high)
       let db := db.log c.now (some c.me) "task-unland" none (some s!"#{d id} {why}")
       let text := s!"{c.me} could not land #{d id} ({String.ofList ((r.land_sha.getD "-").toList.take 12)}): {why}. It is Ready again, priority {p.name}."
