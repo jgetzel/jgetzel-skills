@@ -49,6 +49,7 @@ instance : Store TM where
     let a ← (Store.view ss f : App _)
     (← h.after.get) ts
     pure a
+  skipped := (Store.skipped : App _)
 
 instance : Clock TM where
   now := (Clock.now : App _)

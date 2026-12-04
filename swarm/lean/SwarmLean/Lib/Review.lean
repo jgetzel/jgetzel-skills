@@ -105,7 +105,7 @@ def spawnPass (comms : String) (mine : List Int) (minFreeGib : Float) (t : Int) 
   let pre := (if comms.endsWith "comms" then String.ofList (comms.toList.take (comms.length - 5)) else comms ++ "-") ++ "rev"
   let num (s : String) : Option Nat :=
     if s.startsWith pre then let r := (s.drop pre.length).toString; if !r.isEmpty && r.all Char.isDigit then r.toNat? else none else none
-  let mut top := (db.agents.filterMap (num ·.name)).foldl max 0
+  let mut top := ((db.agents.map (·.name) ++ db.skipped "agent").filterMap num).foldl max 0
   let mut spawned := []
   let mut k := busy
   for r in waiting do

@@ -252,7 +252,7 @@ def stayMet (db : Db) (ciTs : String → Int) (n : String) (c : StayCond) (since
       else if db.events.any (fun e => e.kind == some "release" && late e && ((e.data.getD "").splitOn " ").head? == some s!"#{id}") then
         some s!"#{id} was released"
       else none
-    | none => some s!"#{id} is gone"
+    | none => if db.skips "task" (toString id) then none else some s!"#{id} is gone"  -- skipped: there, unread
   | .msg f =>
     (db.msgs.filter fun m => m.frm == some f && m.dest.any (Msgs.inbox db n).contains && m.ts.getD 0 ≥ since).getLast?.map
       fun m => s!"message #{m.id} from {f}"

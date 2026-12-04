@@ -156,7 +156,8 @@ cursor tables); `wts` the live agents' worktrees, `all` every worktree (`Workspa
 be offered. -/
 def reads (db : Db) (main : Option String) (wts : List (String × String)) (all : List (String × Option String)) (n : String)
     (pool : List Task := []) : Reads m where
-  claims := db.tasks.any fun t => t.owner == some n && (t.status = .inProgress || t.status = .needsInput)
+  -- a task, lock or worktree row naming it that does not decode is held as a claim
+  claims := db.tasks.any (fun t => t.owner == some n && (t.status = .inProgress || t.status = .needsInput)) || db.held.contains n
   locks := db.locks.any (·.agent == some n)
   job := do return (Machine.bgAgents db.agents (← Machine.procs)).lookup n
   unlanded := unlanded db n main wts all
@@ -277,7 +278,7 @@ def endStep (n : String) (hc : Option String) (force : Bool) (by_ : Option Strin
     | none => false
     | some r => force || (r.status == some .idle && r.hc == hc && r.stay.isNone &&
         !db.tasks.any (fun t => t.owner == some n && (t.status = .inProgress || t.status = .needsInput)) &&
-        !db.locks.any (·.agent == some n))
+        !db.locks.any (·.agent == some n) && !db.held.contains n)
   if !fine then (db, false) else
   let db := endRow db n now
   (db.log now (some n) "end" none (some ((if force then "forced" else "landed") ++ (match by_ with | some b => " by " ++ b | none => ""))), true)
