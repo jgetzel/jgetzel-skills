@@ -47,6 +47,8 @@ structure Ask where
   coresFixed : Bool := true
   memFixed : Bool := true
   steadyS : Int := STEADY
+  /-- How often (s), at most, a waiting request reads its machines again (`acquire`'s `reread`). -/
+  rereadS : Int := 60
 
 /-- Real idle cores of a machine: `ncpu - max busy claimed`, at least 0. -/
 def idleCores (l : Ls) : Float :=
@@ -66,9 +68,15 @@ def rankByIdle (xs : List (Option String × Option Float)) : List (Option String
 /-- Claims on one of `a.usable` and waits for room: the machine, the cores and the memory granted, or none (after saying why)
 when nothing can ever run it. The claims on the machines not chosen are released. A request no machine can ever fit does
 not wait: a defaulted size over the cap is lowered to it, and a sized request short of memory by unclaimed use on every
-machine it waits on for `steadyS` is lowered or refused (`short`), each with a stderr line; the wait line says which. -/
-def acquire {m : Type → Type} [Monad m] (h : Host m) (a : Ask) : m (Option (Option String × Int × Int)) := do
+machine it waits on for `steadyS` is lowered or refused (`short`), each with a stderr line; the wait line says which.
+While it waits, `reread` gives the candidates, the usable ones and their states anew (none: as they were), at most every
+`rereadS`: a machine that became usable is tried from then on (its ticket dated then), one no longer usable is dropped, and
+every machine tried is released at the end. -/
+def acquire {m : Type → Type} [Monad m] (h : Host m) (a : Ask)
+    (reread : m (Option (List (Option String) × List (Option String) × (Option String → String))) := pure none) :
+    m (Option (Option String × Int × Int)) := do
   let nameOf (c : Option String) := c.getD "here"
+  let mut a := a
   let mut won : Option (Option String × Int × Int) := none
   let mut first := true
   let mut told : Option String := none
@@ -86,9 +94,30 @@ def acquire {m : Type → Type} [Monad m] (h : Host m) (a : Ask) : m (Option (Op
     h.err (s!"{a.prog}: placing: " ++ ", ".intercalate (a.usable.map fun c =>
       s!"{nameOf c} " ++ match ranked.lookup c with | some (some x) => s!"{fixed x 1} idle" | _ => "unreachable") ++
       s!" → {nameOf (order.headD none)}")
+  let mut tried := a.usable
+  let mut lastRead ← h.now
   repeat
-    let mut seen : List (Option String × Try) := []
     let mut gone := false
+    if !first then
+      let now ← h.now
+      if now - lastRead ≥ a.rereadS then
+        lastRead := now
+        if let some (cands, usable, stateOf) ← reread then
+          let left := order.filter (!usable.contains ·)
+          let joined := usable.filter (!order.contains ·)
+          a := { a with cands, usable, stateOf }
+          if !left.isEmpty || !joined.isEmpty then
+            for c in left do release h c a.id
+            order := order.filter usable.contains ++ joined
+            tried := tried ++ joined.filter (!tried.contains ·)
+            let says := joined.map (fun c => s!"{nameOf c} joined") ++
+              left.map fun c => s!"{nameOf c} left ({if cands.contains c then stateOf c else "not in run.machines"})"
+            h.err (s!"{a.prog}: " ++ "; ".intercalate says ++ ": waiting on " ++ ", ".intercalate (order.map nameOf))
+            told := none
+            shortSince := none
+      -- a listed machine not connected now is one that did not answer: no reason to give up
+      gone := a.cands.any (!order.contains ·)
+    let mut seen : List (Option String × Try) := []
     for c in order do
       if won.isSome then break
       let holder := if c.isNone then s!"p{a.pid}" else "t"
@@ -115,7 +144,7 @@ def acquire {m : Type → Type} [Monad m] (h : Host m) (a : Ask) : m (Option (Op
         mem := g'
         first := true
         continue
-      for c in a.usable do release h c a.id
+      for c in tried do release h c a.id
       h.err (s!"{a.prog}: nothing can run this job: " ++ "; ".intercalate (a.cands.map fun c =>
         s!"{nameOf c}: " ++ match a.stateOf c, (seen.lookup c) with
           | "connected", some (.never x y) =>
@@ -160,7 +189,7 @@ def acquire {m : Type → Type} [Monad m] (h : Host m) (a : Ask) : m (Option (Op
           told := none
           continue
         | .refuse =>
-          for c in a.usable do release h c a.id
+          for c in tried do release h c a.id
           h.err (s!"{a.prog}: nothing can run this job: it needs {gi mem}G, and {why}, for {spanHM (now - since)}" ++
             (if a.memFixed then ". Lower --mem." else s!", under the {gi MIN_LOWER}G it could be lowered to."))
           return none
@@ -170,7 +199,7 @@ def acquire {m : Type → Type} [Monad m] (h : Host m) (a : Ask) : m (Option (Op
         told := some line
     h.sleep a.pollMs
   let some (chosen, got, gotMem) := won | return none
-  for c in a.usable do if c != chosen then release h c a.id
+  for c in tried do if c != chosen then release h c a.id
   return some (chosen, got, gotMem)
 
 /-- The environment of a job that holds `cs` cores and `mem_kb`, on top of `nixConfig` (NIX_CONFIG as it is). -/
