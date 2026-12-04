@@ -133,5 +133,19 @@ def w3 : Db := watch w2 (js s!"[\{\"number\":30,\"headRefName\":\"a/9\",\"headRe
 def w4 : Db := watch { w3 with tasks := w3.tasks ++ [{ id := 10, title := some "t10", state := .inProgress "a" (T0 + 100000), first_claimed_at := some (T0 - 60) }] }
   (js s!"[\{\"number\":40,\"headRefName\":\"a/10\",\"headRefOid\":\"h10\",\"baseRefName\":\"main\",\"state\":\"OPEN\",\"statusCheckRollup\":{okRollup}}]") false (now := T0 + 360)
 #guard (w4.msgs.filter (·.dest == some "a")).length == 2
+-- #576: a PR from the worktree branch of a finished task (`a/10`) neither closes nor wakes for the one task held (9)
+def merged10 : List Json := js s!"[\{\"number\":50,\"headRefName\":\"a/10\",\"headRefOid\":\"h10\",\"baseRefName\":\"main\",\"state\":\"MERGED\",\"mergedAt\":\"2030-01-01T00:00:00Z\",\"mergeCommit\":\{\"oid\":\"abcdef123\"},\"statusCheckRollup\":{okRollup}}]"
+def w5 : Db := { w0 with workspaces := [{ path := "/w", agent := "a", branch := some "a/10" }] }
+#guard let db := watch w5 merged10 true; (db.find 9).get!.status = .inProgress && db.msgs.isEmpty
+#guard let db := watch w5 (js s!"[\{\"number\":51,\"headRefName\":\"a/10\",\"headRefOid\":\"h10\",\"baseRefName\":\"main\",\"state\":\"OPEN\",\"statusCheckRollup\":{okRollup}}]") true; db.msgs.isEmpty
+-- a free-named worktree branch still closes the one held task
+#guard
+  let db := watch { w0 with workspaces := [{ path := "/w", agent := "a", branch := some "a/fix" }] } (js s!"[\{\"number\":52,\"headRefName\":\"a/fix\",\"headRefOid\":\"hf\",\"baseRefName\":\"main\",\"state\":\"MERGED\",\"mergedAt\":\"2030-01-01T00:00:00Z\",\"mergeCommit\":\{\"oid\":\"abcdef123\"},\"statusCheckRollup\":{okRollup}}]") false
+  (db.find 9).get!.status = .completed && (db.find 9).get!.evidence == some "PR #52 merged as abcdef1"
+#guard branchTask "a/10" == some 10 && branchTask "a/fix" == none && branchTask "a/b/10" == none && branchTask "/10" == none
+-- pr_ci: a done task's PR is not one from its owner's branch naming another task
+#guard
+  let db := { prDb with tasks := prDb.tasks.map ({ · with evidence := some "done" }) }
+  ((prCiApply T0 (js "[{\"number\":9,\"mergedAt\":\"2026-11-08T10:00:00Z\",\"mergeCommit\":{\"oid\":\"red\"},\"headRefName\":\"a/2\"}]") db).find 1).get!.pr == none
 -- flow none: no CI, so ci_poll asks nothing
 #guard !(ciPollGate T0 true 60 {}).2
