@@ -200,7 +200,9 @@ with subagents.
   `model`, or `model_if_same` when the implementer ran on it), which watchd spawns beside the auto-spawn number. The
   reviewer gets the request as filed, CLAUDE.md, the code, the board, `swarm task measure N` and the web, never an
   earlier round, and closes it: `swarm task verdict N pass`, or `changes --why "<blocking items>"` (Ready at the front
-  of the queue, High, the items appended to the body). The `cap`th (3rd) round of changes makes it yours, In Review
+  of the queue, High, the items appended to the body; reserved 10 min for its implementer while that agent is live, and
+  you are told when its implementer has ended or let it lapse and auto-spawn is 0, since then nothing staffs it). The
+  implementer is never held alive through review: a held agent counts against the max the reviewer needs. The `cap`th (3rd) round of changes makes it yours, In Review
   with you as its lander: `task done` or `task unland`. `proposals` files a fresh review per batch of Proposed tasks
   filed since reviewers were first on: `ready`, `rewrite --body-file`, `fold --into M`, `reject`. You and the user
   can give any verdict yourselves, and your `task done` or `unland` cancels an open review. Other settings: `rounds`

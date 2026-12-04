@@ -216,7 +216,7 @@ def submit (c : Ctx) (cap : Nat) (id : Int) (sha title body model : String) : Tx
 
 /-- `task verdict`: every task, the communicator and the live agents (of any swarm: a target's former owner). -/
 def verdict (c : Ctx) (cap : Nat) (id : Int) (v : Review.Verdict) : Txn (Except String String) :=
-  Txn.update [allTasks, Sels.metas ["comms"], { table := .agent, cond := .null "ended", inScope := false }] [.msg]
+  Txn.update [allTasks, Sels.metas ["comms", "agent_min"], { table := .agent, cond := .null "ended", inScope := false }] [.msg]
     (Review.verdict c cap id v)
 
 /-- Why `c.me` may not close task `id` itself: a review of it is open (`Review.underReview`). -/

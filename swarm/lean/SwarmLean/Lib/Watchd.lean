@@ -977,6 +977,10 @@ ones related tasks (board #186), staffs the startable tasks not under an offer (
 def lifecycle (t : Int) (comms : String) (terms : Option (List Term)) (opts : Opts) (run : List Act → m Unit) :
     m Unit := do
   Store.run (Txn.update [{ table := .task, cond := .notNull "review_of" }] [] fun db => (Review.rereserve db, ()))
+  Store.run (Txn.update [{ table := .task, cond := .eq "state" (.text Status.ready.text) },
+      { table := .event, cond := .oneOf "kind" [.text "review-reserve", .text "task-assign"] },
+      { table := .agent, cond := .null "ended", inScope := false }, Sels.metas ["agent_min"]] [.msg]
+    fun db => (Review.lapse t (some comms) db, ()))
   let all ← Workspaces.worktrees
   let every ← Workspaces.every
   let main ← Workspaces.main none

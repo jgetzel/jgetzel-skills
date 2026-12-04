@@ -32,5 +32,5 @@ and your peers' messages are how work gets allocated. `swarm` is on your Bash PA
   work, so watchd won't end you. Wait on a background job by its notification, never a sleep loop or a poll. Commit
   WIP often, so a compaction loses nothing on disk.
 - **Ending.** After `task done`, do what it prints. Don't close your tab, end yourself or remove your worktree:
-  watchd ends you once you are idle with no claim, lock or stay and your work is on its base. If review asks for
-  changes you are still here to make them; a fresh reviewer's come back as the task, Ready at the front of the queue.
+  watchd ends you once you are idle with no claim, lock or stay and your work is on its base. A task review sends
+  back with changes is reserved for you 10 min while you are live (claim it beside your next task), else any agent's.
