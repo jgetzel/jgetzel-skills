@@ -101,6 +101,22 @@ def modelFor (cfg : Cfg) (impl : Option String) : String :=
   | some m => if impl.any (hasSub · cfg.model) then m else cfg.model
   | none => cfg.model
 
+/-- How long a task back from review stays reserved for its former owner, in seconds; then any agent takes it. -/
+def RESERVE_TTL : Int := 600
+
+/-- Nothing staffs a Ready task without someone's word: the swarm has no auto-spawn number, or it is 0. -/
+def unstaffed (db : Db) : Bool := (metaNum db "agent_min").all (· ≤ 0)
+
+/-- Communicator `k` told that task `id` (titled `title`), back from review, waits at the front of Ready with no agent to
+take it (`why`), when nothing would staff it. -/
+def tellUnstaffed (now : Int) (k : Option String) (id : Int) (title why : String) (db : Db) : Db :=
+  match k with
+  | some k =>
+    if !unstaffed db then db else
+    (Msgs.post db now .system (.agent k) (s!"#{d id} {cont title} came back from review with changes and {why}; it is " ++
+      s!"Ready at the front, and auto-spawn is 0: staff it (`swarm spawn … --task {d id}`).") true (some "notice")).1
+  | none => db
+
 /-- Task `id` first in the places. -/
 def front (id : Int) (db : Db) : Db := Queue.setQueue db (id :: (Queue.queueOf db).filter (· != id))
 
@@ -216,10 +232,12 @@ def verdict (c : Ctx) (cap : Nat) (id : Int) (v : Verdict) (db : Db) : Db × Exc
       | .changes w =>
         let k := (round db id)
         let items := s!"Review round {k}{match rid with | some x => s!" (#{d x})" | none => ""} asked for changes:\n{w}"
+        -- its former owner, while live, has it first (`lapse` frees it once that agent ends or RESERVE_TTL passes)
+        let o := (py r.owner).filter fun o => o != c.me && db.agents.any fun x => x.name == o && x.ended.isNone
         let back (t : Task) : Task :=
           let p : Priority := if t.priority = .urgent then .urgent else .high
           let b := (match py t.body with | some b => b ++ "\n\n" | none => "") ++ items
-          { t with state := .ready none, priority := p, body := some b }
+          { t with state := .ready o, priority := p, body := some b }
         if k ≥ cap then
           -- the last round the cap allows: the communicator decides now, with every round's items in the body
           let sha := r.land_sha.getD ""
@@ -238,12 +256,17 @@ def verdict (c : Ctx) (cap : Nat) (id : Int) (v : Verdict) (db : Db) : Db × Exc
         let db := db.set id back
         let db := front id db
         let db := db.log c.now (some c.me) "review-changes" none (some s!"#{d id} {oneLine w}")
-        let msg := s!"Review of #{d id} asked for changes: {oneLine w}. It is Ready again at the front of the queue."
-        let db := match py r.owner with
-          | some o => if o != c.me && (db.agents.any fun x => x.name == o && x.ended.isNone) then
-              (Msgs.post db c.now (Msgs.Who.ofText c.me) (.agent o) msg false).1 else db
-          | none => db
-        .ok (db, s!"#{d id} Ready again at the front, with the blocking items in its body")
+        match o with
+        | some o =>
+          let db := db.log c.now (some c.me) "review-reserve" none (some s!"#{d id} {o}")
+          let msg := s!"Review of #{d id} asked for changes: {oneLine w}. It is Ready at the front, reserved for you for " ++
+            s!"{RESERVE_TTL / 60} min: `swarm task claim {d id}` (beside a claim you hold, too). After that, or once you end, any agent takes it."
+          .ok ((Msgs.post db c.now (Msgs.Who.ofText c.me) (.agent o) msg true).1,
+            s!"#{d id} Ready again at the front, reserved for {o} (its implementer) for {RESERVE_TTL / 60} min, with the blocking items in its body")
+        | none =>
+          let gone := match py r.owner with | some x => s!"{x}, its implementer, has ended" | none => "it has no implementer"
+          .ok (tellUnstaffed c.now (commsOf db c.comms) id (r.title.getD "") gone db,
+            s!"#{d id} Ready again at the front, with the blocking items in its body")
       | .ready =>
         let db := Queue.toEnd id (db.set id fun t => { t with state := .ready t.assignee })
         .ok (db.log c.now (some c.me) "task-ready" none (some s!"#{d id} by review"), s!"#{d id} Ready")
@@ -274,6 +297,26 @@ def verdict (c : Ctx) (cap : Nat) (id : Int) (v : Verdict) (db : Db) : Db × Exc
       let db := db.log c.now (some c.me) "task-note" none (some s!"#{d id} {text}")
       let ev := match v with | .changes w => s!"changes: {w}" | .pass => "pass" | _ => "triaged"
       (Queue.tidy (closeDone c.now id ev db), .ok out)
+
+/-- A task back from review reserved for its former owner (a `review-reserve` event, no `task assign` since) is free again
+once that agent has ended or RESERVE_TTL has passed; communicator `k` is told when nothing would staff it. -/
+def lapse (now : Int) (k : Option String) (db : Db) : Db :=
+  db.tasks.foldl (fun db t =>
+    match py t.assignee with
+    | none => db
+    | some o =>
+      let key := s!"#{d t.id} "
+      let last := (db.events.filter fun e => (e.kind == some "review-reserve" || e.kind == some "task-assign") &&
+        (e.data.getD "").startsWith key).getLast?
+      match last with
+      | some e =>
+        if t.status ≠ .ready || e.kind != some "review-reserve" || e.data != some (key ++ o) then db else
+        let gone := !db.agents.any fun x => x.name == o && x.ended.isNone
+        if !gone && now - e.ts.getD 0 < RESERVE_TTL then db else
+        let db := (db.set t.id fun x => { x with state := .ready none }).log now none "review-unreserve" none (some s!"#{d t.id} {o}")
+        tellUnstaffed now k t.id (t.title.getD "")
+          (if gone then s!"{o}, its implementer, has ended" else s!"{o}, its implementer, did not claim it in {RESERVE_TTL / 60} min") db
+      | none => db) db
 
 /-- Why `c.me` may not close or give back task `id` itself while a review of it is open (none: it may). -/
 def underReview (c : Ctx) (db : Db) (id : Int) : Option String :=

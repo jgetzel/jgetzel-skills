@@ -267,7 +267,7 @@ def task (a : Parsed) : m UInt32 := do
       match ← step (TaskTxn.submit { c with onBase, children := a.str "children" } cfg.cap id sha title body (Review.modelFor cfg impl)) with
       | .review rid k =>
         Swarms.addTaskRepos rid (← repos.mapM fun (p, b) => do return (p, b, some (← Bases.default (some p))))
-        out s!"#{d id} In Review at {String.ofList (sha.toList.take 12)}: a fresh reviewer checks it (#{d rid}, round {k}). It is no longer yours: go idle. If the review asks for changes, the task comes back Ready at the front of the queue with the blocking items in its body."
+        out s!"#{d id} In Review at {String.ofList (sha.toList.take 12)}: a fresh reviewer checks it (#{d rid}, round {k}). It is no longer yours: take your next task, or go idle. If the review asks for changes while you are live, it comes back to the front of Ready reserved for you for {Review.RESERVE_TTL / 60} min, the blocking items in its body; else for any agent."
       | .cap rs =>
         out s!"#{d id} In Review at {String.ofList (sha.toList.take 12)}: {rs.length} reviews asked for changes ({idsText rs}), so the communicator decides now. Go idle."
       return 0

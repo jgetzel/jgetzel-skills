@@ -31,6 +31,6 @@ Proposed task (`swarm task add`), not as a blocker.
 
 - `swarm task verdict {{id}} pass`: it is completed.
 - `swarm task verdict {{id}} changes --why "<the blocking items>"`: it goes back to Ready at the front of the queue, the
-  items appended to its body, for whoever takes it next. After {{cap}} rounds of changes the communicator decides.
+  items appended to its body, for its implementer if still live, else whoever takes it next. After {{cap}} rounds of changes the communicator decides.
 
 Then stop; watchd ends you.
