@@ -27,11 +27,14 @@ def hcTerminals [Monad m] [Proc m] : m (Option (List Term)) := do
   | .ok (.obj _) => return some []
   | _ => return none
 
+/-- The addresses of the terminals hc lists as live. -/
+def liveAddrs (ts : List Term) : List String := ts.filterMap fun x => if x.state == some "live" then x.address else none
+
 /-- Live rows split by the terminal now (hc ls): present, gone. No hc, or an unbound row, can't show a terminal gone
 (agents.split_agents). -/
 def splitAgents [Monad m] [Proc m] (db : Db) : m (List Agent × List Agent) := do
   let terms ← hcTerminals
-  let up := (terms.getD []).filterMap fun x => if x.state == some "live" then x.address else none
+  let up := liveAddrs (terms.getD [])
   let gone (x : Agent) : Bool := terms.isSome && match x.hc with
     | some h => h != "" && !up.contains h
     | none => false

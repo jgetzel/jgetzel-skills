@@ -136,6 +136,28 @@ def test_reaping (t : T) : IO Unit := do
   eq (← t.q "select * from lock") (Json.arr #[])
   unless (← t.q1 "select ended from agent where name='a'").f "ended" != .null do fail "agent a not ended"
 
+/-- A spawn that binds its terminal while watchd's tick runs (after the tick's hc ls, before reap reads the rows): the
+agent is not reaped, its claim stays (board #2383). -/
+def test_reap_lists_after_rows (t : T) : IO Unit := do
+  t.sw_ "a" ["task", "add", "t1"]
+  t.sw_ "a" ["task", "claim", "1"]
+  t.q_ "update agent set hc=null where name='a'"
+  t.fakes; t.setHc [json% {"address": "t1"}]
+  let D := shquote t.d
+  let bind := shquote "update agent set hc='t2' where name='a'"
+  let later := shquote (Json.mkObj [("terminals", json% [{"address": "t1", "state": "live"}, {"address": "t2", "state": "live"}])]).compress
+  -- the first hc ls lists t1 alone and, as it returns, the spawn binds a to t2, which later lists show
+  discard <| t.fake "hc" s!"#!/bin/sh\necho \"$*\" >> {D}/hc.log\nif [ \"$1\" = ls ]; then\n  cat {D}/hc.json; echo\n  if [ ! -f {D}/bound ]; then\n    touch {D}/bound\n    {shquote (← selfBin)} --sql {shquote t.db} {bind}\n    echo {later} > {D}/hc.json\n  fi\nelse echo '\{}'; fi\n"
+  t.sw_ "a" ["watchd", "--once"]
+  eq ((← t.q1 "select count(*) n from event where kind='reap'").f "n") 0
+  eq (← t.q1 "select hc,ended is null live from agent where name='a'") (json% {"hc": "t2", "live": 1})
+  eq (← t.q1 "select state,owner from task") (json% {"state": "in_progress", "owner": "a"})
+  -- missing from the fresh list too: reaped
+  t.setHc [json% {"address": "t1"}]
+  t.sw_ "a" ["watchd", "--once"]
+  eq ((← t.q1 "select count(*) n from event where kind='reap' and data='agent gone'").f "n") 1
+  eq ((← t.q1 "select state from task").f "state") "ready"
+
 -- ---- fencing on the bound terminal (sw-ownership §7.2) ----
 def test_other_terminal_hook_and_wait_dont_rebind (t : T) : IO Unit := do
   t.sw_ "a" ["join"] (okc "t1")
@@ -543,6 +565,7 @@ def tests : List Case := [
   ("test_lock_denial_logged", test_lock_denial_logged),
   ("test_claim_lease_done", test_claim_lease_done),
   ("test_reaping", test_reaping),
+  ("test_reap_lists_after_rows", test_reap_lists_after_rows),
   ("test_other_terminal_hook_and_wait_dont_rebind", test_other_terminal_hook_and_wait_dont_rebind),
   ("test_ended_agent_not_revived", test_ended_agent_not_revived),
   ("test_join_refused_on_live_binding_takeover_moves_and_logs", test_join_refused_on_live_binding_takeover_moves_and_logs),
