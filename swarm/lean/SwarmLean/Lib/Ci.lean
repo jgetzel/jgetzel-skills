@@ -114,6 +114,16 @@ def ofIds (ids : Option (List Int)) (s : Sel) : Sel :=
 /-- Task `t` is one of `ids` (none: every task is). -/
 def inIds (ids : Option (List Int)) (t : Task) : Bool := ids.all (·.contains (t.id : Int))
 
+/-- The task a branch `<agent>/<digits>` names; none for a branch of any other form. -/
+def branchTask (br : String) : Option Nat :=
+  match br.splitOn "/" with
+  | [a, n] => if !a.isEmpty && !n.isEmpty && n.all Char.isDigit then n.toNat? else none
+  | _ => none
+
+/-- Branch `br` may carry task `id`'s work: it names no task, or names `id` (a PR from `<agent>/<N>` is about task N
+only, never another task its author holds). -/
+def branchFor (id : Nat) (br : String) : Bool := (branchTask br).all (· == id)
+
 /-- The done tasks pr_ci still fills: no merge data or no green run yet, done in the last day. -/
 def prCiTodo (now : Int) (db : Db) : List Task :=
   db.tasks.filter fun t => t.status = .completed && (t.merged_at.isNone || t.ci_green_at.isNone) && t.done_at.getD 0 > now - 86400
@@ -146,7 +156,8 @@ def prCiApply (now : Int) (prs : List Lean.Json) (db : Db) : Db :=
     let byNum := prs.find? fun x => num.isSome && Json.fint x "number" == num
     let pr := byNum.orElse fun _ => prs.foldl (fun (pr : Option Lean.Json) x =>
       let ma := (Json.fstr x "mergedAt").getD ""
-      if ((Json.fstr x "headRefName").getD "").startsWith (r.owner.getD "nil" ++ "/") && ts ma ≥ r.first_claimed_at.getD 0
+      let br := (Json.fstr x "headRefName").getD ""
+      if br.startsWith (r.owner.getD "nil" ++ "/") && branchFor r.id br && ts ma ≥ r.first_claimed_at.getD 0
         && (pr.isNone || ma > ((pr.bind (Json.fstr · "mergedAt")).getD "")) then some x else pr) none
     match pr with
     | none => db
@@ -214,7 +225,10 @@ def held (db : Db) : List Held :=
 def heldSel : Sel := { table := .task, cond := .oneOf "state" [.text Status.inProgress.text, .text Status.needsInput.text] }
 
 /-- pr_watch's gate and its claims with the branches each may be on: `<owner>/<task>`, plus the owner's recorded
-worktree branches when this is its one task. -/
+worktree branches when this is its one task, but of those of the form `<agent>/<digits>` only the one naming the task
+(`branchFor`): a worktree row can still name the branch of a task its owner has finished. PRs' `Swarm-Task` trailers
+are not read: the PR list `prWatch` asks for has no commits, and a commits field per PR each minute is not worth it
+while the branch decides. -/
 def prWatchGate (now : Int) (db : Db) : Db × Option (List (Held × List String)) :=
   let hs := held db
   if hs.isEmpty then (db, none) else
@@ -222,7 +236,7 @@ def prWatchGate (now : Int) (db : Db) : Db × Option (List (Held × List String)
   if !ok then (db, none) else
   (db, some (hs.map fun t =>
     let n := (db.tasks.filter fun x => x.owner == some t.owner && (x.status = .inProgress || x.status = .needsInput)).length
-    (t, s!"{t.owner}/{d t.id}" :: if n == 1 then (db.workspaces.filter (·.agent == t.owner)).filterMap (·.branch) else [])))
+    (t, s!"{t.owner}/{d t.id}" :: if n == 1 then ((db.workspaces.filter (·.agent == t.owner)).filterMap (·.branch)).filter (branchFor t.id) else [])))
 
 /-- `prWatchGate` on what it reads: the claims, the live agents, the stamp and the owners' worktrees; with repo `r` (its
 main worktree and its tasks' ids, `repoTasks`) only its claims and the worktrees recorded in it (board #136). -/
