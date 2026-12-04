@@ -424,7 +424,7 @@ def board (a : Parsed) : m UInt32 := do
         (match Queue.place db r with | some q => s!"  [{placeWord r.status} {q}]" | none => "") ++
         (if (py r.body).isSome then "  [body: task show]" else "") ++
         (match r.note with | some h => s!"  note: {cont h}" | none => "") ++
-        (match py r.evidence with | some e => s!"  [evidence: {e}]" | none => ""))
+        (match py r.evidence with | some e => s!"  [evidence: {cont e}]" | none => ""))
   if a.str "by" == some "parent" then
     -- the tree: a task on the board whose parent is not (top level, or its parent closed) is a root, its children under it
     let onB (i : Int) : Bool := rows.any fun k => (k.id : Int) == i
