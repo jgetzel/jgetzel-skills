@@ -69,6 +69,8 @@ macOS.
 | `off`, `on` | makes or removes `off` | |
 
 `all` is the whole machine, alone (sw-compute-backfill.md §2.4); it was the cap. `<holder>` is `p<pid>` or `t`, which the script turns into `t<now + 900>`.
+A `try` with no ticket of that id writes one first dated now, so a machine a waiting request starts trying (it connected,
+or joined `run.machines`, §3.2) queues the request behind that machine's waiters from then.
 
 ## 3. `swarm run`
 
@@ -84,9 +86,17 @@ swarm run [--on <machine>] [--cores N|all] [--mem <G>] [--env NAME[=VAL]]... -- 
    stderr line says what was claimed and from what.
 2. **Candidates.** `--on m`: only `m`. Else this machine, then `.claude/swarm.json` `run.machines` in order (a list
    of `hc machine ls` names; absent: this machine only, as before). A machine not `connected` is skipped.
+   While it waits, the candidates are read again (`hc machine ls` and `run.machines`), at most once a minute
+   (`SWARM_COMPUTE_REREAD_S`, 60): a listed machine now `connected` joins the machines it tries (its ticket dated
+   then), one no longer listed or no longer `connected` leaves them and its ticket is dropped, with a stderr line
+   (`swarm: kristinalinux joined: waiting on here, desktop, kristinalinux`). A read that fails (`hc` with no machine
+   list, a `swarm.json` that does not parse) changes nothing. `--on m` is not read again: a disconnected `m` does
+   not answer, and the job keeps waiting. `claim run` (here only) reads nothing.
 3. **Claim.** `try` on each candidate in order; the first `ok` wins and `drop` runs on the others. If none: one stderr
    line with each machine's free cores and memory, then again every 5 s, silently, every machine each round (one that
-   did not answer is tried again). Exit 255 with a message naming each when the first round has no `wait` answer, or
+   did not answer is tried again, as is a listed machine not `connected` now; the wait line names the machines it
+   waits on now). The claim or ticket is dropped,
+   when it places or gives up, on every machine it tried during the wait. Exit 255 with a message naming each when the first round has no `wait` answer, or
    when in a later round every candidate answered `never` or `off`; a round where a machine did not answer keeps waiting. There is no timeout; the agent runs this in the
    background and can kill it.
    A request that can never fit does not wait (board #104). A defaulted size over a machine's cap (`never`) is lowered

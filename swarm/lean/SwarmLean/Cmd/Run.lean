@@ -467,9 +467,10 @@ def run (a : Parsed) : m UInt32 := do
     let machines := ((Json.field cfg "machines").map Json.items |>.getD []).filterMap Json.str?
     let cands : List (Option String) := match a.str "on" with | some x => [some x] | none => none :: machines.map some
     let ms0 ← Claims.hcMachines host
-    let stateOf (c : Option String) : String := match c with
+    let stateIn (ms : List (String × Json)) (c : Option String) : String := match c with
       | none => "connected"
-      | some n => (ms0.lookup n).bind (Json.fstr · "state") |>.getD "not in `hc machine ls`"
+      | some n => (ms.lookup n).bind (Json.fstr · "state") |>.getD "not in `hc machine ls`"
+    let stateOf := stateIn ms0
     let usable := cands.filter fun c => stateOf c == "connected"
     if let some mach := a.str "on" then
       if !usable.contains (some mach) then
@@ -482,8 +483,18 @@ def run (a : Parsed) : m UInt32 := do
       prog := "swarm", capCmd := "swarm compute", cands, usable, stateOf, id := claimId, cores := wantC,
       mem_kb := wantM, est, who, cmd := line, pid := ← Sys.getpid, pollMs := poll.toNat,
       coresFixed := coresArg.isSome, memFixed := memFlag.isSome || wantC == "all",
-      steadyS := ((← env "SWARM_COMPUTE_STEADY_S").bind parseInt).getD Claims.STEADY }
-    let some (chosen, gotCores, gotMem) ← Claims.acquire host ask | throw (Exit.mk 255)
+      steadyS := ((← env "SWARM_COMPUTE_STEADY_S").bind parseInt).getD Claims.STEADY,
+      rereadS := ((← env "SWARM_COMPUTE_REREAD_S").bind parseInt).getD 60 }
+    -- the candidates again during the wait (not with --on): none when hc or swarm.json gave no answer, so nothing leaves on a failed read
+    let reread : m (Option (List (Option String) × List (Option String) × (Option String → String))) := do
+      if (a.str "on").isSome then return none
+      let some ms ← Claims.hcMachines? host | return none
+      let txt ← Fs.read (joinPath top ".claude/swarm.json")
+      let some j := txt.elim (some (Json.mkObj [])) Json.decode | return none
+      let run := match Json.field j "run" with | some c@(.obj _) => c | _ => Json.mkObj []
+      let cs : List (Option String) := none :: (((Json.field run "machines").map Json.items |>.getD []).filterMap Json.str?).map some
+      return some (cs, cs.filter (stateIn ms · == "connected"), stateIn ms)
+    let some (chosen, gotCores, gotMem) ← Claims.acquire host ask reread | throw (Exit.mk 255)
     let waitS : Int := Int.ofNat ((← Sys.nowF) - tw).floor.toUInt64.toNat
     pure (chosen, gotCores, gotMem, claimId, waitS, est)
   let cs := d gotCores

@@ -6,15 +6,15 @@ import Lean.Data.Json
 namespace Claims
 open Lean (Json)
 
+/-- `{name: machine}` from `hc machine ls --json`; none when hc did not answer with a machine list. -/
+def hcMachines? {m : Type → Type} [Monad m] (h : Host m) : m (Option (List (String × Json))) := do
+  let some (0, txt) ← h.run ["hc", "machine", "ls", "--json"] | return none
+  let some (.arr ms) := (Json.parse txt).toOption.bind (·.getObjVal? "machines" |>.toOption) | return none
+  return some (ms.toList.filterMap fun x => (x.getObjVal? "name" |>.toOption.bind fun | .str s => some s | _ => none).map (·, x)).reverse
+
 /-- `{name: machine}` from `hc machine ls --json`, [] without hc. -/
-def hcMachines {m : Type → Type} [Monad m] (h : Host m) : m (List (String × Json)) := do
-  let txt := match ← h.run ["hc", "machine", "ls", "--json"] with
-    | some (c, o) => if c == 0 then o else "{}"
-    | none => "{}"
-  let ms := match (Json.parse txt).toOption.bind (·.getObjVal? "machines" |>.toOption) with
-    | some (.arr a) => a.toList
-    | _ => []
-  return (ms.filterMap fun x => (x.getObjVal? "name" |>.toOption.bind fun | .str s => some s | _ => none).map (·, x)).reverse
+def hcMachines {m : Type → Type} [Monad m] (h : Host m) : m (List (String × Json)) :=
+  return (← hcMachines? h).getD []
 
 /-- A machine's string field of `hcMachines`. -/
 def machineStr (x : Json) (k : String) : Option String :=
