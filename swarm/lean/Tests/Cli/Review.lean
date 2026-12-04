@@ -64,8 +64,8 @@ def test_request_kept_for_older_tasks (t : T) : IO Unit := do
   eq (← col t 1 "spec") "Done when:\n- it is fixed"
   staff t 2 "r"
   t.sw_ "r" ["task", "verdict", "1", "changes", "--why", "y.lean:9 is wrong"] { hc := some "hc1" }
-  t.sw_ "b" ["task", "claim", "1"]
-  t.sw_ "b" ["task", "done", "1", "--evidence", sha]
+  t.sw_ "a" ["task", "claim", "1"]
+  t.sw_ "a" ["task", "done", "1", "--evidence", sha]
   eq ((((← col t 3 "body").getStr?.toOption.getD "").splitOn "y.lean:9").length) 1
 
 def test_lost_reviewer_reserved_again (t : T) : IO Unit := do
@@ -139,15 +139,17 @@ def test_changes_requeue_then_new_round (t : T) : IO Unit := do
   staff t 2 "r"
   has (← t.sw "r" ["task", "verdict", "1", "changes"] { ok := false, hc := some "hc1" }).stderr "--why"
   t.sw_ "r" ["task", "verdict", "1", "changes", "--why", "x.lean:3 keeps the special case"] { hc := some "hc1" }
-  eq (← state t 1) "ready"; eq (← col t 1 "owner") Json.null
+  -- its implementer a is live: reserved for it
+  eq (← state t 1) "ready"; eq (← col t 1 "owner") "a"
   eq (← col t 1 "priority") 2
   has ((← col t 1 "body").getStr?.toOption.getD "") "x.lean:3 keeps the special case"
   eq (← col t 1 "spec") "Done when:\n- it is fixed"
   has (← t.sw "comms" ["queue"]).stdout "1. #1"
   eq (← state t 2) "completed"
   -- round 2 is a new review task, fresh by default: no earlier items in its body
-  t.sw_ "b" ["task", "claim", "1"]
-  has (← t.sw "b" ["task", "done", "1", "--evidence", sha]).stdout "(#3, round 2)"
+  has (← t.sw "b" ["task", "claim", "1"] { ok := false }).stderr "assigned to a"
+  t.sw_ "a" ["task", "claim", "1"]
+  has (← t.sw "a" ["task", "done", "1", "--evidence", sha]).stdout "(#3, round 2)"
   let body := ((← col t 3 "body").getStr?.toOption.getD "")
   eq ((body.splitOn "x.lean:3").length) 1
 
@@ -165,8 +167,8 @@ def test_changes_keeps_whole_why (t : T) : IO Unit := do
   if longWhy.length ≤ 2000 then throw (IO.userError "longWhy is short")
   has ((← col t 1 "body").getStr?.toOption.getD "") longWhy
   -- the next round's checklist has every item too
-  t.sw_ "b" ["task", "claim", "1"]
-  t.sw_ "b" ["task", "done", "1", "--evidence", sha]
+  t.sw_ "a" ["task", "claim", "1"]
+  t.sw_ "a" ["task", "done", "1", "--evidence", sha]
   has ((← col t 3 "body").getStr?.toOption.getD "") "30. x.lean:29 keeps"
   -- the review's evidence holds the items; on the board its lines are continuations, none a line of its own
   let b := (← t.sw "comms" ["board", "--all"]).stdout
@@ -185,8 +187,8 @@ def test_checklist_rounds (t : T) : IO Unit := do
   t.sw_ "a" ["task", "done", "1", "--evidence", sha]
   staff t 2 "r"
   t.sw_ "r" ["task", "verdict", "1", "changes", "--why", "item one"] { hc := some "hc1" }
-  t.sw_ "b" ["task", "claim", "1"]
-  t.sw_ "b" ["task", "done", "1", "--evidence", sha]
+  t.sw_ "a" ["task", "claim", "1"]
+  t.sw_ "a" ["task", "done", "1", "--evidence", sha]
   has ((← col t 3 "body").getStr?.toOption.getD "") "item one"
 
 def test_cap_goes_to_comms (t : T) : IO Unit := do
@@ -203,6 +205,79 @@ def test_cap_goes_to_comms (t : T) : IO Unit := do
   has ((← t.q1 "select body from msg where dest='comms' order by id desc").f "body").compress "#2"
   t.sw_ "comms" ["task", "done", "1", "--evidence", sha]
   eq (← state t 1) "completed"
+
+def lastTo (t : T) (n : String) : IO Json := return (← t.q1 "select body, urgent from msg where dest=? order by id desc limit 1" [.text n])
+
+/-- #2375: a task back from review goes first to its implementer while that agent is live, beside a claim it holds. -/
+def test_changes_reserved_for_live_owner (t : T) : IO Unit := do
+  setup t; on t
+  let sha ← rev t t.repo
+  t.sw_ "a" ["task", "done", "1", "--evidence", sha]
+  t.sw_ "comms" ["task", "add", "next in the series"]
+  t.sw_ "a" ["task", "claim", "3"]
+  staff t 2 "r"
+  has (← t.sw "r" ["task", "verdict", "1", "changes", "--why", "x.lean:3 no"] { hc := some "hc1" }).stdout "reserved for a"
+  eq (← state t 1) "ready"; eq (← col t 1 "owner") "a"; eq (← col t 1 "priority") 2
+  has (← t.sw "comms" ["queue"]).stdout "1. #1"
+  let m ← lastTo t "a"
+  has (m.f "body").compress "reserved for you"; eq (m.f "urgent") 1
+  has (← t.sw "b" ["task", "claim", "1"] { ok := false }).stderr "assigned to a"
+  t.sw_ "a" ["task", "claim", "1"]
+  eq (← state t 1) "in_progress"; eq (← state t 3) "in_progress"
+
+/-- #2375: with its implementer ended, the task is free at the front; the communicator is told when auto-spawn is 0. -/
+def test_changes_owner_ended (t : T) : IO Unit := do
+  setup t; on t
+  t.sw_ "comms" ["limits", "--min", "0", "--max", "4"]
+  let sha ← rev t t.repo
+  t.sw_ "a" ["task", "done", "1", "--evidence", sha]
+  t.sw_ "a" ["leave"]
+  staff t 2 "r"
+  t.sw_ "r" ["task", "verdict", "1", "changes", "--why", "x.lean:3 no"] { hc := some "hc1" }
+  eq (← state t 1) "ready"; eq (← col t 1 "owner") Json.null
+  has ((← lastTo t "comms").f "body").compress "a, its implementer, has ended"
+  t.sw_ "b" ["task", "claim", "1"]
+  -- with auto-spawn on, staffing takes it and the communicator hears nothing
+  t.sw_ "b" ["task", "done", "1", "--evidence", sha]
+  t.sw_ "comms" ["limits", "--min", "2"]
+  t.sw_ "b" ["leave"]
+  let n ← t.q1 "select count(*) n from msg where dest='comms'"
+  staff t 3 "r2"
+  t.sw_ "r2" ["task", "verdict", "1", "changes", "--why", "y.lean:1 no"] { hc := some "hc1" }
+  eq (← col t 1 "owner") Json.null
+  eq (← t.q1 "select count(*) n from msg where dest='comms'") n
+
+/-- #2375: the reservation lapses once the implementer ends, or after RESERVE_TTL unclaimed. -/
+def test_reservation_lapses (t : T) : IO Unit := do
+  setup t; on t
+  t.sw_ "comms" ["limits", "--min", "0", "--max", "4"]
+  let sha ← rev t t.repo
+  t.sw_ "a" ["task", "done", "1", "--evidence", sha]
+  staff t 2 "r"
+  t.sw_ "r" ["task", "verdict", "1", "changes", "--why", "x.lean:3 no"] { hc := some "hc1" }
+  eq (← col t 1 "owner") "a"
+  -- within the TTL and a live: kept
+  t.tick
+  eq (← col t 1 "owner") "a"
+  -- past the TTL: free, the communicator told
+  t.q_ "update event set ts=ts-700 where kind='review-reserve'"
+  t.tick
+  eq (← col t 1 "owner") Json.null
+  has ((← lastTo t "comms").f "body").compress "did not claim it in 10 min"
+  -- a communicator's assignment after it is not undone
+  t.sw_ "comms" ["task", "assign", "1", "a"]
+  t.tick
+  eq (← col t 1 "owner") "a"
+  -- round 2: the implementer ends before claiming
+  t.sw_ "a" ["task", "claim", "1"]
+  t.sw_ "a" ["task", "done", "1", "--evidence", sha]
+  staff t 3 "r2"
+  t.sw_ "r2" ["task", "verdict", "1", "changes", "--why", "y.lean:1 no"] { hc := some "hc1" }
+  eq (← col t 1 "owner") "a"
+  t.sw_ "a" ["leave"]
+  t.sw_ "comms" ["watchd", "--once"]
+  eq (← col t 1 "owner") Json.null
+  has ((← lastTo t "comms").f "body").compress "a, its implementer, has ended"
 
 def test_comms_closes_and_cancels_review (t : T) : IO Unit := do
   setup t; on t
@@ -272,6 +347,9 @@ def tests : List Case := [
   ("test_changes_requeue_then_new_round", test_changes_requeue_then_new_round),
   ("test_changes_keeps_whole_why", test_changes_keeps_whole_why),
   ("test_cap_keeps_whole_why", test_cap_keeps_whole_why),
+  ("test_changes_reserved_for_live_owner", test_changes_reserved_for_live_owner),
+  ("test_changes_owner_ended", test_changes_owner_ended),
+  ("test_reservation_lapses", test_reservation_lapses),
   ("test_checklist_rounds", test_checklist_rounds),
   ("test_cap_goes_to_comms", test_cap_goes_to_comms),
   ("test_comms_closes_and_cancels_review", test_comms_closes_and_cancels_review),
