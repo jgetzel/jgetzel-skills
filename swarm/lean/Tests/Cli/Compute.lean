@@ -49,14 +49,15 @@ def until_ (p : IO Bool) : IO Unit := do
 
 /-- `swarm run …` in the background as `who`: its pid, once it has one; its stdout, stderr and exit code are `o`, `e`, `rc`
 under t.d. -/
-def bg (t : T) (who : String) (args : List String) : IO Int := do
+def bg (t : T) (who : String) (args : List String) (bin : Option String := none)
+    (extra : List (String × Option String) := []) : IO Int := do
   let bp ← basePath
   let path := match ← t.fakebin with | some fb => s!"{fb}:{bp}" | none => bp
   let D := shquote t.d
   let env : List (String × Option String) := [("SWARM_DB", some t.db), ("SWARM_NAME", some who), ("PATH", some path),
-    ("XDG_DATA_HOME", some (← xdg))]
+    ("XDG_DATA_HOME", some (← xdg))] ++ extra
   discard <| t.exec (["sh", "-c", s!"( \"$@\" >{D}/o 2>{D}/e & p=$!; echo $p > {D}/pid; wait $p; echo $? > {D}/rc ) >/dev/null 2>&1 &",
-    "sh", (← swarmBin), "run"] ++ args) { env, cwd := some (← t.cwdOf who) }
+    "sh", ← bin.getDM swarmBin, "run"] ++ args) { env, cwd := some (← t.cwdOf who) }
   until_ (exists_ (t.d ++ "/pid"))
   return (strip (← readF [t.d, "pid"])).toInt!
 
@@ -159,6 +160,23 @@ def test_run_waits_and_runs_when_a_claim_is_dropped (t : T) : IO Unit := do
   let en ← parse (((← t.q1 "select data from event where kind='job-end'").f "data").s?.getD "")
   eq (decide ((en.f "wait_s").i ≥ 1)) true
   eq (← claimsHere t) 0
+
+-- board #2415: a build replaces the binary while a detached run waits; its background run starts from the new file
+def test_run_detach_after_the_binary_is_replaced (t : T) : IO Unit := do
+  t.agent "b"
+  IO.FS.createDirAll (t.d ++ "/bin")
+  let bin := t.d ++ "/bin/swarm-lean"
+  discard <| t.exec ["cp", ← swarmBin, bin]
+  fill t "8"
+  discard <| bg t "b" ["--detach", "--", "echo fine"] (some bin) [("SWARM_DETACH_NO_SYSTEMD", some "1")]
+  until_ (return (← slurp (t.d ++ "/e")).any (subIn · "waiting for room"))
+  discard <| t.exec ["cp", ← swarmBin, bin ++ ".new"]
+  discard <| t.exec ["mv", bin ++ ".new", bin]
+  discard <| scr t (state t) ["drop", "hog"]
+  until_ (exists_ (t.d ++ "/rc"))
+  has ((← slurp (t.d ++ "/o")).getD "") "started on this machine"
+  until_ (do return (← t.q "select 1 from msg where dest='b' and frm='swarm'").size > 0)
+  has ((← t.q1 "select body from msg where dest='b' and frm='swarm'").f "body" |>.s?.getD "") "exit 0 on this machine"
 
 def test_run_nothing_can_fit_is_255 (t : T) : IO Unit := do
   let r ← t.sw "b" ["run", "--cores", "9", "--", "true"] { ok := false }
@@ -427,6 +445,7 @@ def tests : List Case := [
   ("test_run_detach_ended_submitter_gets_it_on_the_task", test_run_detach_ended_submitter_gets_it_on_the_task),
   ("test_run_detach_with_no_one_to_tell_goes_to_comms", test_run_detach_with_no_one_to_tell_goes_to_comms),
   ("test_run_detach_a_killed_process_is_lost", test_run_detach_a_killed_process_is_lost),
+  ("test_run_detach_after_the_binary_is_replaced", test_run_detach_after_the_binary_is_replaced),
   ("test_run_estimate_into_the_claim", test_run_estimate_into_the_claim),
   ("test_run_all_is_the_whole_machine", test_run_all_is_the_whole_machine),
   ("test_run_defaulted_size_over_the_cap_is_lowered", test_run_defaulted_size_over_the_cap_is_lowered),
