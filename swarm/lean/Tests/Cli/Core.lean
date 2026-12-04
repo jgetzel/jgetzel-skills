@@ -306,6 +306,20 @@ def test_post_delivery_in_post_tool (t : T) : IO Unit := do
   has (out.f "additionalContext") "look at X"
   eq (← t.hook "b" "post-tool" (json% {"tool_name": "Read", "tool_input": {}})) emptyObj
 
+-- #2363: a subagent's hooks (input with agent_id) leave the main session's messages unread, and refuse its swarm read
+def test_subagent_leaves_messages_unread (t : T) : IO Unit := do
+  t.agent "a"; t.agent "b"
+  t.sw_ "a" ["post", "b", "look at Y"]
+  eq (← t.hook "b" "post-tool" (json% {"tool_name": "Read", "tool_input": {}, "agent_id": "a1dfd5d3"})) emptyObj
+  let d ← t.hook "b" "pre-tool" (json% {"tool_name": "Bash", "tool_input": {"command": "swarm read"}, "agent_id": "a1dfd5d3"})
+  eq (d.f "permissionDecision") "deny"
+  has (d.f "permissionDecisionReason") "main session"
+  eq ((← t.hook "b" "pre-tool" (json% {"tool_name": "Bash", "tool_input": {"command": "swarm read"}})).f "permissionDecision") Json.null
+  -- only the command itself: a post that mentions it passes
+  eq ((← t.hook "b" "pre-tool" (json% {"tool_name": "Bash", "tool_input": {"command": "swarm post a \"run swarm read\""}, "agent_id": "a1dfd5d3"})).f "permissionDecision") Json.null
+  eq ((← t.hook "b" "pre-tool" (json% {"tool_name": "Bash", "tool_input": {"command": "cd x && swarm wait --timeout 5"}, "agent_id": "a1dfd5d3"})).f "permissionDecision") "deny"
+  has ((← t.hook "b" "post-tool" (json% {"tool_name": "Read", "tool_input": {}})).f "additionalContext") "look at Y"
+
 -- board #136: the hook records context (watchd's compaction pass reads it) and adds no note; claims stop at the nudge
 def test_ctx_recorded_and_claim_refusal (t : T) : IO Unit := do
   t.agent "b"
@@ -541,6 +555,7 @@ def tests : List Case := [
   ("test_cursor", test_cursor),
   ("test_post_across_swarms", test_post_across_swarms),
   ("test_post_delivery_in_post_tool", test_post_delivery_in_post_tool),
+  ("test_subagent_leaves_messages_unread", test_subagent_leaves_messages_unread),
   ("test_ctx_recorded_and_claim_refusal", test_ctx_recorded_and_claim_refusal),
   ("test_comms_ctx_recorded_from_commands", test_comms_ctx_recorded_from_commands),
   ("test_compact_types_into_own_terminal", test_compact_types_into_own_terminal),

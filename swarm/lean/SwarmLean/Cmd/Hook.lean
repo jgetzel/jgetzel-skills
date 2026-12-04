@@ -32,6 +32,9 @@ def CD : Re.Pat := .lit "(?:^|[;&|(]\\s*)cd\\s+([^\\s;&|)]+)"
 /-- `swarm wait`: a background task that waits on the swarm, which does not keep an agent from stopping. -/
 def SWARM_WAIT : Re.Pat := .lit "swarm\\s+wait"
 
+/-- A command that takes from the inbox: `swarm read` or `swarm wait`. -/
+def SWARM_TAKE : Re.Pat := .lit "(?:^|[;&|(]\\s*)swarm\\s+(?:--swarm\\s+\\S+\\s+)?(?:read|wait)\\b"
+
 /-- `swarm hook -h`. -/
 def helpHook : String :=
   "Usage: swarm hook [-h] {pre-tool,post-tool,prompt,stop,stop-failure,session}\n\nArguments:\n   {pre-tool,post-tool,prompt,stop,stop-failure,session}\n\nOptions:\n   -h, --help            Show this help message and exit."
@@ -89,8 +92,11 @@ def sharedTxn (name top : String) (t : Int) : Txn (Option String) := do
   return some s!"{top} is also {o.name}'s worktree ({Locks.taskOf db o.name}). Two agents' uncommitted edits in one tree mix and can't be told apart. Make your own: `git worktree add …`."
 
 /-- The pre-tool hook: a cold wake, a base checkout, a heavy command, an edit to a locked path or a shared tree. -/
-def preTool (name cwd : String) (tool : Option String) (ti : Json) (here : Option String) : m Unit := do
+def preTool (name cwd : String) (tool : Option String) (ti : Json) (here : Option String) (sub : Bool) : m Unit := do
   let t ← Clock.now
+  if sub && tool == some "Bash" && SWARM_TAKE.test (tostr ti "command") then
+    emit "PreToolUse" none (some s!"A subagent doesn't read {name}'s inbox: its messages are for {name}'s main session, which its hooks deliver. Report back to the main session instead.")
+    return
   match tool with
   | some "SendMessage" =>
     let to := match (tostr ti "to").splitOn " [" with | x :: _ => x | [] => ""
@@ -228,6 +234,8 @@ def hook (ev : String) : m UInt32 := do
     | some c => if c != "" then pure c else Env.cwd
     | none => Env.cwd
   let tool := str? p "tool_name"
+  -- a hook inside a Claude Code subagent carries its agent_id; the main session's does not
+  let sub := (str? p "agent_id").any (· != "")
   let ti := match p.getObjVal? "tool_input" with | .ok o@(.obj _) => o | _ => Json.mkObj []
   let here ← env "HC_TERMINAL_ID"
   let now ← Clock.now
@@ -244,17 +252,19 @@ def hook (ev : String) : m UInt32 := do
     return 0
   Store.run (Sels.onAgent name fun db => (Agents.touch db name (some cwd) here now, ()))
   let transcript := str? p "transcript_path"
-  if let some tp := transcript then  -- watchd reads the transcript's end (api-error pass)
+  if let some tp := transcript.filter (fun _ => !sub) then  -- watchd reads the transcript's end (api-error pass)
     Store.run (Txn.update [Sels.metas ["tr:" ++ name]] [] fun db =>
       (if ((db.getMeta ("tr:" ++ name)).bind (·.v)) == some tp then db else db.setMeta ("tr:" ++ name) (some tp), ()))
   match ev with
-  | "pre-tool" => preTool name cwd tool ti here
+  | "pre-tool" => preTool name cwd tool ti here sub
   | "post-tool" =>
     Store.run (Sels.onAgent name fun db => (setStatus db name here now .working, ()))
     if tool == some "Bash" then logPush name cwd (tostr ti "command")
-    let ctx ← Msgs.deliver name
-    recordCtx name transcript
-    if ctx != "" then emit "PostToolUse" (some ctx) none
+    -- a subagent's tool call: the messages and the context count are the main session's
+    if !sub then
+      let ctx ← Msgs.deliver name
+      recordCtx name transcript
+      if ctx != "" then emit "PostToolUse" (some ctx) none
   | "prompt" =>
     Store.run (Sels.onAgent name fun db => (setStatus db name here now .working, ()))
     let msg ← Msgs.deliver name
