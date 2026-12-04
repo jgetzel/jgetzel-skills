@@ -116,6 +116,12 @@ def test_unland (t : T) : IO Unit := do
   t.sw_ "c" ["task", "land", "1", "--sha", sha]
   t.sw_ "comms" ["task", "unland", "1", "--why", "again"]
   eq ((← t.q1 "select priority from task where id=1").f "priority") 1
+  -- the whole reason goes into the body, newlines and all; the messages and the event keep a line
+  let why := "\n".intercalate ((List.range 30).map fun i => s!"{i + 1}. section hpl-{i} red after rebase, cause in the log at line {i * 40}.")
+  t.sw_ "c" ["task", "claim", "1"]
+  t.sw_ "c" ["task", "land", "1", "--sha", sha]
+  t.sw_ "comms" ["task", "unland", "1", "--why", why]
+  has (((← t.q1 "select body from task where id=1").f "body").getStr?.toOption.getD "") why
 
 def test_dependants_wait_until_done (t : T) : IO Unit := do
   setup t
