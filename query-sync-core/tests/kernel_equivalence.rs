@@ -1,11 +1,8 @@
-//! The slice kernel returns what the pre-refactor kernel (the oracle) returned.
-
 mod kernel_oracle;
 
 use kernel_oracle as old;
 use query_sync_core as new;
 
-/// xorshift64: a seeded generator, so a failure replays.
 struct Rng(u64);
 
 impl Rng {
@@ -18,7 +15,6 @@ impl Rng {
     fn below(&mut self, n: u64) -> u64 {
         self.next() % n
     }
-    /// Up to `max_len` ids from 0..range, so duplicates and overlaps are common.
     fn ids(&mut self, max_len: u64, range: u64) -> Vec<u32> {
         (0..self.below(max_len + 1))
             .map(|_| self.below(range) as u32)
@@ -147,7 +143,6 @@ fn sync_functions_match_the_oracle() {
 fn prune_matches_the_oracle_including_past_the_limit() {
     let mut r = Rng(0x0123456789abcdef);
     for case in 0..CASES {
-        // Every fifth case is long enough that more than 100 writes are needed.
         let (len, range) = if case % 5 == 0 { (400, 300) } else { (12, 8) };
         let applied = r.ids(len, range);
         let incs: Vec<Vec<u32>> = (0..r.below(5)).map(|_| r.ids(len, range)).collect();
