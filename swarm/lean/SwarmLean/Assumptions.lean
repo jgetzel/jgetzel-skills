@@ -269,26 +269,12 @@ instance : Scoped (RecM M) where
 def AncestorReach : Prop := ∀ w cwd ref b,
   Ok0 (M.out w ["git", "-C", cwd, "merge-base", "--is-ancestor", ref, b] none) → M.Holds w cwd ref b
 
-/-- git: when `git -C cwd merge-base b ref` prints the merge base `mb`, then `git diff --name-only -z mb ref` lists some
-files and `git diff --quiet ref b -- <them>` exits 0, each on the machine the one before left, `b` holds `ref`'s changes
-there: a squash or rebase merge (Lifecycle.landedRef1's second check, until `MergeNoopReach`'s replaces it, board #2520)
-(env_spec: same_content_reach). -/
-def SameContentReach : Prop := ∀ w cwd ref b o d,
-  let a1 := ["git", "-C", cwd, "merge-base", b, ref]
-  let w1 := M.after w a1 none
-  let a2 := ["git", "-C", cwd, "diff", "--name-only", "-z", strip o.stdout, ref]
-  let w2 := M.after w1 a2 none
-  let files := (d.stdout.splitOn "\x00").filter (· ≠ "")
-  M.out w a1 none = some o → o.code = 0 → strip o.stdout ≠ "" → M.out w1 a2 none = some d → d.code = 0 → files ≠ [] →
-  Ok0 (M.out w2 (["git", "-C", cwd, "diff", "--quiet", ref, b, "--"] ++ files) none) → M.Holds w2 cwd ref b
-
 /-- git: when, on machine `w`, `git -C cwd rev-list --no-merges b..ref` lists some commit, `git -C cwd rev-parse
 b^{tree}` prints `t`, and both `git -C cwd merge-tree --write-tree b ref` and `git -C cwd merge-tree --write-tree
 --merge-base=ref^ b ref` print `t` on their first line, `b` holds `ref`'s changes there: merging the branch, and
 merging its last commit alone, would change nothing in `b`. That is a squash or rebase landing whatever `b` changed
-since; a revert committed on the branch after the landing fails the second merge (swarm/research/sw-sweep.md §2). It
-replaces `SameContentReach` when Lifecycle.landedRef1's second check becomes this one (board #2520)
-(env_spec: merge_noop_reach). -/
+since; a revert committed on the branch after the landing fails the second merge (swarm/research/sw-sweep.md §2):
+Lifecycle.landedRef1's second check, `mergeNoop` (env_spec: merge_noop_reach). -/
 def MergeNoopReach : Prop := ∀ w cwd ref b rl t o1 o2,
   M.git w ["-C", cwd, "rev-list", "--no-merges", b ++ ".." ++ ref] none = some rl → splitlines rl ≠ [] →
   M.git w ["-C", cwd, "rev-parse", b ++ "^{tree}"] none = some t →
@@ -338,16 +324,13 @@ def BranchD : Prop := ∀ w main b,
 def RevParseHead : Prop := ∀ w x o, M.git w ["-C", x, "rev-parse", "HEAD"] none = some o → strip o ≠ "" →
   M.head w x = some (strip o)
 
-/-- The git commands the sweep runs to read (through `Proc.output`): the worktree list, a status, a merge base, a
-diff, a rev-parse, the branch list. Their arguments are paths and revisions (shas git printed, branch names), never options. -/
+/-- The git commands the sweep runs to read (through `Proc.output`): the worktree list, a status, an ancestry check, a
+rev-parse, the branch list. Their arguments are paths and revisions (shas git printed, branch names), never options. -/
 def GitRead : List String → Prop
   | ["git", "worktree", "list", "--porcelain"] => True
   | ["git", "-C", _, "worktree", "list", "--porcelain"] => True
   | ["git", "--no-optional-locks", "-C", _, "status", "--porcelain"] => True
-  | ["git", "-C", _, "merge-base", _, _] => True
   | ["git", "-C", _, "merge-base", "--is-ancestor", _, _] => True
-  | ["git", "-C", _, "diff", "--name-only", "-z", _, _] => True
-  | "git" :: "-C" :: _ :: "diff" :: "--quiet" :: _ => True
   | ["git", "-C", _, "rev-parse", _] => True
   | ["git", "-C", _, "rev-parse", "--abbrev-ref", _] => True
   | ["git", "-C", _, "for-each-ref", "--format=%(refname:short)", "refs/heads/"] => True

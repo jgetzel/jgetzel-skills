@@ -24,18 +24,25 @@ def code [Proc m] (argv : List String) (cwd : Option String := none) : m UInt32 
 def run [Proc m] (argv : List String) (cwd : Option String := none) : m (Option String) := do
   return (← Proc.output argv cwd []).bind fun o => if o.code == 0 then some o.stdout else none
 
-/-- The commits of `ref` (checked from `cwd`) are in `b`: an ancestor, the same content under other commits, or a PR
+/-- Merging `ref` (checked from `cwd`) into `b`, and merging its last commit alone, would change nothing in `b`:
+`ref` has a commit `b` lacks, and both `merge-tree`s exit 0 printing `b`'s tree. A squash or rebase landing reads as
+landed whatever `b` changed since; a revert committed on the branch after the landing fails the second merge
+(swarm/research/sw-sweep.md §2). A `ref` with no parent never merges as a no-op. -/
+def mergeNoop [Git m] (cwd ref b : String) : m Bool := do
+  let some rl ← Git.git ["-C", cwd, "rev-list", "--no-merges", b ++ ".." ++ ref] none | return false
+  if splitlines rl == [] then return false
+  let some t ← Git.git ["-C", cwd, "rev-parse", b ++ "^{tree}"] none | return false
+  let some o1 ← Git.git ["-C", cwd, "merge-tree", "--write-tree", b, ref] none | return false
+  if (splitlines o1).head? != some (strip t) then return false
+  let some o2 ← Git.git ["-C", cwd, "merge-tree", "--write-tree", "--merge-base=" ++ ref ++ "^", b, ref] none
+    | return false
+  return (splitlines o2).head? == some (strip t)
+
+/-- The commits of `ref` (checked from `cwd`) are in `b`: an ancestor, merged as a no-op (`mergeNoop`), or a PR
 merged at this commit (watchd.landed_ref). -/
-def landedRef1 [Proc m] (cwd ref b : String) : m Bool := do
+def landedRef1 [Proc m] [Git m] (cwd ref b : String) : m Bool := do
   if (← code ["git", "-C", cwd, "merge-base", "--is-ancestor", ref, b]) == 0 then return true
-  let mb := py ((← run ["git", "-C", cwd, "merge-base", b, ref]).map strip)
-  let files ← match mb with
-    | some mb => do
-      let out := (← run ["git", "-C", cwd, "diff", "--name-only", "-z", mb, ref]).getD ""
-      pure ((out.splitOn "\x00").filter (· ≠ ""))
-    | none => pure []
-  if !files.isEmpty then  -- squash or rebase merge: same content under other commits
-    if (← code (["git", "-C", cwd, "diff", "--quiet", ref, b, "--"] ++ files)) == 0 then return true
+  if ← mergeNoop cwd ref b then return true
   let br := py ((← run ["git", "-C", cwd, "rev-parse", "--abbrev-ref", ref]).map strip)
   let head := py ((← run ["git", "-C", cwd, "rev-parse", ref]).map strip)
   let (some br, some head) := (br, head) | return false
@@ -46,12 +53,12 @@ def landedRef1 [Proc m] (cwd ref b : String) : m Bool := do
   | _ => return false
 
 /-- `ref` landed on any of the refs `bs` (watchd.landed_ref with a list). -/
-def landedRef [Proc m] (cwd ref : String) (bs : List String) : m Bool := do
+def landedRef [Proc m] [Git m] (cwd ref : String) (bs : List String) : m Bool := do
   for b in bs do if ← landedRef1 cwd ref b then return true
   return false
 
 /-- Nothing in worktree `wt` is unlanded relative to any of the refs `bs` (watchd.landed). -/
-def landed [Proc m] [Sys m] (wt : String) (bs : List String) (main : Option String) : m Bool := do
+def landed [Proc m] [Git m] [Sys m] (wt : String) (bs : List String) (main : Option String) : m Bool := do
   if (← Sys.kind wt true) == .none then  -- nothing uncommitted can be lost; judge by its branch if git still knows it
     let mut inwt := false
     let mut br : Option String := none

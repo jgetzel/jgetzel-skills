@@ -281,7 +281,7 @@ All of it is in `SwarmLean/Assumptions.lean`, each a definition a theorem takes 
 | `SqlSelect` | SQLite | `select cs from t` returns each row's cells, in some order | `load_rows`, `store_load` |
 | `SqlTableInfo` | SQLite | `pragma table_info(t)` lists t's columns | `migrate_step`, `migrate_version`, `migrateAll_last`, `migrateAll_none` |
 | `AncestorReach` | git | `merge-base --is-ancestor ref b` exiting 0 means `b` holds `ref`'s changes | `sweepGate_W1`, `gateW1`, `landedRef1_reach`, `landedRef1_reach_spec`, `landedRef_reach_spec`, `landed_reach_spec` |
-| `SameContentReach` | git | `diff --quiet ref b -- <files ref changed since the merge base>` exiting 0 means the same | `sweepGate_W1`, `gateW1`, `landedRef1_reach`, `landedRef1_reach_spec`, `landedRef_reach_spec`, `landed_reach_spec` |
+| `MergeNoopReach` | git | `merge-tree --write-tree b ref` and `merge-tree --write-tree --merge-base=ref^ b ref` both printing `b`'s tree, `ref` having a commit `b` lacks, means the same | `sweepGate_W1`, `gateW1`, `mergeNoop_reach_spec`, `landedRef1_reach`, `landedRef1_reach_spec`, `landedRef_reach_spec`, `landed_reach_spec` |
 | `StatusClean` | git | an empty `status --porcelain` means nothing uncommitted | `sweepGate_W1`, `gateW1` |
 | `ListedOn` | git | a worktree `worktree list` lists is there | `sweepGate_W1`, `gateW1` |
 | `WtRemove` | git | `worktree remove` takes a clean worktree away and nothing else (what it leaves unreachable is below its HEAD), refuses a dirty one | `wtRemove_only`, `no_work_lost` |
