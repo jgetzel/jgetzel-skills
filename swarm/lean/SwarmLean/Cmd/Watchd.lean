@@ -29,7 +29,7 @@ def helpWorktrees : String :=
 
 /-- `swarm worktrees prune -h`. -/
 def helpWorktreesPrune : String :=
-  "Usage: swarm worktrees prune [-h] [--apply] [--dir <dir>]\n\nOptions:\n   -h, --help            Show this help message and exit.\n   --apply               remove them (default: only list what would go)\n   --dir <dir>           the worktrees under it (default: .worktrees of the main checkout)\n\nRemoves the worktrees whose work is in a base: the sweep's gate and removal, whoever made them (watchd's sweep\ntakes only `swarm spawn`'s and Claude Code subagents')."
+  "Usage: swarm worktrees prune [-h] [--apply] [--dir <dir>]\n\nOptions:\n   -h, --help            Show this help message and exit.\n   --apply               remove them (default: only list what would go)\n   --dir <dir>           the worktrees under it (default: .worktrees of the main checkout)\n\nRemoves the worktrees whose work is in a base, and `swarm spawn`'s or Claude Code subagents' whose owner has\nended (their branch kept): the sweep's gate and removal, whoever made them (watchd's sweep takes only those two kinds)."
 
 /-- The `worktrees` parser. -/
 def worktreesSpec : Spec :=
@@ -905,7 +905,7 @@ def prune (a : Parsed) : m UInt32 := do
   for (wt, br, why) in reasons do
     let b := br.getD "None"
     if gone.any (·.1 == wt) then Env.out s!"{if go then "removed" else "would remove"}: {wt} [{b}]"
-    else Env.out s!"keep ({if why == "landed" then "git would not remove it" else why}): {wt} [{b}]"
+    else Env.out s!"keep ({if why == "landed" || why == "owner ended" then "git would not remove it" else why}): {wt} [{b}]"
   return 0
 
 /-- The group. -/

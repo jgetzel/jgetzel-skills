@@ -372,7 +372,9 @@ def Watchd.reapGone (n h : String) (t : Int) (db : Db) : Db × Bool :=
 def Watchd.wtLines (ls : List String) : List (String × Option String) :=
   sorry
 
-/-- Workspace GC: removes clean, landed worktrees (and their local branch) that no live agent or process uses; `dry`
+/-- Workspace GC: removes clean worktrees that no live agent or process uses, landed ones (and their local branch) and
+an ended owner's unlanded ones (its branch kept: `ownerEnded`); a detached HEAD no ref reaches gets `archiveRef` first,
+and is kept if that fails (sw-sweep.md §1, §4). `dry`
 only lists them. The worktrees and swept sizes (MB), and the "not landed" cache (worktree, HEAD and the bases' shas)
 grown (watchd.sweep_worktrees, NOT_LANDED). With `dir` (a realpath), only the worktrees inside it are looked at; with
 `made`, only those (realpaths: `madeHere`'s, sw-sweep.md §1). A subagent's worktree keeps its copies (the run-copy
