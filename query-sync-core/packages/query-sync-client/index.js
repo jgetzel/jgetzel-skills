@@ -69,5 +69,7 @@ function kernel(x) {
 
 const OFFERS = ["apply", "ignore", "gap"];
 
-export const includeAcked = (answers, acked) =>
-  answers.map((included) => [...included, ...acked.filter((id) => !included.includes(id))]);
+export { includeAcked, RecordsClient } from "./records.js";
+export { StreamClient } from "./streams.js";
+export { RoomClient } from "./rooms.js";
+export { Connection } from "./connection.js";
