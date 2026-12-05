@@ -27,8 +27,8 @@ structure Tools where
   git : World → Git
   /-- `git merge-base --is-ancestor <k> <b>` exits 0 (commit k, branch b) -/
   isAncestor : World → Nat → Nat → Bool
-  /-- landed_ref's content check: `git diff --name-only -z $(git merge-base b k) k` lists some files, and
-  `git diff --quiet k b -- <them>` exits 0 -/
+  /-- landed_ref's content check (swarm/lean's `Lifecycle.mergeNoop`, board #2520): `git merge-tree --write-tree b k`
+  and `git merge-tree --write-tree --merge-base=k^ b k` both print b's tree -/
   sameContent : World → Nat → Nat → Bool
   /-- `git -C <worktree x> status --porcelain` prints nothing -/
   statusClean : World → Nat → Bool
@@ -88,8 +88,8 @@ variable (t : Tools)
 /-- git: k an ancestor of b's tip means b holds k's patches (a commit is its parent's tree plus its own change; the
 model's commits only add files) (env_spec: ancestor_reach) -/
 def AncestorReach : Prop := ∀ w k b, t.isAncestor w k b = true → (t.git w).reachFrom k b = true
-/-- git: b's tip has, byte for byte, every file k changed since their merge base, so b holds k's patches (a squash or
-rebase merge) (env_spec: same_content_reach) -/
+/-- git: merging k, and k's last commit alone, into b's tip changes nothing, so b holds k's patches (a squash or rebase
+merge) (env_spec: merge_noop_reach) -/
 def SameContentReach : Prop := ∀ w k b, t.sameContent w k b = true → (t.git w).reachFrom k b = true
 /-- git: a worktree that is there and has an empty `status --porcelain` has nothing uncommitted (untracked files
 included); the sweep needs no more (the case tests both directions) (env_spec: status_clean) -/

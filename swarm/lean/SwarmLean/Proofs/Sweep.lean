@@ -118,7 +118,7 @@ theorem Grows.go [Inhabited α] {x : RecM M α} {L : List (M.World × Call)} {s 
 
 set_option maxHeartbeats 1000000 in
 theorem landedRef1_nt : NoThrow (Lifecycle.landedRef1 cwd ref b : RecM M Bool) := noThrow_of (by
-  mvcgen [Lifecycle.landedRef1, Lifecycle.run, Lifecycle.code, Proc.output])
+  mvcgen [Lifecycle.landedRef1, Lifecycle.mergeNoop, Lifecycle.run, Lifecycle.code, Proc.output, Git.git])
 
 /-- What `git` answered, mapped: a read logged. -/
 theorem git_map_ext [Inhabited β] {g : Option String → β} {args : List String} {cwd : Option String} :
@@ -155,7 +155,7 @@ macro "ext_close" L:term : tactic => `(tactic| (
   all_goals grow0))
 
 @[simp] theorem landedRef1_ext : Ext (Lifecycle.landedRef1 cwd ref b : RecM M Bool) := ext_of fun L => by
-  mvcgen -trivial [Lifecycle.landedRef1, Lifecycle.run, Lifecycle.code, Proc.output]
+  mvcgen -trivial [Lifecycle.landedRef1, Lifecycle.mergeNoop, Lifecycle.run, Lifecycle.code, Proc.output, Git.git]
   ext_close L
 
 @[spec] theorem landedRef1_spec {Q : PostCond Bool (PS M)} :
@@ -597,58 +597,34 @@ theorem ok0_of {o : Option ProcOut} (h : ((Option.map (fun x => x.code) o).getD 
   | none => simp at h
   | some x => exact ⟨x, rfl, by simpa using h⟩
 
-theorem run_some {o : Option ProcOut} {v : String} (h : o.bind okOut = some v) : ∃ x, o = some x ∧ x.code = 0 ∧ v = x.stdout := by
-  cases o with
-  | none => simp at h
-  | some x =>
-    simp only [Option.bind_some, okOut] at h
-    split at h
-    · exact ⟨x, rfl, beq_iff_eq.1 ‹_›, (Option.some.inj h).symm⟩
-    · cases h
+/-- landedRef1's merge check returning true: `b` holds `ref`'s changes on the machine its git reads ran on (a read
+through `Git.git` leaves the machine as it was). -/
+theorem mergeNoop_reach_spec (hmn : MergeNoopReach M) :
+    ⦃fun _ => ⌜True⌝⦄ (Lifecycle.mergeNoop cwd ref b : RecM M Bool)
+      ⦃⇓ r s => ⌜r = true → ∃ e ∈ s.log, M.Holds e.1 cwd ref b⌝⦄ := by
+  unfold Lifecycle.mergeNoop
+  mvcgen -trivial [Git.git]
+  all_goals (try mleave)
+  all_goals (try intro hr)
+  all_goals first
+    | cases hr
+    | exact ⟨_, List.mem_append_right _ (List.mem_singleton_self _),
+        hmn _ _ _ _ _ _ _ _ ‹_› (by simpa using ‹_›) ‹_› ‹_› (by simpa using ‹_›) ‹_› (by simpa using hr)⟩
+    | (simp at *; done)
 
-/-- landedRef1's squash check returning true: `b` holds `ref`'s changes on the machine `diff --quiet` ran on. -/
-theorem sc_of (hsc : SameContentReach M) {w : M.World} {cwd ref b mb : String}
-    (hmb : py (Option.map strip ((M.out w ["git", "-C", cwd, "merge-base", b, ref] none).bind okOut)) = some mb)
-    (hf : (!(List.filter (fun x => decide (x ≠ "")) ((((M.out (M.after w ["git", "-C", cwd, "merge-base", b, ref] none)
-      ["git", "-C", cwd, "diff", "--name-only", "-z", mb, ref] none).bind okOut).getD "").splitOn "\x00")).isEmpty) = true)
-    (hq : ((Option.map (fun x => x.code) (M.out (M.after (M.after w ["git", "-C", cwd, "merge-base", b, ref] none)
-      ["git", "-C", cwd, "diff", "--name-only", "-z", mb, ref] none) (["git", "-C", cwd, "diff", "--quiet", ref, b, "--"] ++
-      List.filter (fun x => decide (x ≠ "")) ((((M.out (M.after w ["git", "-C", cwd, "merge-base", b, ref] none)
-      ["git", "-C", cwd, "diff", "--name-only", "-z", mb, ref] none).bind okOut).getD "").splitOn "\x00")) none)).getD 127
-      == 0) = true) :
-    M.Holds (M.after (M.after w ["git", "-C", cwd, "merge-base", b, ref] none)
-      ["git", "-C", cwd, "diff", "--name-only", "-z", mb, ref] none) cwd ref b := by
-  cases e1 : (M.out w ["git", "-C", cwd, "merge-base", b, ref] none).bind okOut with
-  | none => simp [e1, py] at hmb
-  | some v =>
-    obtain ⟨o, ho, hc, rfl⟩ := run_some e1
-    simp only [e1, Option.map_some, py, Option.filter_some, decide_eq_true_eq] at hmb
-    split at hmb
-    · obtain rfl := Option.some.inj hmb
-      cases e2 : (M.out (M.after w ["git", "-C", cwd, "merge-base", b, ref] none)
-          ["git", "-C", cwd, "diff", "--name-only", "-z", strip o.stdout, ref] none).bind okOut with
-      | none =>
-        rw [e2, Option.getD_none, show ("".splitOn "\x00") = [""] from by
-          unfold String.splitOn String.splitOnAux; simp [String.Pos.Raw.atEnd, String.Pos.Raw.extract]] at hf
-        simp at hf
-      | some u =>
-        obtain ⟨d, hd, hdc, rfl⟩ := run_some e2
-        rw [e2] at hf hq
-        simp only [Option.getD_some] at hf hq
-        exact hsc w cwd ref b o d ho hc ‹_› hd hdc (by simpa using hf) (ok0_of hq)
-    · cases hmb
-
-theorem landedRef1_reach_spec (ha : AncestorReach M) (hsc : SameContentReach M) :
+theorem landedRef1_reach_spec (ha : AncestorReach M) (hmn : MergeNoopReach M) :
     ⦃fun _ => ⌜True⌝⦄ (Lifecycle.landedRef1 cwd ref b : RecM M Bool) ⦃⇓ r s => ⌜r = true → Reached cwd ref b s.log⌝⦄ := by
+  have hs : ⦃fun _ => ⌜True⌝⦄ (Lifecycle.mergeNoop cwd ref b : RecM M Bool)
+      ⦃⇓ r s => ⌜r = true → ∃ e ∈ s.log, M.Holds e.1 cwd ref b⌝⦄ := mergeNoop_reach_spec hmn
   unfold Lifecycle.landedRef1
-  mvcgen -trivial [Lifecycle.run, Lifecycle.code, Proc.output]
+  mvcgen -trivial [hs, Lifecycle.run, Lifecycle.code, Proc.output]
   all_goals (try mleave)
   all_goals simp only [withEnv_nil, List.map_nil] at *
   all_goals (try intro hr)
   all_goals first
     | cases hr
     | exact .inl ⟨_, List.mem_append_right _ (List.mem_singleton_self _), ha _ _ _ _ (ok0_of ‹_›)⟩
-    | exact .inl ⟨_, List.mem_append_right _ (List.mem_singleton_self _), sc_of hsc ‹_› ‹_› ‹_›⟩
+    | exact .inl (‹_ → ∃ e ∈ _, _› rfl)
     | exact .inr ⟨_, _, List.mem_append_right _ (List.mem_singleton_self _)⟩
     | (simp at *; done)
 
@@ -681,31 +657,31 @@ theorem Reached.mono {l l' : List (M.World × Call)} (h : Reached cwd ref b l) (
   · exact .inr ⟨w, br, hl.subset hm⟩
 
 /-- landedRef1 answering true from `s`: `Reached` on the log it left. -/
-theorem landedRef1_reach (ha : AncestorReach M) (hsc : SameContentReach M) (s : Rec M)
+theorem landedRef1_reach (ha : AncestorReach M) (hmn : MergeNoopReach M) (s : Rec M)
     (h : Rec.val (Lifecycle.landedRef1 cwd ref b : RecM M Bool) s = true) :
     Reached cwd ref b (Rec.go (Lifecycle.landedRef1 cwd ref b : RecM M Bool) s).2.log := by
-  obtain ⟨a, ha', hp⟩ := post_of (landedRef1_reach_spec ha hsc) s
+  obtain ⟨a, ha', hp⟩ := post_of (landedRef1_reach_spec ha hmn) s
   rw [val_of_go ha'] at h
   exact hp h
 
-theorem landedRef_reach_spec (ha : AncestorReach M) (hsc : SameContentReach M) :
+theorem landedRef_reach_spec (ha : AncestorReach M) (hmn : MergeNoopReach M) :
     ⦃fun _ => ⌜True⌝⦄ (Lifecycle.landedRef cwd ref bs : RecM M Bool)
       ⦃⇓ r s => ⌜r = true → ∃ b ∈ bs, Reached cwd ref b s.log⌝⦄ := by
   unfold Lifecycle.landedRef
   mvcgen -trivial
   case inv1 => exact ⇓ p s => ⌜p.2.1 = some true → ∃ b ∈ bs, Reached cwd ref b s.log⌝
   all_goals (try mleave)
-  case vc1 => exact ⟨_, by simp [‹bs = _›], landedRef1_reach ha hsc _ ‹_›⟩
+  case vc1 => exact ⟨_, by simp [‹bs = _›], landedRef1_reach ha hmn _ ‹_›⟩
   case vc4 => rintro rfl; exact ‹_ → _› (by simpa using ‹_›)
   all_goals simp
 
 /-- `landed wt bs main` answering true from `s0`: the worktree's directory was gone when it looked (it then judges
 only the branch), or it is the main checkout, or `b` holds its HEAD's changes for some `b` of `bs` (`Reached`). -/
-theorem landed_reach_spec (ha : AncestorReach M) (hsc : SameContentReach M) (s0 : Rec M) :
+theorem landed_reach_spec (ha : AncestorReach M) (hmn : MergeNoopReach M) (s0 : Rec M) :
     ⦃fun s => ⌜s = s0⌝⦄ (Lifecycle.landed wt bs main : RecM M Bool)
       ⦃⇓ r s => ⌜r = true → M.kind s0.w wt true = .none ∨ some wt = main ∨ ∃ b ∈ bs, Reached wt "HEAD" b s.log⌝⦄ := by
   have hs : ∀ cwd ref, ⦃fun _ => ⌜True⌝⦄ (Lifecycle.landedRef cwd ref bs : RecM M Bool)
-      ⦃⇓ r s => ⌜r = true → ∃ b ∈ bs, Reached cwd ref b s.log⌝⦄ := fun _ _ => landedRef_reach_spec ha hsc
+      ⦃⇓ r s => ⌜r = true → ∃ b ∈ bs, Reached cwd ref b s.log⌝⦄ := fun _ _ => landedRef_reach_spec ha hmn
   unfold Lifecycle.landed
   mvcgen -trivial [hs, Lifecycle.run, Proc.output, Sys.kind]
   case inv1 => exact ⇓ _ _ => ⌜True⌝
@@ -725,7 +701,7 @@ there when `worktree list` ran; no process was inside it when `Machine.cwds` rea
 `status` ran, if it was there; and it was not used in the `SWEEP_IDLE` before `status` ran, if git printed its git dir
 then and the clock had not gone back since the sweep read it; and `landed` found its directory gone, or its HEAD
 reached from one of the protected bases' refs (`Reached`). -/
-theorem sweepGate_W1 (ha : AncestorReach M) (hsc : SameContentReach M) (hlo : ListedOn M) (hsl : StatusClean M)
+theorem sweepGate_W1 (ha : AncestorReach M) (hmn : MergeNoopReach M) (hlo : ListedOn M) (hsl : StatusClean M)
     (hcp : CwdsProc M) (htr : TouchedRecent M) {s0 : Rec M} {m x : String} {L : List (M.World × Call)} (h : Gate s0 m x L) :
     (∃ (p : String) (w : M.World), M.There s0.w p ∧ x = realW w p) ∧
     (∃ s : Rec M, s.log <+: L ∧ ¬ M.Inside s.w x) ∧
@@ -757,7 +733,7 @@ theorem sweepGate_W1 (ha : AncestorReach M) (hsc : SameContentReach M) (hlo : Li
   · have := htr wk x gd hR hgd
     simp only [lastAt, hgd, Option.map_some] at hidle
     omega
-  · obtain ⟨a, hgo, hp⟩ := post_of' (landed_reach_spec ha hsc sl)
+  · obtain ⟨a, hgo, hp⟩ := post_of' (landed_reach_spec ha hmn sl)
     rw [hlv] at hgo; cases hgo
     rcases hp rfl with hk | hm | ⟨b, hb, hr⟩
     · exact .inl hk
