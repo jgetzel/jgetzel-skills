@@ -1,0 +1,9 @@
+{
+  "name": "query-sync-client",
+  "version": "0.1.0",
+  "license": "MIT",
+  "type": "module",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "files": ["index.js", "index.d.ts", "query_sync.wasm"]
+}

@@ -1,0 +1,14 @@
+[package]
+name = "query-sync-wasm"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Browser binding of query-sync-core's client-side kernel (plain C ABI)"
+repository = "https://github.com/jgetzel/jgetzel-skills"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+query-sync-core = { path = "../.." }
