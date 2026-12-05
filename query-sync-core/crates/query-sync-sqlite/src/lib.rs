@@ -53,3 +53,7 @@ fn open(path: &Path) -> Result<Connection> {
     conn.execute_batch(SCHEMA)?;
     Ok(conn)
 }
+
+fn sql(n: u64) -> i64 {
+    n.min(i64::MAX as u64) as i64
+}
