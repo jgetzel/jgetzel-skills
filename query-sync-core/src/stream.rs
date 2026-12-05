@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 
 #[derive(Clone, Debug, PartialEq)]
-
 pub struct Event<P> {
     pub seq: u64,
     pub op: String,
@@ -9,21 +8,18 @@ pub struct Event<P> {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-
 pub struct Snapshot<S> {
     pub seq: u64,
     pub state: S,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-
 pub struct Catchup<P, S> {
     pub snapshot: Option<Snapshot<S>>,
     pub events: Vec<Event<P>>,
 }
 
 #[derive(Clone, Debug)]
-
 pub struct Log<P, S> {
     head: u64,
     snapshot: Option<Snapshot<S>>,
@@ -88,7 +84,6 @@ impl<P: Clone, S: Clone> Log<P, S> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-
 pub enum Offer {
     Apply,
     Ignore,
@@ -96,7 +91,6 @@ pub enum Offer {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-
 pub struct Reader {
     pub last: u64,
 }

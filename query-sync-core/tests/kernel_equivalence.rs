@@ -1,20 +1,12 @@
 mod kernel_oracle;
+mod rng;
 
 use kernel_oracle as old;
 use query_sync_core as new;
 
-struct Rng(u64);
+use rng::Rng;
 
 impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-    fn below(&mut self, n: u64) -> u64 {
-        self.next() % n
-    }
     fn ids(&mut self, max_len: u64, range: u64) -> Vec<u32> {
         (0..self.below(max_len + 1))
             .map(|_| self.below(range) as u32)

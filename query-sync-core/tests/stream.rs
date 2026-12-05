@@ -1,26 +1,16 @@
+mod rng;
+
 use query_sync_core::stream::{Catchup, Event, Log, Offer, Reader};
+use rng::Rng;
 
 type L = Log<u32, Vec<u32>>;
-
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-    fn below(&mut self, n: u64) -> u64 {
-        self.next() % n
-    }
-}
 
 fn fold(prev: Option<Vec<u32>>, events: &[Event<u32>]) -> Vec<u32> {
     let mut s = prev.unwrap_or_default();
     s.extend(events.iter().map(|e| e.payload));
     s
 }
+
 fn apply(reader: &mut Reader, state: &mut Vec<u32>, c: Catchup<u32, Vec<u32>>) {
     if let Some(s) = c.snapshot {
         reader.load(s.seq);

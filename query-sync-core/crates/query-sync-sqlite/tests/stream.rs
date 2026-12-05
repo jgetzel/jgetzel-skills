@@ -1,28 +1,10 @@
+mod common;
+
 use std::collections::HashMap;
-use std::path::PathBuf;
 
+use common::{Rng, TempDb};
 use query_sync_core::stream::{Catchup, Event, Log, Offer, Reader};
-use query_sync_sqlite::stream::{Bytes, StreamStore};
-
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-    fn below(&mut self, n: u64) -> u64 {
-        self.next() % n
-    }
-}
-
-fn db(name: &str) -> PathBuf {
-    let p = std::env::temp_dir().join(format!("qss-stream-{}-{name}.db", std::process::id()));
-    let _ = std::fs::remove_file(&p);
-    p
-}
+use query_sync_sqlite::stream::{Bytes, Store};
 
 fn fold(prev: Option<Bytes>, events: &[Event<Bytes>]) -> Bytes {
     let mut s = prev.unwrap_or_default();
@@ -50,7 +32,8 @@ fn payloads(c: &Catchup<Bytes, Bytes>) -> Vec<Bytes> {
 
 #[test]
 fn retry_after_lost_ack_does_not_append_twice() {
-    let mut s = StreamStore::open(db("retry")).unwrap();
+    let db = TempDb::new("retry");
+    let mut s = Store::open(db.path()).unwrap();
     assert_eq!(s.append("board", "a", b"x", 0).unwrap(), 1);
     assert_eq!(s.append("board", "b", b"y", 0).unwrap(), 2);
     assert_eq!(s.append("board", "a", b"other", 9).unwrap(), 1);
@@ -62,8 +45,9 @@ fn retry_after_lost_ack_does_not_append_twice() {
 
 #[test]
 fn restart_preserves_acknowledged_events() {
-    let path = db("restart");
-    let mut s = StreamStore::open(&path).unwrap();
+    let db = TempDb::new("restart");
+    let path = db.path();
+    let mut s = Store::open(path).unwrap();
     for i in 0..5u8 {
         s.append("board", &i.to_string(), &[i], 1_000).unwrap();
     }
@@ -71,7 +55,7 @@ fn restart_preserves_acknowledged_events() {
     let before = s.read("board", 0).unwrap();
     drop(s);
 
-    let mut s = StreamStore::open(&path).unwrap();
+    let mut s = Store::open(path).unwrap();
     assert_eq!(s.read("board", 0).unwrap(), before);
     assert_eq!(s.append("board", "1", &[1], 2_000).unwrap(), 2);
     assert_eq!(s.append("board", "new", &[9], 2_000).unwrap(), 6);
@@ -79,7 +63,8 @@ fn restart_preserves_acknowledged_events() {
 
 #[test]
 fn two_scopes_sequence_independently() {
-    let mut s = StreamStore::open(db("scopes")).unwrap();
+    let db = TempDb::new("scopes");
+    let mut s = Store::open(db.path()).unwrap();
     assert_eq!(s.append("a", "op", b"1", 0).unwrap(), 1);
     assert_eq!(s.append("b", "op", b"2", 0).unwrap(), 1);
     assert_eq!(s.append("a", "op2", b"3", 0).unwrap(), 2);
@@ -96,13 +81,14 @@ fn two_scopes_sequence_independently() {
 
 #[test]
 fn concurrent_appends_to_one_scope_are_serialized() {
-    let path = db("concurrent");
-    StreamStore::open(&path).unwrap();
+    let db = TempDb::new("concurrent");
+    let path = db.path();
+    Store::open(path).unwrap();
     let threads: Vec<_> = (0..4)
         .map(|t| {
-            let path = path.clone();
+            let path = path.to_path_buf();
             std::thread::spawn(move || {
-                let mut s = StreamStore::open(&path).unwrap();
+                let mut s = Store::open(&path).unwrap();
                 (0..25)
                     .map(|i| s.append("board", &format!("{t}-{i}"), &[t], 0).unwrap())
                     .collect::<Vec<_>>()
@@ -120,7 +106,8 @@ fn concurrent_appends_to_one_scope_are_serialized() {
 #[test]
 fn snapshot_plus_tail_yields_the_same_state_as_replay() {
     let mut rng = Rng(7);
-    let mut s = StreamStore::open(db("snapshot")).unwrap();
+    let db = TempDb::new("snapshot");
+    let mut s = Store::open(db.path()).unwrap();
     for round in 0..50 {
         let scope = round.to_string();
         let mut all: Vec<Bytes> = Vec::new();
@@ -143,7 +130,8 @@ fn snapshot_plus_tail_yields_the_same_state_as_replay() {
 
 #[test]
 fn deduplication_survives_compaction_within_the_retry_window() {
-    let mut s = StreamStore::open(db("window")).unwrap();
+    let db = TempDb::new("window");
+    let mut s = Store::open(db.path()).unwrap();
     s.append("board", "a", b"1", 1_000).unwrap();
     s.append("board", "b", b"2", 2_000).unwrap();
     s.compact("board", 2, 1_000, fold).unwrap();
@@ -160,7 +148,8 @@ fn deduplication_survives_compaction_within_the_retry_window() {
 #[test]
 fn reconnect_misses_nothing() {
     let mut rng = Rng(42);
-    let mut s = StreamStore::open(db("reconnect")).unwrap();
+    let db = TempDb::new("reconnect");
+    let mut s = Store::open(db.path()).unwrap();
     for round in 0..200 {
         let scope = round.to_string();
         let mut all: Bytes = Vec::new();
@@ -216,9 +205,10 @@ fn reconnect_misses_nothing() {
 
 #[test]
 fn store_matches_model_under_random_operations() {
-    let path = db("model");
+    let db = TempDb::new("model");
+    let path = db.path();
     let mut rng = Rng(2026);
-    let mut store = StreamStore::open(&path).unwrap();
+    let mut store = Store::open(path).unwrap();
     let mut models: HashMap<String, Log<Bytes, Bytes>> = HashMap::new();
     let mut now = 0;
     for _ in 0..3_000 {
@@ -246,7 +236,7 @@ fn store_matches_model_under_random_operations() {
             }
             _ => {
                 drop(store);
-                store = StreamStore::open(&path).unwrap();
+                store = Store::open(path).unwrap();
             }
         }
     }

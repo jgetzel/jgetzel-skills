@@ -1,14 +1,11 @@
-
 export async function load(source = new URL("./query_sync.wasm", import.meta.url)) {
-  const src = await source;
-  let instance;
-  if (src instanceof Response || typeof src === "string" || src instanceof URL) {
-    const res = src instanceof Response ? src : await fetch(src);
-    if (!res.ok) throw new Error(`query-sync wasm: ${res.status} ${res.url}`);
-    ({ instance } = await WebAssembly.instantiate(await res.arrayBuffer(), {}));
-  } else {
-    ({ instance } = await WebAssembly.instantiate(src, {}));
+  let src = await source;
+  if (typeof src === "string" || src instanceof URL) src = await fetch(src);
+  if (src instanceof Response) {
+    if (!src.ok) throw new Error(`query-sync wasm: ${src.status} ${src.url}`);
+    src = await src.arrayBuffer();
   }
+  const { instance } = await WebAssembly.instantiate(src, {});
   return kernel(instance.exports);
 }
 
