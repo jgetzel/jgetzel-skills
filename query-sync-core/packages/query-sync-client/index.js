@@ -56,5 +56,21 @@ function kernel(x) {
       call("lays", [...list(inc), ...list(applied), ...pends(pending)], (r) => unlist(r)[0]),
     cursorOf: (stored, had) => x.cursor_of(stored, ...cur(had)),
     newer: (a, o) => x.newer(...cur(a), ...cur(o)) === 1,
+    StreamReader: class {
+      last = 0n;
+      offer(seq) {
+        const code = x.reader_offer_code(this.last, seq);
+        this.last = x.reader_offer_last(this.last, seq);
+        return OFFERS[code];
+      }
+      load(seq) {
+        this.last = seq;
+      }
+    },
   };
 }
+
+const OFFERS = ["apply", "ignore", "gap"];
+
+export const includeAcked = (answers, acked) =>
+  answers.map((included) => [...included, ...acked.filter((id) => !included.includes(id))]);
