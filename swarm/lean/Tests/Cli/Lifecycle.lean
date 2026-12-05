@@ -2,6 +2,7 @@ import Tests.Cli.Fixture
 import SwarmLean.Lib.Machine
 import SwarmLean.Real
 import SwarmLean.Db.Tasks
+import SwarmLean.Lib.Watchd
 
 /-! cli_lifecycle_spec.lua: join/leave, locks, sweep, landed agents, digests, CI, block/unblock, task deps. -/
 
@@ -290,6 +291,54 @@ def test_worktrees_prune (t : T) : IO Unit := do
   ok (← exists_ t.wt) "a dry run removes nothing"
   has (← prune ["--apply"]).stdout "removed"
   ok (!(← exists_ t.wt)); eq (← branches t) ""
+
+#guard Watchd.claudeLock "claude agent agent-a1 (pid 1557497 start 108740017)\n" == some (1557497, "108740017")
+#guard Watchd.claudeLock "claude agent x (pid 007 start 1)" == none
+#guard Watchd.claudeLock "tool: reused cache" == none
+#guard Watchd.claudeLock "claude agent (pid 5 start 1)" == none
+#guard Watchd.statStart "12 (a ) b) S 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 4242 0 0" == some "4242"
+
+/-- Locks `t.wt` with `reason` (git worktree lock), its mtimes left old. -/
+def lockWt (t : T) (reason : String) : IO Unit := do
+  discard <| t.exec ["git", "-C", t.repo, "worktree", "unlock", t.wt]  -- fails when not locked
+  discard <| t.git t.repo ["worktree", "lock", "--reason", reason, t.wt]
+  oldWt t t.wt
+
+/-- This process's Claude Code lock text, with `start` (default: its real one). -/
+def claudeLockOf (start : Option String := none) : IO String := do
+  let pid := (← IO.Process.getPID).toNat
+  let st := start.getD (((Watchd.statStart (← IO.FS.readFile s!"/proc/{pid}/stat")).getD ""))
+  return s!"claude agent agent-a1 (pid {pid} start {st})"
+
+-- #2519: a git-locked worktree is kept; a Claude Code lock whose holder ended is unlocked and the worktree swept
+def test_worktrees_prune_locked (t : T) : IO Unit := do
+  let pr ← fakeProc t
+  let prune (extra : List String) : IO R := t.sw "a" (["worktrees", "prune", "--dir", t.d] ++ extra) (swp pr)
+  squash t
+  lockWt t "tool: reused cache"
+  has (← prune []).stdout "keep (locked: tool: reused cache)"
+  has (← prune ["--apply"]).stdout "keep (locked: tool: reused cache)"
+  ok (← exists_ t.wt) "a locked worktree is kept"
+  lockWt t (← claudeLockOf)
+  has (← prune ["--apply"]).stdout "keep (locked: claude agent agent-a1"
+  ok (← exists_ t.wt) "a Claude Code lock of a live holder is kept"
+  lockWt t (← claudeLockOf (some "1"))
+  has (← prune []).stdout "would remove"
+  ok (← exists_ t.wt) "a dry run unlocks and removes nothing"
+  has (← prune ["--apply"]).stdout "removed"
+  ok (!(← exists_ t.wt)) "a reused pid's lock is stale: unlocked and removed"
+
+def test_sweep_locked (t : T) : IO Unit := do
+  t.made t.wt
+  let pr ← fakeProc t
+  let sweep : IO Unit := t.sw_ "a" ["watchd", "--once", "--comms", "comms", "--max-agents", "0"] (swp pr)
+  lockWt t "tool: reused cache"
+  hasnt (← t.sw "a" ["watchd", "--dry-run"] (swp pr)).stdout t.wt
+  sweep; ok (← exists_ t.wt) "a locked worktree is kept"
+  lockWt t (← claudeLockOf)
+  sweep; ok (← exists_ t.wt) "a Claude Code lock of a live holder is kept"
+  lockWt t "claude agent agent-a1 (pid 999999999 start 1)"
+  sweep; ok (!(← exists_ t.wt)) "a dead holder's lock is stale: unlocked and swept"
 
 def test_sweep_caches_not_landed (t : T) : IO Unit := do
   t.made t.wt
@@ -1652,6 +1701,8 @@ def tests : List Case := [
   ("test_sweep", test_sweep),
   ("test_sweep_detached", test_sweep_detached),
   ("test_worktrees_prune", test_worktrees_prune),
+  ("test_worktrees_prune_locked", test_worktrees_prune_locked),
+  ("test_sweep_locked", test_sweep_locked),
   ("test_sweep_caches_not_landed", test_sweep_caches_not_landed),
   ("test_landed_agent_ended_and_cleaned", test_landed_agent_ended_and_cleaned),
   ("test_comms_with_landed_worktree_not_ended", test_comms_with_landed_worktree_not_ended),
