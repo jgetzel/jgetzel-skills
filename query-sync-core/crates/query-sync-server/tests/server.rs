@@ -1,0 +1,500 @@
+use futures_util::{SinkExt, StreamExt};
+use query_sync_server::wire::{Message, Outcome, Request};
+use query_sync_server::{members, mint, now_ms, Server, APP, QUEUE, ROOM_TIMEOUT_MS};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::{TcpListener, TcpStream};
+use tokio_tungstenite::tungstenite::Message as Frame;
+use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
+
+const SECRET: &[u8] = b"test secret";
+
+type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+struct Env {
+    server: Arc<Server>,
+    url: String,
+    db: PathBuf,
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        for suffix in ["", "-wal", "-shm"] {
+            let mut p = self.db.clone().into_os_string();
+            p.push(suffix);
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+async fn start(name: &str, scope: &str, users: &[&str]) -> Env {
+    let db = std::env::temp_dir().join(format!("qss-server-{}-{name}.db", std::process::id()));
+    let server = Server::new(&db, SECRET.to_vec(), members).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    tokio::spawn(server.clone().run(listener));
+    let env = Env { server, url, db };
+    let mut app = env.client(APP).await;
+    let changes = users
+        .iter()
+        .map(|u| (format!("members/{u}"), Some(json!(true))))
+        .collect();
+    let seeded = app
+        .ask(Request::Push {
+            scope: scope.into(),
+            id: format!("seed-{name}"),
+            changes,
+        })
+        .await;
+    assert!(matches!(
+        seeded,
+        Message::Pushed {
+            outcome: Outcome::Applied { .. },
+            ..
+        }
+    ));
+    env
+}
+
+impl Env {
+    async fn client(&self, user: &str) -> Client {
+        let mut c = Client(hello(&self.url, mint(SECRET, user, now_ms() / 1000 + 60)).await);
+        assert_eq!(c.next().await, Message::Welcome { user: user.into() });
+        c
+    }
+}
+
+async fn hello(url: &str, token: String) -> Ws {
+    let (mut ws, _) = connect_async(url).await.unwrap();
+    let hello = serde_json::to_string(&Request::Hello { token }).unwrap();
+    ws.send(Frame::Text(hello.into())).await.unwrap();
+    ws
+}
+
+struct Client(Ws);
+
+fn is_reply(m: &Message) -> bool {
+    !matches!(
+        m,
+        Message::Hint { .. }
+            | Message::Event { .. }
+            | Message::Room { .. }
+            | Message::Revoked { .. }
+    )
+}
+
+impl Client {
+    async fn send(&mut self, r: Request) {
+        let text = serde_json::to_string(&r).unwrap();
+        self.0.send(Frame::Text(text.into())).await.unwrap();
+    }
+
+    async fn next(&mut self) -> Message {
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(10), self.0.next())
+                .await
+                .expect("a message within 10 s")
+                .expect("an open connection")
+                .unwrap();
+            if let Frame::Text(t) = frame {
+                return serde_json::from_str(&t).unwrap();
+            }
+        }
+    }
+
+    async fn until(&mut self, f: impl Fn(&Message) -> bool) -> Message {
+        loop {
+            let m = self.next().await;
+            if f(&m) {
+                return m;
+            }
+        }
+    }
+
+    async fn ask(&mut self, r: Request) -> Message {
+        self.send(r).await;
+        self.until(is_reply).await
+    }
+}
+
+fn push(scope: &str, id: &str, key: &str, value: Option<Value>) -> Request {
+    Request::Push {
+        scope: scope.into(),
+        id: id.into(),
+        changes: vec![(key.into(), value)],
+    }
+}
+
+fn pull(scope: &str, since: u64, pending: &[&str]) -> Request {
+    Request::Pull {
+        scope: scope.into(),
+        since,
+        queries: vec!["doc/".into()],
+        pending: pending.iter().map(|p| p.to_string()).collect(),
+    }
+}
+
+fn append(scope: &str, op: &str) -> Request {
+    Request::Append {
+        scope: scope.into(),
+        op: op.into(),
+        payload: json!(op),
+    }
+}
+
+fn join(scope: &str, value: Value) -> Request {
+    Request::Join {
+        scope: scope.into(),
+        value,
+    }
+}
+
+fn watch(scope: &str) -> Request {
+    Request::Watch {
+        scope: scope.into(),
+    }
+}
+
+fn subscribe(scope: &str, after: u64) -> Request {
+    Request::Subscribe {
+        scope: scope.into(),
+        after,
+    }
+}
+
+fn cursor(m: &Message) -> u64 {
+    match m {
+        Message::Pulled { cursor, .. } => *cursor,
+        Message::Pushed {
+            outcome: Outcome::Applied { cursor },
+            ..
+        } => *cursor,
+        m => panic!("no cursor in {m:?}"),
+    }
+}
+
+fn answer(m: &Message) -> Vec<(String, Value)> {
+    match m {
+        Message::Pulled { answers, .. } => answers.iter().flat_map(|(_, a)| a.clone()).collect(),
+        m => panic!("not a pull: {m:?}"),
+    }
+}
+
+fn seq(m: &Message) -> u64 {
+    match m {
+        Message::Event { event, .. } => event.seq,
+        Message::Appended { seq, .. } => *seq,
+        m => panic!("no seq in {m:?}"),
+    }
+}
+
+fn room_of(m: &Message) -> (Vec<(String, Value)>, Vec<String>) {
+    match m {
+        Message::Room { changed, left, .. } => (changed.clone(), left.clone()),
+        Message::Joined { state, .. } => (state.clone(), vec![]),
+        m => panic!("not room state: {m:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_users_see_each_others_record_changes_after_a_hint() {
+    let env = start("two-users", "space", &["ann", "bob"]).await;
+    let mut ann = env.client("ann").await;
+    let mut bob = env.client("bob").await;
+    assert_eq!(
+        bob.ask(watch("space")).await,
+        Message::Watching {
+            scope: "space".into()
+        }
+    );
+    let before = cursor(&bob.ask(pull("space", 0, &[])).await);
+
+    let pushed = ann
+        .ask(push("space", "w1", "doc/layout", Some(json!({"x": 1}))))
+        .await;
+    let c = cursor(&pushed);
+    assert_eq!(
+        bob.next().await,
+        Message::Hint {
+            scope: "space".into(),
+            cursor: c
+        }
+    );
+
+    let after = bob.ask(pull("space", before, &[])).await;
+    assert_eq!(cursor(&after), c);
+    assert_eq!(answer(&after), vec![("doc/layout".into(), json!({"x": 1}))]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_hint_loses_nothing() {
+    let env = start("lost-hint", "space", &["ann", "bob"]).await;
+    let mut ann = env.client("ann").await;
+    let mut bob = env.client("bob").await;
+    bob.ask(watch("space")).await;
+    let before = cursor(&bob.ask(pull("space", 0, &[])).await);
+    drop(bob);
+
+    ann.ask(push("space", "w1", "doc/title", Some(json!("A"))))
+        .await;
+    let last = cursor(
+        &ann.ask(push("space", "w2", "doc/title", Some(json!("C"))))
+            .await,
+    );
+
+    let mut bob = env.client("bob").await;
+    let caught = bob.ask(pull("space", before, &[])).await;
+    assert_eq!(cursor(&caught), last);
+    assert_eq!(answer(&caught), vec![("doc/title".into(), json!("C"))]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retried_write_after_a_dropped_connection_is_applied_once() {
+    let env = start("retry-write", "space", &["ann", "bob"]).await;
+    let mut bob = env.client("bob").await;
+    let seeded = cursor(&bob.ask(pull("space", 0, &[])).await);
+
+    let mut lost = env.client("ann").await;
+    lost.send(push("space", "w1", "doc/n", Some(json!(1))))
+        .await;
+    drop(lost);
+    while cursor(&bob.ask(pull("space", 0, &[])).await) == seeded {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let mut ann = env.client("ann").await;
+    let retried = ann.ask(push("space", "w1", "doc/n", Some(json!(2)))).await;
+    assert_eq!(cursor(&retried), seeded + 1);
+    let p = ann.ask(pull("space", 0, &["w1"])).await;
+    assert_eq!(cursor(&p), seeded + 1);
+    assert_eq!(answer(&p), vec![("doc/n".into(), json!(1))]);
+    match p {
+        Message::Pulled { acks, .. } => {
+            assert_eq!(
+                acks,
+                vec![("w1".into(), Outcome::Applied { cursor: seeded + 1 })]
+            )
+        }
+        m => panic!("{m:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retried_append_after_a_dropped_connection_is_applied_once() {
+    let env = start("retry-append", "feed", &["ann", "bob"]).await;
+    let mut bob = env.client("bob").await;
+    bob.ask(subscribe("feed", 0)).await;
+
+    let mut lost = env.client("ann").await;
+    lost.send(append("feed", "o1")).await;
+    drop(lost);
+    assert_eq!(seq(&bob.next().await), 1);
+
+    let mut ann = env.client("ann").await;
+    assert_eq!(seq(&ann.ask(append("feed", "o1")).await), 1);
+    assert_eq!(seq(&ann.ask(append("feed", "o2")).await), 2);
+    match bob.next().await {
+        Message::Event { event, .. } => assert_eq!((event.seq, event.op), (2, "o2".into())),
+        m => panic!("{m:?}"),
+    }
+    match bob.ask(subscribe("feed", 0)).await {
+        Message::Catchup { events, .. } => assert_eq!(events.len(), 2),
+        m => panic!("{m:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_reader_that_reconnects_misses_nothing_and_sees_no_duplicate() {
+    let env = start("reconnect", "feed", &["ann", "bob"]).await;
+    const N: u64 = 200;
+    let mut bob = env.client("bob").await;
+    bob.ask(subscribe("feed", 0)).await;
+    let mut ann = env.client("ann").await;
+    let writer = tokio::spawn(async move {
+        for i in 1..=N {
+            assert_eq!(seq(&ann.ask(append("feed", &format!("o{i}"))).await), i);
+        }
+    });
+
+    let mut seen = Vec::new();
+    while seen.len() < 50 {
+        seen.push(seq(&bob.next().await));
+    }
+    drop(bob);
+    let mut bob = env.client("bob").await;
+    match bob.ask(subscribe("feed", *seen.last().unwrap())).await {
+        Message::Catchup { events, .. } => seen.extend(events.iter().map(|e| e.seq)),
+        m => panic!("{m:?}"),
+    }
+    while *seen.last().unwrap() < N {
+        seen.push(seq(&bob.next().await));
+    }
+    writer.await.unwrap();
+    assert_eq!(seen, (1..=N).collect::<Vec<_>>());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn revocation_ends_live_subscriptions_and_the_room_session_and_refuses_catch_up_pull_and_join(
+) {
+    let env = start("revoke", "s", &["ann", "bob"]).await;
+    let mut bob = env.client("bob").await;
+    assert!(matches!(
+        bob.ask(watch("s")).await,
+        Message::Watching { .. }
+    ));
+    assert!(matches!(
+        bob.ask(subscribe("s", 0)).await,
+        Message::Catchup { .. }
+    ));
+    assert!(matches!(
+        bob.ask(join("s", json!(0))).await,
+        Message::Joined { .. }
+    ));
+    let mut ann = env.client("ann").await;
+    ann.ask(join("s", json!(0))).await;
+
+    ann.ask(push("s", "revoke-bob", "members/bob", None)).await;
+    assert_eq!(
+        bob.until(|m| !matches!(m, Message::Room { .. })).await,
+        Message::Revoked { scope: "s".into() }
+    );
+
+    ann.ask(append("s", "after")).await;
+    ann.ask(push("s", "w-after", "doc/x", Some(json!(1)))).await;
+    ann.send(Request::Update {
+        scope: "s".into(),
+        counter: 1,
+        value: json!(1),
+    })
+    .await;
+    ann.ask(watch("s")).await;
+    env.server.tick(now_ms());
+
+    bob.send(pull("s", 0, &[])).await;
+    assert!(matches!(bob.next().await, Message::Denied { .. }));
+    bob.send(subscribe("s", 0)).await;
+    assert!(matches!(bob.next().await, Message::Denied { .. }));
+    bob.send(join("s", json!(0))).await;
+    assert!(matches!(bob.next().await, Message::Denied { .. }));
+    bob.send(watch("s")).await;
+    assert!(matches!(bob.next().await, Message::Denied { .. }));
+
+    ann.until(|m| matches!(m, Message::Room { left, .. } if left == &["bob".to_string()]))
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_room_reader_receives_coalesced_latest_state_and_server_memory_stays_bounded() {
+    let env = start("slow", "hall", &["ann", "bob"]).await;
+    let mut bob = env.client("bob").await;
+    bob.ask(join("hall", json!(0))).await;
+    let mut ann = env.client("ann").await;
+    ann.ask(join("hall", json!(0))).await;
+
+    const UPDATES: u64 = 400;
+    let big = "x".repeat(128 * 1024);
+    for i in 1..=UPDATES {
+        ann.send(Request::Update {
+            scope: "hall".into(),
+            counter: i,
+            value: json!([i, big]),
+        })
+        .await;
+        ann.ask(watch("hall")).await;
+        env.server.tick(now_ms());
+        assert!(env.server.backlog() <= 3 * QUEUE);
+    }
+
+    let mut received = 0;
+    let latest = loop {
+        let (changed, _) = room_of(&bob.next().await);
+        received += 1;
+        if let Some((_, v)) = changed.iter().find(|(p, _)| p == "ann") {
+            if v[0] == json!(UPDATES) {
+                break v[0].clone();
+            }
+        }
+    };
+    assert_eq!(latest, json!(UPDATES));
+    assert!(
+        received < UPDATES / 2,
+        "{received} messages for {UPDATES} updates"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_gets_current_room_state() {
+    let env = start("join", "hall", &["ann", "bob"]).await;
+    let mut ann = env.client("ann").await;
+    ann.ask(join("hall", json!("door"))).await;
+    ann.send(Request::Update {
+        scope: "hall".into(),
+        counter: 1,
+        value: json!("desk"),
+    })
+    .await;
+    ann.ask(watch("hall")).await;
+
+    let mut bob = env.client("bob").await;
+    let joined = bob.ask(join("hall", json!("door"))).await;
+    assert_eq!(
+        room_of(&joined).0,
+        vec![("ann".into(), json!("desk")), ("bob".into(), json!("door"))]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disconnect_is_seen_by_the_others_as_a_leave() {
+    let env = start("leave", "hall", &["ann", "bob"]).await;
+    let mut ann = env.client("ann").await;
+    ann.ask(join("hall", json!(0))).await;
+    let mut bob = env.client("bob").await;
+    bob.ask(join("hall", json!(0))).await;
+    ann.until(
+        |m| matches!(m, Message::Room { changed, .. } if changed.iter().any(|(p, _)| p == "bob")),
+    )
+    .await;
+    drop(bob);
+    ann.until(|m| matches!(m, Message::Room { left, .. } if left == &["bob".to_string()]))
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_participant_expires_on_timeout() {
+    let env = start("expire", "hall", &["ann", "bob"]).await;
+    let mut ann = env.client("ann").await;
+    ann.ask(join("hall", json!(0))).await;
+    let mut bob = env.client("bob").await;
+    bob.ask(join("hall", json!(0))).await;
+    env.server.tick(now_ms() + ROOM_TIMEOUT_MS + 1000);
+    bob.until(|m| matches!(m, Message::Room { left, .. } if left.contains(&"ann".to_string())))
+        .await;
+}
+
+async fn refused(url: &str, token: String) {
+    let mut ws = hello(url, token).await;
+    loop {
+        match ws.next().await {
+            Some(Ok(Frame::Text(t))) => panic!("accepted: {t}"),
+            Some(Ok(Frame::Close(_))) | None | Some(Err(_)) => return,
+            Some(Ok(_)) => {}
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expired_or_forged_token_is_refused() {
+    let env = start("tokens", "s", &["ann"]).await;
+    let now_s = now_ms() / 1000;
+    refused(&env.url, mint(SECRET, "ann", now_s - 1)).await;
+    refused(&env.url, mint(b"another secret", "ann", now_s + 60)).await;
+    refused(
+        &env.url,
+        mint(SECRET, "ann", now_s + 60).replacen("ann", "bob", 1),
+    )
+    .await;
+    refused(&env.url, "garbage".into()).await;
+    env.client("ann").await;
+}
