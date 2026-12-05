@@ -294,6 +294,20 @@ def deleteBranch (main : String) (br tip : Option String) (prot : List String) :
   if (← Lifecycle.code ["git", "-C", main, "branch", "-d", br]) != 0 then
     discard <| Lifecycle.code ["git", "-C", main, "update-ref", "-d", "refs/heads/" ++ br, tip]
 
+/-- The `<id>` of worktree `wt` when it is a Claude Code subagent's, `<main>/.claude/worktrees/agent-<id>` (both
+realpaths); none for any other (sw-sweep.md §1, class B). -/
+def subagentId (main wt : String) : Option String :=
+  let pre := main ++ "/.claude/worktrees/agent-"
+  let id := (wt.drop pre.length).toString
+  if wt.startsWith pre && id != "" && !id.contains '/' then some id else none
+
+/-- The branch the sweep may delete after removing worktree `wt` on `br`: a subagent's only when it is
+`worktree-agent-<id>` of its own `<id>` (a renamed one may be checked out elsewhere), any other's as is. -/
+def sweptBranch (main wt : String) (br : Option String) : Option String :=
+  match subagentId main wt with
+  | some id => if br == some ("worktree-agent-" ++ id) then br else none
+  | none => br
+
 /-- The (path, branch) of each worktree `git worktree list --porcelain` lines list, the path as printed. -/
 def wtLines (ls : List String) : List (String × Option String) :=
   (ls.foldl (fun (wts : Array (String × Option String)) l =>
@@ -342,7 +356,8 @@ def lockOf (gd : Option String) : m WtLock := do
 /-- Workspace GC: removes clean, landed worktrees (and their local branch) that no live agent or process uses; `dry`
 only lists them. The worktrees and swept sizes (MB), and the "not landed" cache (worktree, HEAD and the bases' shas)
 grown (watchd.sweep_worktrees, NOT_LANDED). With `dir` (a realpath), only the worktrees inside it are looked at; with
-`made`, only those (realpaths: the worktrees a `workspace` row made, sw-global §4). -/
+`made`, only those (realpaths: `madeHere`'s, sw-sweep.md §1). A subagent's worktree keeps its copies (the run-copy
+pass's) and a renamed branch (`sweptBranch`). -/
 def sweep (comms : Option String) (dry : Bool) (notLanded : List String) (dir : Option String := none)
     (made : Option (List String) := none) : m (List (String × Option String × Int) × List String) := do
   let lines := splitlines ((← Lifecycle.run ["git", "worktree", "list", "--porcelain"]).getD "")
@@ -387,8 +402,8 @@ def sweep (comms : Option String) (dry : Bool) (notLanded : List String) (dir : 
         discard <| Lifecycle.code ["git", "-C", main, "worktree", "unlock", wt]
       if (← Lifecycle.code ["git", "-C", main, "worktree", "remove", wt]) != 0 then removed := false
       else
-        Run.cleanRemote wt
-        deleteBranch main br head prot
+        if (subagentId main wt).isNone then Run.cleanRemote wt
+        deleteBranch main (sweptBranch main wt br) head prot
         Store.run (Txn.exec [logStmt t none "sweep" (some wt) (some s!"{br.getD "None"} {mb}MB")])
     if removed then
       out := out ++ [(wt, br, mb)]
@@ -968,12 +983,17 @@ def autoSpawn (t : Int) (comms : String) (opts : Opts) (offered : List Int := []
 
 -- ---------- lifecycle ----------
 
-/-- The worktrees of the scope's repo a `workspace` row made (realpaths): the only ones the sweep removes (sw-global §4). -/
+/-- The worktrees of the scope's repo whose maker's convention the sweep can read (realpaths), the only ones it removes:
+each a `workspace` row made, and each listed Claude Code subagent's (`subagentId`; sw-sweep.md §1). -/
 def madeHere : m (List String) := do
-  (← Store.view [madeSel] fun db => (db.workspaces.filter (·.ro == some 0)).map (·.path)).mapM real
+  let rows ← (← Store.view [madeSel] fun db => (db.workspaces.filter (·.ro == some 0)).map (·.path)).mapM real
+  let some main ← Workspaces.main none | return rows
+  let wts ← (wtLines (splitlines ((← Lifecycle.run ["git", "worktree", "list", "--porcelain"]).getD ""))).mapM
+    fun (p, _) => real p
+  return rows ++ wts.filter fun w => (subagentId main w).isSome
 
-/-- The repo's own upkeep (sw-global §4, per repo, in its folder and scope): its bases fetched, the sweep of the
-worktrees a `workspace` row made and the branches ended agents left; the "not landed" cache before and after. -/
+/-- The repo's own upkeep (sw-global §4, per repo, in its folder and scope): its bases fetched, the sweep of
+`madeHere`'s worktrees and the branches ended agents left; the "not landed" cache before and after. -/
 def repoSweep (comms : Option String) (notLanded : List String) : m (List String) := do
   let db0 ← Store.view [{ table := .agent, cond := .notNull "ended" }, basesSel] id
   let main ← Workspaces.main none
