@@ -4,6 +4,9 @@
 # the hpl one (when ../../../high-perf-lean has an hpl binary, or $HPL is set) runs swarm-tests (the Lean suite) and
 # test-claim.sh; and harness-retro's test (test-harness-retro.sh). The claim tool's own gate (../../claim/check.sh) runs first.
 cd "$(dirname "$0")" || exit 1
+# what it runs reads this checkout's swarm/, never the installed copy (the launcher exports its own)
+SWARM_HERE=$(cd .. && pwd -P) || exit 1
+export SWARM_HERE
 # the claim tool's own gate (../../claim: its proofs' axioms and claim-tests) first, and both toolchains the same
 ../../claim/check.sh || exit 1
 cmp -s lean-toolchain ../../claim/lean-toolchain || { echo "swarm/lean/lean-toolchain differs from claim/lean-toolchain" >&2; exit 1; }
