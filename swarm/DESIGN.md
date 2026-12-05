@@ -292,7 +292,8 @@ One db per machine, swarms as groups of agents, tasks per repo
   landed checks, conflict snapshots, brief and CI.
 - **Agent GC and workspace GC are split.** `watchd` (or `swarm end`) ends landed agents:
   idle, no claim, no lock, work on its task's base; that kills the terminal only. A
-  separate sweep, per repo, removes a worktree that a `workspace` row made (never one made by hand) and that is
+  separate sweep, per repo, removes a worktree that a `workspace` row made (never one made by hand; the widened scope
+  is [research/sw-sweep.md](research/sw-sweep.md)) and that is
   clean, unattached, has no process inside and is reachable from a protected ref, then deletes its branch (never a
   base). `swarm spawn --task` makes and records a worktree in each repo of the task (none for a task of no repo);
   agents never check out a base. All proved in
