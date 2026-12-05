@@ -63,7 +63,7 @@ macOS.
 | `try <id> <cores\|all> <mem_kb> <est_s\|-> <holder> <who> <cmd>` | admission (§1, with backfill, sw-compute-backfill.md §2-§5); writes the claim and removes the ticket, or rewrites the ticket | `ok <cores> <mem_kb>`, `wait <free_cores> <free_mem_kb> <ahead>`, `never <cap_cores> <cap_mem_kb>` (larger than the cap), or `off` |
 | `drop <id>` | removes the claim and the ticket | |
 | `hold <id> <pid\|t>` | makes `p<pid>` the claim's holder, the rest of its line kept; `t` starts a timed holder's 15 minutes again (`t<now + 900>`) and keeps a `p` holder; exit 3 when the claim is gone (lapsed, its holder dead, or dropped) | |
-| `ls` | | `ncpu busy total_kb avail_kb cap_cores cap_mem_kb off reserve_cores reserve_mem_kb`, then `c <claim line>` and `q <ticket line>` rows |
+| `ls` | | `ncpu busy total_kb avail_kb cap_cores cap_mem_kb off reserve_cores reserve_mem_kb`, then `c <id> <claim line>` and `q <id> <ticket line>` rows |
 | `cap <cores\|-> <mem_kb\|->` | writes `cap` | |
 | `reserve <cores> <mem_kb>` | writes `reserve` (`0 0` removes it): the user's reservation | |
 | `off`, `on` | makes or removes `off` | |
@@ -131,6 +131,40 @@ swarm run [--on <machine>] [--cores N|all] [--mem <G>] [--env NAME[=VAL]]... -- 
   mini: disconnected
   ```
 - `swarm compute cap <machine|here> [--cores N|all] [--mem G|all]`, `swarm compute off|on <machine|here>`.
+
+## 4a. Claims that keep others waiting (board #2378)
+
+A claim's holder can wait on something that waits for a claim behind it, and nothing on the ledger shows it. j16162
+(2026-12-03): a `swarm run --detach --cores all` job on the desktop looped on `pgrep -x Runner.Worker`. The CI job that
+worker ran was waiting, through `claim run --cores 4`, for a desktop claim that the whole-machine claim blocked. The
+whole machine was held for 2h20m, and three swarms' jobs waited behind it until hpl-alloc killed its own process group.
+
+- **The rule.** A job that holds a claim, above all `--cores all`, must not wait on anything that needs a claim on
+  the same machine: a service's job, a CI run, a `swarm run` of another agent. It would wait behind its own claim
+  for ever. (A `swarm run` inside a local job claims nothing, §3, so the job's own children are safe.)
+- **The report.** The ledger holds no process relations: a holder is `p<pid>` or `t<expiry>`, a ticket is `first
+  cores mem @since who`. The link in j16162 ran through `pgrep` on a systemd service outside the job's tree, so
+  no cycle check over the ledger could have found it. What the ledger shows is how long a claim keeps others waiting.
+  On its first tick and then every two minutes, watchd reads `ls` here and on each connected hc machine. A claim that has kept a ticket waiting
+  more than `watchd --claim-wait` minutes (default 30) gets one report (`Ls.longWaits`, Lib/Run.lean
+  `claimWaitTick`). It goes to the claim's submitter (its job's agent, else the claim's `who`, or that agent's
+  swarm's communicator when it has ended) and to the communicator of each swarm with a waiter. The report names the
+  job, how long it has held, and who waits. It is sent once per claim (a `claim-wait` event at `<machine>/<claim id>`),
+  and nothing is ended or released.
+- **Keeps waiting.** Claim `c` keeps ticket `q` waiting when `q` is not held (§2.2 of the backfill doc), `q`
+  does not fit on the claims alone, and `c` holds some of what `q` lacks: cores, memory, or anything at all for an
+  exclusive ticket. The time counted starts at the later of `c`'s start and `q`'s `first`.
+  - Sized claims are covered too. A sized claim that blocks for half an hour is as worth knowing about as a
+    whole-machine one, and the same rule needs no flag for `all`: the claim line does not record it, and a grant of
+    `all` writes `ncpu avail`.
+  - A ticket that fits on the claims and waits only for unclaimed cores or for its turn behind the head blames no
+    claim. One short of memory blames each claim that holds memory, even when unclaimed use took the rest: a claim
+    that ends frees its memory either way.
+  - One long wait on a busy machine can give one report per claim in its way, each to the waiter's communicator.
+- **Not done.**
+  - No "no output for N minutes" trigger. A remote job's `out` file is on the other machine, and a quiet bench is
+    normal. Others waiting is what costs.
+  - Tickets record no pid or command, for the reason above: a pid would not have shown j16162's link.
 
 ## 5. Tests
 

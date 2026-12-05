@@ -785,6 +785,8 @@ structure Opts where
   interval : Int := 30
   once : Bool := false
   blockerIdle : Float := 25
+  /-- minutes a claim may keep another ticket waiting before it is reported (board #2378) -/
+  claimWait : Float := 30
   /-- why no communicator can be launched (ensure_comms), which holds auto-spawn -/
   commsHold : Option String := none
 

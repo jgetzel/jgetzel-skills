@@ -332,6 +332,34 @@ def gone_tick_ends_a_job_whose_submitter_is_gone (t : T) : IO Unit := do
   unless (en.splitOn "submitter gone").length > 1 do fail s!"no lost job-end: {en}"
   eq ((← t.q1 "select count(*) as n from event where kind='job-end'").f "n") (Json.num 1)
 
+/-- board #2378: a whole-machine claim with a ticket queued behind it is reported once its wait passes the knob, to its
+submitter and to the waiter's communicator, once; nothing is ended. The ledger is the real script's, on the fixture's
+scratch state (an idle 8-core machine). -/
+def claim_wait_tick_reports_a_long_claim_once (t : T) : IO Unit := do
+  setup t
+  let h ← hooks t
+  let dir := (← IO.getEnv "SWARM_COMPUTE_DIR").getD (t.d ++ "/.state/swarm-compute")
+  let t0 := (← now) - 10000
+  let pid := (← IO.Process.getPID).toNat
+  IO.FS.createDirAll s!"{dir}/claims"; IO.FS.createDirAll s!"{dir}/queue"
+  put s!"{dir}/claims/c1" s!"8 16777216 p{pid} {t0} e batch.sh\n"
+  put s!"{dir}/queue/q1" s!"{t0} 4 2097152 b\n"
+  t.q_ "insert into agent(name,cwd,status,last_active,started) values('e',?,'working',1,1)" [.text t.repo]
+  t.q_ "insert into agent(name,cwd,status,last_active,started) values('b',?,'working',1,1)" [.text t.repo]
+  t.q_ s!"insert into event(ts,agent,kind,path,data) values(?,'e','job-start','9','{"{"}\"claim\":\"c1\",\"pid\":{pid},\"detached\":true{"}"}')" [.int (← now)]
+  let msgs : IO (Array Json) := t.q "select dest, body from msg order by id"
+  run h (SwarmLean.Run.claimWaitTick (t0 + 1800) 1800)
+  eq (← msgs).size 0
+  run h (SwarmLean.Run.claimWaitTick (t0 + 1801) 1800)
+  let ms ← msgs
+  eq (ms.toList.map (·.f "dest")) [Json.str "e", Json.str "t-comms"]
+  has ((ms[0]?).map (·.f "body") |>.getD .null) "claim wait on this machine: job j9 (e, the whole machine) has held 30m while others wait behind it: b (4 cores 2.0G, 30m)"
+  eq ((← t.q1 "select path from event where kind='claim-wait'").f "path") "here/c1"
+  run h (SwarmLean.Run.claimWaitTick (t0 + 1900) 1800)
+  eq (← msgs).size 2
+  -- a report only: the claim and the ticket are still there
+  unless (← System.FilePath.pathExists s!"{dir}/claims/c1") && (← System.FilePath.pathExists s!"{dir}/queue/q1") do fail "the claim or the ticket went"
+
 /-- The launch script (SWARM_LAUNCH) faked: each call's argv logged, `onLaunch n` run on the nth, stdout `hc<n>`. -/
 def fakeLaunch (h : Hooks) (launch : String) (onLaunch : Nat → IO Unit := fun _ => pure ()) :
     IO (IO.Ref (Array (List String))) := do
@@ -463,6 +491,7 @@ def tests : List Case := [
   ("end_agent_kills_its_cgroup_scope", end_agent_kills_its_cgroup_scope),
   ("end_agent_kills_its_remote_job_terminals", end_agent_kills_its_remote_job_terminals),
   ("gone_tick_ends_a_job_whose_submitter_is_gone", gone_tick_ends_a_job_whose_submitter_is_gone),
+  ("claim_wait_tick_reports_a_long_claim_once", claim_wait_tick_reports_a_long_claim_once),
   ("auto_spawn_loses_the_race_for_a_task", auto_spawn_loses_the_race_for_a_task),
   ("board91_a_task_freed_during_a_launch_is_staffed_first", board91_a_task_freed_during_a_launch_is_staffed_first),
   ("board91_a_task_freed_before_the_reserve_is_staffed_first", board91_a_task_freed_before_the_reserve_is_staffed_first),

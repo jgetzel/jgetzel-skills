@@ -417,7 +417,7 @@ its first four words).
 |---|---|---|
 | `try <id> <cores\|all> <mem_kb> <est_s\|-> <holder> <who> <cmd>` | admission (§2.2-§3) by `ADMIT_AWK`; writes the claim and removes the ticket, or rewrites the ticket | `ok <cores> <mem_kb>`, `wait <free_cores> <free_mem_kb> <ahead>`, `never <cap_cores> <cap_mem_kb>`, or `off` |
 | `drop <id>` | removes the claim and the ticket | |
-| `ls` | | `ncpu busy total_kb avail_kb cap_cores cap_mem_kb off reserve_cores reserve_mem_kb` (reserve clamped), then `c <claim line>` and `q <id> <ticket line>` rows |
+| `ls` | | `ncpu busy total_kb avail_kb cap_cores cap_mem_kb off reserve_cores reserve_mem_kb` (reserve clamped), then `c <id> <claim line>` and `q <id> <ticket line>` rows |
 | `cap <cores\|-\|=> <mem_kb\|-\|=>` | writes `cap` | |
 | `reserve <cores> <mem_kb>` | writes `reserve`; `0 0` removes it; not a number: `bad reserve`, exit 2 | |
 | `off`, `on` | makes or removes `off` | |

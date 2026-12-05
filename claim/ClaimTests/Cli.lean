@@ -38,7 +38,7 @@ def test_claim_run_holds_the_claim_while_it_runs (t : T) : IO Unit := do
   let r ← claim t ["run", "--cores", "3", "--mem", "1.5", "--", "sh", "-c", s!"echo $SWARM_CORES $SWARM_MEM_KB $MAKEFLAGS; {shquote b} op here ls"]
   eq r.code 0
   has r.stdout "3 1572864 -j3"
-  has r.stdout "c 3 1572864 p"
+  has r.stdout " 3 1572864 p"
   -- and drops it
   eq ((splitlines (← claim t ["op", "here", "ls"]).stdout).filter (·.startsWith "c ")).length 0
 
