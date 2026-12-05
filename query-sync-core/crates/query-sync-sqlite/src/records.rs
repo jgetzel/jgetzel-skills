@@ -1,3 +1,4 @@
+use crate::sql;
 use query_sync_core::records::{answer_all, Answer, Outcome, Pull, Write};
 use rusqlite::{params, Connection, OptionalExtension, Result, TransactionBehavior};
 use std::cell::RefCell;
@@ -149,7 +150,7 @@ fn changed(conn: &Connection, scope: &str, prefix: &str, since: u64) -> Result<b
     conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM records
          WHERE scope = ?1 AND substr(key, 1, length(?2)) = ?2 AND cursor > ?3)",
-        params![scope, prefix, since],
+        params![scope, prefix, sql(since)],
         |r| r.get(0),
     )
 }
@@ -164,17 +165,13 @@ fn answer(conn: &Connection, scope: &str, prefix: &str) -> Result<Answer> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+#[path = "../tests/common/temp_db.rs"]
+mod temp_db;
 
-    fn fresh(name: &str) -> std::path::PathBuf {
-        let p =
-            std::env::temp_dir().join(format!("qss-records-unit-{}-{name}.db", std::process::id()));
-        for ext in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{ext}", p.display()));
-        }
-        p
-    }
+#[cfg(test)]
+mod tests {
+    use super::temp_db::TempDb;
+    use super::*;
 
     fn put(id: &str, key: &str, v: &[u8]) -> Write {
         Write {
@@ -185,9 +182,10 @@ mod tests {
 
     #[test]
     fn a_pulls_cursor_acks_and_answers_are_from_one_snapshot() {
-        let path = fresh("snapshot");
-        let mut reader = Store::open(&path).unwrap();
-        let mut writer = Store::open(&path).unwrap();
+        let db = TempDb::new("unit-snapshot");
+        let path = db.path();
+        let mut reader = Store::open(path).unwrap();
+        let mut writer = Store::open(path).unwrap();
         writer
             .write("s", &put("w1", "k", b"1"), |_, _| Ok(()))
             .unwrap();

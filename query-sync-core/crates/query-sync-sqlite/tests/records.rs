@@ -1,16 +1,10 @@
+mod common;
+
+use common::{Rng, TempDb};
 use query_sync_core::records::{Outcome, Records, Write};
 use query_sync_core::{lays, receive, Pend};
 use query_sync_sqlite::records::Store;
 use std::collections::HashMap;
-use std::path::PathBuf;
-
-fn fresh(name: &str) -> PathBuf {
-    let p = std::env::temp_dir().join(format!("qss-records-{}-{name}.db", std::process::id()));
-    for ext in ["", "-wal", "-shm"] {
-        let _ = std::fs::remove_file(format!("{}{ext}", p.display()));
-    }
-    p
-}
 
 fn put(id: &str, key: &str, v: &str) -> Write {
     Write {
@@ -37,7 +31,8 @@ fn one(key: &str, v: &str) -> Vec<(String, Vec<u8>)> {
 
 #[test]
 fn a_retry_after_a_lost_ack_is_applied_once_with_the_same_outcome() {
-    let mut s = Store::open(fresh("retry")).unwrap();
+    let db = TempDb::new("retry");
+    let mut s = Store::open(db.path()).unwrap();
     let first = s.write("space", &put("w1", "title", "A"), accept).unwrap();
     s.write("space", &put("w2", "title", "B"), accept).unwrap();
     let retry = s.write("space", &put("w1", "title", "A"), accept).unwrap();
@@ -50,7 +45,8 @@ fn a_retry_after_a_lost_ack_is_applied_once_with_the_same_outcome() {
 
 #[test]
 fn a_retried_refusal_is_refused_again() {
-    let mut s = Store::open(fresh("refusal")).unwrap();
+    let db = TempDb::new("refusal");
+    let mut s = Store::open(db.path()).unwrap();
     let first = s.write("space", &put("w1", "title", "A"), refuse).unwrap();
     let retry = s.write("space", &put("w1", "title", "A"), accept).unwrap();
     assert_eq!(
@@ -70,9 +66,10 @@ fn a_retried_refusal_is_refused_again() {
 
 #[test]
 fn a_second_user_sees_the_first_users_change() {
-    let path = fresh("two-users");
-    let mut alice = Store::open(&path).unwrap();
-    let mut bob = Store::open(&path).unwrap();
+    let db = TempDb::new("two-users");
+    let path = db.path();
+    let mut alice = Store::open(path).unwrap();
+    let mut bob = Store::open(path).unwrap();
     let q = strs(&["layout/"]);
     let bob_cursor = bob.pull("space", 0, &q, &[]).unwrap().cursor;
     let hint = alice
@@ -88,7 +85,8 @@ fn a_second_user_sees_the_first_users_change() {
 
 #[test]
 fn scopes_have_their_own_cursors_and_records() {
-    let mut s = Store::open(fresh("scopes")).unwrap();
+    let db = TempDb::new("scopes");
+    let mut s = Store::open(db.path()).unwrap();
     s.write("one", &put("w1", "k", "1"), accept).unwrap();
     assert_eq!(
         s.write("two", &put("w1", "k", "2"), accept).unwrap(),
@@ -100,13 +98,14 @@ fn scopes_have_their_own_cursors_and_records() {
 
 #[test]
 fn a_restart_preserves_applied_writes_cursor_and_deduplication() {
-    let path = fresh("restart");
+    let db = TempDb::new("restart");
+    let path = db.path();
     {
-        let mut s = Store::open(&path).unwrap();
+        let mut s = Store::open(path).unwrap();
         s.write("space", &put("w1", "title", "A"), accept).unwrap();
         s.write("space", &put("w2", "title", "B"), refuse).unwrap();
     }
-    let mut s = Store::open(&path).unwrap();
+    let mut s = Store::open(path).unwrap();
     assert_eq!(
         s.write("space", &put("w1", "title", "Z"), accept).unwrap(),
         Outcome::Applied { cursor: 1 }
@@ -128,7 +127,8 @@ fn a_restart_preserves_applied_writes_cursor_and_deduplication() {
 
 #[test]
 fn changes_a_b_c_between_pulls_yield_c_once() {
-    let mut s = Store::open(fresh("abc")).unwrap();
+    let db = TempDb::new("abc");
+    let mut s = Store::open(db.path()).unwrap();
     let q = strs(&["title"]);
     let c = s.pull("space", 0, &q, &[]).unwrap().cursor;
     for (id, v) in [("w1", "A"), ("w2", "B"), ("w3", "C")] {
@@ -140,7 +140,8 @@ fn changes_a_b_c_between_pulls_yield_c_once() {
 
 #[test]
 fn an_unchanged_query_is_not_reanswered() {
-    let mut s = Store::open(fresh("unchanged")).unwrap();
+    let db = TempDb::new("unchanged");
+    let mut s = Store::open(db.path()).unwrap();
     s.write("space", &put("w1", "perm/alice", "editor"), accept)
         .unwrap();
     let q = strs(&["perm/", "layout/"]);
@@ -162,7 +163,8 @@ fn an_unchanged_query_is_not_reanswered() {
 
 #[test]
 fn the_pending_overlay_disappears_exactly_when_an_answer_includes_the_write() {
-    let mut s = Store::open(fresh("overlay")).unwrap();
+    let db = TempDb::new("overlay");
+    let mut s = Store::open(db.path()).unwrap();
     let q = strs(&["layout/"]);
     let ids: HashMap<&str, u32> = HashMap::from([("w1", 1)]);
     let done = |acks: &[(String, Outcome)]| -> Vec<u32> {
@@ -202,20 +204,7 @@ fn the_pending_overlay_disappears_exactly_when_an_answer_includes_the_write() {
     assert!(lays(&inc, &applied, &sent(&pending)).is_empty());
 }
 
-struct Rng(u64);
-
 impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-
-    fn below(&mut self, n: u64) -> u64 {
-        self.next() % n
-    }
-
     fn pick<'a>(&mut self, v: &[&'a str]) -> &'a str {
         v[self.below(v.len() as u64) as usize]
     }
@@ -246,8 +235,9 @@ fn the_model_and_the_store_agree_on_random_operations() {
     const KEYS: &[&str] = &["a", "ab", "b/x", "b/y", "c", ""];
     const QUERIES: &[&str] = &["", "a", "ab", "b/", "c", "z"];
     for seed in 1..=8u64 {
-        let path = fresh(&format!("random-{seed}"));
-        let mut store = Store::open(&path).unwrap();
+        let db = TempDb::new(&format!("random-{seed}"));
+        let path = db.path();
+        let mut store = Store::open(path).unwrap();
         let mut models: HashMap<&str, Records> = HashMap::new();
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         for step in 0..600 {
@@ -287,7 +277,7 @@ fn the_model_and_the_store_agree_on_random_operations() {
                 }
                 _ => {
                     drop(store);
-                    store = Store::open(&path).unwrap();
+                    store = Store::open(path).unwrap();
                 }
             }
         }

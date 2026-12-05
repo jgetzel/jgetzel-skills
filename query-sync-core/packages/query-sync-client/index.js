@@ -56,9 +56,9 @@ function kernel(x) {
     StreamReader: class {
       last = 0n;
       offer(seq) {
-        const code = x.reader_offer_code(this.last, seq);
-        this.last = x.reader_offer_last(this.last, seq);
-        return OFFERS[code];
+        const offer = OFFERS[x.reader_offer(this.last, seq)];
+        if (offer === "apply") this.last = seq;
+        return offer;
       }
       load(seq) {
         this.last = seq;
