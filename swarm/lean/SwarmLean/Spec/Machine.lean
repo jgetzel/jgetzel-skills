@@ -29,6 +29,24 @@ sweep's "last touched", read on machine `w`. -/
 def lastAt (w : M.World) (wt : String) (gd : Option String) : Int :=
   max (max 0 ((M.mtime w wt).getD 0)) ((M.mtime w (joinPath (joinPath ((py (gd.map strip)).getD wt) "logs") "HEAD")).getD 0)
 
+/-- `/proc/<pid>/stat`'s field 22, the process's start time in clock ticks: the 20th word after the last `)` (the
+command name before it may hold spaces). -/
+def statStart (stat : String) : Option String :=
+  ((((stat.splitOn ")").getLast?).getD "").splitOn " " |>.filter (· ≠ ""))[19]?
+
+/-- A git worktree lock that holds nothing, read on machine `w`: Claude Code's `claude agent <name> (pid P start S)`
+whose P is not alive, or whose `/proc/P/stat` start is readable and not S (the pid was reused). Any other text holds,
+and so does this one when the stat can't be read (sw-sweep.md §1). -/
+def StaleLock (w : M.World) (lock : String) : Prop :=
+  ∃ (name : String) (p : Int) (st : String), strip lock = s!"claude agent {name} (pid {p} start {st})" ∧
+    (M.pidAlive w p = false ∨ ∃ stat, M.read w s!"/proc/{p}/stat" = some stat ∧ statStart stat ≠ some st)
+
+/-- A worktree whose git dir is `gd` (what `rev-parse --absolute-git-dir` printed) is not git-locked on machine `w`, or
+only by a `StaleLock`: no `locked` file there, or one whose text is stale. -/
+def Unlocked (w : M.World) (gd : String) : Prop :=
+  M.kind w (joinPath (strip gd) "locked") false = .none ∨
+    ∃ s, M.read w (joinPath (strip gd) "locked") = some s ∧ StaleLock w s
+
 /-- Every worktree removal at or after index `n` of log `l` passed `G` on the calls before it. -/
 def GoodFrom (n : Nat) (G : String → String → List (M.World × Call) → Prop) (l : List (M.World × Call)) : Prop :=
   ∀ i w m x, n ≤ i → l[i]? = some (w, .cmd (rmArgv m x) none) → G m x (l.take i)
