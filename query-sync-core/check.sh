@@ -1,5 +1,4 @@
 #!/bin/sh
-# Run the workspace checks, or a given command (./check.sh cargo test -p x), in the nix toolchain.
 set -eu
 cd "$(dirname "$0")"
 PATH="/nix/var/nix/profiles/default/bin:$PATH"

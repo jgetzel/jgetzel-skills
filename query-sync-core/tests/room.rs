@@ -194,7 +194,7 @@ impl Rng {
     }
 }
 
-type Model = HashMap<String, (String, u64, u64, u64)>; // participant -> session, counter, value, heard
+type Model = HashMap<String, (String, u64, u64, u64)>;
 
 #[test]
 fn randomized_readers_converge_to_the_naive_model() {
