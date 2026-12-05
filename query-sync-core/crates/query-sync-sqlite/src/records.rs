@@ -3,37 +3,15 @@ use rusqlite::{params, Connection, OptionalExtension, Result, TransactionBehavio
 use std::cell::RefCell;
 use std::path::Path;
 
-const SCHEMA: &str = "
-PRAGMA journal_mode = WAL;
-CREATE TABLE IF NOT EXISTS record_scopes (
-    scope TEXT PRIMARY KEY,
-    cursor INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS records (
-    scope TEXT NOT NULL,
-    key TEXT NOT NULL,
-    cursor INTEGER NOT NULL,
-    value BLOB,
-    PRIMARY KEY (scope, key)
-);
-CREATE TABLE IF NOT EXISTS record_writes (
-    scope TEXT NOT NULL,
-    id TEXT NOT NULL,
-    cursor INTEGER,
-    refused TEXT,
-    PRIMARY KEY (scope, id)
-);
-";
-
 pub struct Store {
     conn: Connection,
 }
 
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Store> {
-        let conn = Connection::open(path)?;
-        conn.execute_batch(SCHEMA)?;
-        Ok(Store { conn })
+        Ok(Store {
+            conn: crate::open(path.as_ref())?,
+        })
     }
 
     pub fn write(
