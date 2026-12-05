@@ -117,11 +117,32 @@ namespace SwarmLean.SweepProofs
 
 variable {M : Tools}
 
+/-- Whose worktree `x` of main checkout `m` is has ended, by the db `db` the sweep read and paths read on machine `w`:
+one a `workspace` row made, none of whose rows names a live agent; or a Claude Code subagent's,
+`<m>/.claude/worktrees/agent-<id>` (its lock is `Gate.unlocked`'s). A worktree of neither kind has no known owner
+(sw-sweep.md §1). -/
+abbrev OwnerEnded (db : Db) (w : M.World) (m x : String) : Prop :=
+  ((∃ r ∈ db.workspaces, r.ro = some 0 ∧ realW w r.path = x) ∧
+    ∀ r ∈ db.workspaces, realW w r.path = x → ∀ a ∈ Agents.live db, a.name ≠ r.agent) ∨
+  ∃ id, id ≠ "" ∧ !id.contains '/' ∧ x = m ++ "/.claude/worktrees/agent-" ++ id
+
+/-- The HEAD of worktree `x` stays reachable once `x` is removed, by the calls `L` before: `x` is on a branch (its line
+of the sweep's `git worktree list` names one, and the sweep deletes a branch only of a worktree it found landed), a
+ref reaches its HEAD (`git -C m for-each-ref --contains <head>` printed one), or an `update-ref` of a
+`refs/archive/sweep/…` ref to that HEAD, run from `m`, exited 0 (sw-sweep.md §4). -/
+abbrev HeadKept (s0 : Rec M) (m x : String) (L : List (M.World × Call)) : Prop :=
+  (∃ e ∈ Watchd.wtLines (lsLines s0.w).tail, ∃ w : M.World, x = realW w e.1 ∧ e.2.isSome) ∨
+  (∃ wr h o, M.head wr x = some h ∧ M.git wr ["-C", m, "for-each-ref", "--contains", h] none = some o ∧ strip o ≠ "") ∨
+  ∃ wa r h, M.head wa x = some h ∧ r.startsWith "refs/archive/sweep/" ∧
+    (wa, .cmd ["git", "-C", m, "update-ref", r, h, ""] none) ∈ L ∧
+    Ok0 (M.out wa ["git", "-C", m, "update-ref", r, h, ""] none)
+
 /-- What the sweep, run from state `s0`, checked of worktree `x` of the main checkout `m` before removing it, `L` the
 calls it made before: `x` is listed (the realpath of a `worktree` line of the `git worktree list` it ran first, `m`
 the first such line's), not the main checkout, used by no live agent of the db (realpaths read on one machine `w`), no process sat in it when
-`Machine.cwds` read, untouched for `SWEEP_IDLE` and `status` clean (both read on one machine `wk`), and `landed` found
-it landed on the refs of the protected bases. -/
+`Machine.cwds` read, untouched for `SWEEP_IDLE` and `status` clean (both read on one machine `wk`), not git-locked
+but by a stale Claude Code lock, and kept: `landed` found it landed on the refs of the protected bases or its owner
+has ended, and either way its HEAD stays reachable (swarm/research/sw-sweep.md §1, §4). -/
 structure Gate (s0 : Rec M) (m x : String) (L : List (M.World × Call)) : Prop where
   main : ∃ first, (lsLines s0.w).head? = some first ∧ m = realW (M.after s0.w lsArgv none) (first.drop 9).toString
   notMain : x ≠ m
@@ -136,11 +157,14 @@ structure Gate (s0 : Rec M) (m x : String) (L : List (M.World × Call)) : Prop w
       (fun o => if o.code == 0 then some o.stdout else none) = some st ∧ strip st = "") ∧
     (∃ st : Rec M, st.log <+: L ∧ t = M.now st.w) ∧
     Watchd.SWEEP_IDLE ≤ t - lastAt wk x (M.git wk ["-C", x, "rev-parse", "--absolute-git-dir"] none)
-  landed : ∃ s sp sb : Rec M,
+  unlocked : ∃ wk gd, (wk, .git ["-C", x, "rev-parse", "--absolute-git-dir"] none) ∈ L ∧
+    M.git wk ["-C", x, "rev-parse", "--absolute-git-dir"] none = some gd ∧ Unlocked wk gd
+  kept : (∃ s sp sb : Rec M,
     (Rec.go (Lifecycle.landed x (Rec.val (Bases.refs (Rec.val (Workspaces.protectedOf s0.db (some m) : RecM M _) sp)
       (some m) : RecM M _) sb) (some m) : RecM M Bool) s).2.log <+: L ∧
     (Rec.go (Lifecycle.landed x (Rec.val (Bases.refs (Rec.val (Workspaces.protectedOf s0.db (some m) : RecM M _) sp)
-      (some m) : RecM M _) sb) (some m) : RecM M Bool) s).1 = .ok true
+      (some m) : RecM M _) sb) (some m) : RecM M Bool) s).1 = .ok true ∨
+    ∃ w : M.World, OwnerEnded s0.db w m x) ∧ HeadKept s0 m x L
 
 /-- The worktree `x` of main checkout `m` passed `Gate` on the calls `L` before its removal, in the sweep that started
 from some state. -/

@@ -271,7 +271,8 @@ def AncestorReach : Prop := ∀ w cwd ref b,
 
 /-- git: when `git -C cwd merge-base b ref` prints the merge base `mb`, then `git diff --name-only -z mb ref` lists some
 files and `git diff --quiet ref b -- <them>` exits 0, each on the machine the one before left, `b` holds `ref`'s changes
-there: a squash or rebase merge (Lifecycle.landedRef1's second check) (env_spec: same_content_reach). -/
+there: a squash or rebase merge (Lifecycle.landedRef1's second check, until `MergeNoopReach`'s replaces it, board #2520)
+(env_spec: same_content_reach). -/
 def SameContentReach : Prop := ∀ w cwd ref b o d,
   let a1 := ["git", "-C", cwd, "merge-base", b, ref]
   let w1 := M.after w a1 none
@@ -280,6 +281,21 @@ def SameContentReach : Prop := ∀ w cwd ref b o d,
   let files := (d.stdout.splitOn "\x00").filter (· ≠ "")
   M.out w a1 none = some o → o.code = 0 → strip o.stdout ≠ "" → M.out w1 a2 none = some d → d.code = 0 → files ≠ [] →
   Ok0 (M.out w2 (["git", "-C", cwd, "diff", "--quiet", ref, b, "--"] ++ files) none) → M.Holds w2 cwd ref b
+
+/-- git: when, on machine `w`, `git -C cwd rev-list --no-merges b..ref` lists some commit, `git -C cwd rev-parse
+b^{tree}` prints `t`, and both `git -C cwd merge-tree --write-tree b ref` and `git -C cwd merge-tree --write-tree
+--merge-base=ref^ b ref` print `t` on their first line, `b` holds `ref`'s changes there: merging the branch, and
+merging its last commit alone, would change nothing in `b`. That is a squash or rebase landing whatever `b` changed
+since; a revert committed on the branch after the landing fails the second merge (swarm/research/sw-sweep.md §2). It
+replaces `SameContentReach` when Lifecycle.landedRef1's second check becomes this one (board #2520)
+(env_spec: merge_noop_reach). -/
+def MergeNoopReach : Prop := ∀ w cwd ref b rl t o1 o2,
+  M.git w ["-C", cwd, "rev-list", "--no-merges", b ++ ".." ++ ref] none = some rl → splitlines rl ≠ [] →
+  M.git w ["-C", cwd, "rev-parse", b ++ "^{tree}"] none = some t →
+  M.git w ["-C", cwd, "merge-tree", "--write-tree", b, ref] none = some o1 → (splitlines o1).head? = some (strip t) →
+  M.git w ["-C", cwd, "merge-tree", "--write-tree", "--merge-base=" ++ ref ++ "^", b, ref] none = some o2 →
+  (splitlines o2).head? = some (strip t) →
+  M.Holds w cwd ref b
 
 /-- git: a worktree that is there and whose `git --no-optional-locks -C wt status --porcelain` prints nothing but space
 has nothing uncommitted, untracked files included (env_spec: status_clean). -/
