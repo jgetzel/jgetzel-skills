@@ -11,30 +11,9 @@ pub struct Store {
 
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let conn = Connection::open(path)?;
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS stream_scopes (
-                scope TEXT PRIMARY KEY,
-                head INTEGER NOT NULL,
-                snap_seq INTEGER NOT NULL,
-                snap BLOB
-            ) WITHOUT ROWID;
-            CREATE TABLE IF NOT EXISTS stream_events (
-                scope TEXT NOT NULL,
-                seq INTEGER NOT NULL,
-                op TEXT NOT NULL,
-                payload BLOB NOT NULL,
-                PRIMARY KEY (scope, seq)
-            ) WITHOUT ROWID;
-            CREATE TABLE IF NOT EXISTS stream_ops (
-                scope TEXT NOT NULL,
-                op TEXT NOT NULL,
-                seq INTEGER NOT NULL,
-                at_ms INTEGER NOT NULL,
-                PRIMARY KEY (scope, op)
-            ) WITHOUT ROWID;",
-        )?;
-        Ok(Store { conn })
+        Ok(Store {
+            conn: crate::open(path.as_ref())?,
+        })
     }
 
     pub fn append(&mut self, scope: &str, op: &str, payload: &[u8], now_ms: u64) -> Result<u64> {

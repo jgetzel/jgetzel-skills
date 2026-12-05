@@ -244,3 +244,34 @@ fn store_matches_model_under_random_operations() {
         assert_eq!(&store.read(scope, 0).unwrap(), &model.read(0));
     }
 }
+
+#[test]
+fn records_and_streams_share_one_file_and_reads_do_not_block_writes() {
+    let db = TempDb::new("shared");
+    let mut events = Store::open(db.path()).unwrap();
+    let mut records = query_sync_sqlite::records::Store::open(db.path()).unwrap();
+    let reader = rusqlite::Connection::open(db.path()).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT count(*) FROM stream_events;")
+        .unwrap();
+    assert_eq!(events.append("board", "a", b"1", 0).unwrap(), 1);
+    let w = query_sync_core::records::Write {
+        id: "w".into(),
+        changes: vec![("k".into(), Some(b"v".to_vec()))],
+    };
+    records.write("board", &w, |_, _| Ok(())).unwrap();
+    reader.execute_batch("COMMIT").unwrap();
+    drop((events, records));
+
+    let mut records = query_sync_sqlite::records::Store::open(db.path()).unwrap();
+    let events = Store::open(db.path()).unwrap();
+    assert_eq!(
+        payloads(&events.read("board", 0).unwrap()),
+        vec![b"1".to_vec()]
+    );
+    let pull = records.pull("board", 0, &["k".into()], &[]).unwrap();
+    assert_eq!(
+        pull.answers,
+        vec![("k".into(), vec![("k".into(), b"v".to_vec())])]
+    );
+}
