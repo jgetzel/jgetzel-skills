@@ -1,0 +1,165 @@
+use query_sync_core::stream::{Catchup, Event, Log, Offer, Reader};
+
+type L = Log<u32, Vec<u32>>;
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+fn fold(prev: Option<Vec<u32>>, events: &[Event<u32>]) -> Vec<u32> {
+    let mut s = prev.unwrap_or_default();
+    s.extend(events.iter().map(|e| e.payload));
+    s
+}
+fn apply(reader: &mut Reader, state: &mut Vec<u32>, c: Catchup<u32, Vec<u32>>) {
+    if let Some(s) = c.snapshot {
+        reader.load(s.seq);
+        *state = s.state;
+    }
+    for e in c.events {
+        if reader.offer(e.seq) == Offer::Apply {
+            state.push(e.payload);
+        }
+    }
+}
+
+#[test]
+fn retry_after_lost_ack_does_not_append_twice() {
+    let mut log = L::default();
+    assert_eq!(log.append("a", 10, 0), 1);
+    assert_eq!(log.append("b", 20, 0), 2);
+    assert_eq!(log.append("a", 99, 5), 1);
+    let c = log.read(0);
+    assert_eq!(
+        c.events.iter().map(|e| e.payload).collect::<Vec<_>>(),
+        vec![10, 20]
+    );
+    assert_eq!(log.append("c", 30, 0), 3);
+}
+
+#[test]
+fn reader_applies_in_order_ignores_old_and_reports_gaps() {
+    let mut r = Reader::default();
+    assert_eq!(r.offer(1), Offer::Apply);
+    assert_eq!(r.offer(1), Offer::Ignore);
+    assert_eq!(r.offer(3), Offer::Gap);
+    assert_eq!(r.last, 1);
+    assert_eq!(r.offer(2), Offer::Apply);
+    assert_eq!(r.offer(3), Offer::Apply);
+    r.load(10);
+    assert_eq!(r.offer(9), Offer::Ignore);
+    assert_eq!(r.offer(11), Offer::Apply);
+}
+
+#[test]
+fn snapshot_plus_tail_yields_the_same_state_as_replay() {
+    let mut rng = Rng(7);
+    for _ in 0..200 {
+        let mut log = L::default();
+        let mut all = Vec::new();
+        for i in 0..rng.below(30) {
+            let p = rng.next() as u32;
+            log.append(&i.to_string(), p, 0);
+            all.push(p);
+            if rng.below(4) == 0 {
+                log.compact(rng.below(i + 2), 0, fold);
+            }
+        }
+        let after = rng.below(all.len() as u64 + 1);
+        let mut reader = Reader { last: after };
+        let mut state = all[..after as usize].to_vec();
+        apply(&mut reader, &mut state, log.read(after));
+        assert_eq!(state, all);
+        assert_eq!(reader.last, all.len() as u64);
+    }
+}
+
+#[test]
+fn deduplication_survives_compaction_within_the_retry_window() {
+    let mut log = L::default();
+    log.append("a", 1, 1_000);
+    log.append("b", 2, 2_000);
+    log.compact(2, 1_000, fold);
+    assert!(log.read(0).events.is_empty());
+    assert_eq!(log.append("a", 1, 3_000), 1);
+    assert_eq!(log.append("b", 2, 3_000), 2);
+    assert_eq!(log.read(2).events, vec![]);
+    log.compact(2, 1_500, fold);
+    assert_eq!(log.append("b", 2, 3_000), 2);
+    assert_eq!(log.append("a", 1, 3_000), 3);
+}
+
+#[test]
+fn deduplication_of_retained_events_ignores_the_window() {
+    let mut log = L::default();
+    log.append("a", 1, 0);
+    log.append("b", 2, 0);
+    log.compact(1, u64::MAX, fold);
+    assert_eq!(log.append("b", 2, 0), 2);
+}
+
+#[test]
+fn reconnect_misses_nothing() {
+    let mut rng = Rng(42);
+    for _ in 0..500 {
+        let mut log = L::default();
+        let mut all = Vec::new();
+        let away = rng.below(10);
+        for i in 0..away {
+            all.push(i as u32);
+            log.append(&i.to_string(), i as u32, 0);
+        }
+        let mut reader = Reader { last: away };
+        let mut state = all.clone();
+        let total = away + 1 + rng.below(20);
+        let mut live: Vec<Event<u32>> = Vec::new();
+        let mut pending_read: Option<Catchup<u32, Vec<u32>>> = Some(log.read(reader.last));
+        let mut n = away;
+        while n < total || !live.is_empty() || pending_read.is_some() {
+            match rng.below(4) {
+                0 if n < total => {
+                    let seq = log.append(&n.to_string(), n as u32, 0);
+                    all.push(n as u32);
+                    n += 1;
+                    if rng.below(3) != 0 {
+                        let e = log.read(seq - 1).events.remove(0);
+                        live.push(e.clone());
+                        if rng.below(4) == 0 {
+                            live.push(e);
+                        }
+                    }
+                    if rng.below(8) == 0 {
+                        log.compact(rng.below(n + 1), 0, fold);
+                    }
+                }
+                1 if !live.is_empty() => {
+                    let e = live.remove(rng.below(live.len() as u64) as usize);
+                    match reader.offer(e.seq) {
+                        Offer::Apply => state.push(e.payload),
+                        Offer::Ignore => {}
+                        Offer::Gap => pending_read = pending_read.or(Some(log.read(reader.last))),
+                    }
+                }
+                2 if pending_read.is_some() => {
+                    apply(&mut reader, &mut state, pending_read.take().unwrap())
+                }
+                3 if n == total && live.is_empty() => pending_read = Some(log.read(reader.last)),
+                _ => {}
+            }
+        }
+        let c = log.read(reader.last);
+        apply(&mut reader, &mut state, c);
+        assert_eq!(state, all);
+        assert_eq!(reader.last, total);
+    }
+}
