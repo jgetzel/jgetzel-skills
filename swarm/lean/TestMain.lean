@@ -26,6 +26,16 @@ def one (spec name : String) : IO UInt32 := do
 /-- A number from the environment, else the default. -/
 def envNat (k : String) (d : Nat) : IO Nat := return ((← IO.getEnv k).bind String.toNat?).getD d
 
+/-- A worker's env: every caller SWARM_*, HC_* and CLAUDE_CODE_* var unset, SWARM_HERE the tree under test (the launcher's
+and `swarm run`'s would point at the installed copy), and the suite's own inputs SWARM_BIN and SWARM_DIR as resolved. -/
+def workerEnv : IO (Array (String × Option String)) := do
+  let bin ← swarmBin
+  let dir ← swarmDir
+  let caller := (← Shim.environ).filterMap fun kv =>
+    let k := (kv.splitOn "=").headD ""
+    if k.startsWith "SWARM_" || k.startsWith "HC_" || k.startsWith "CLAUDE_CODE_" then some (k, none) else none
+  return caller ++ #[("SWARM_HERE", some dir), ("SWARM_BIN", some bin), ("SWARM_DIR", some dir)]
+
 /-- The coordinator. -/
 def coordinate (pat : Option String) : IO UInt32 := do
   let timeout ← envNat "SWARM_TEST_TIMEOUT" 60
@@ -36,6 +46,7 @@ def coordinate (pat : Option String) : IO UInt32 := do
   let jobs := (jobs.filter (!alone ·.1) ++ jobs.filter (alone ·.1)).toArray
   let tmp := strip (← IO.Process.output { cmd := "mktemp", args := #["-d"] }).stdout
   let self ← selfBin
+  let env ← workerEnv
   let mut running : Array (Nat × IO.Process.Child ⟨.null, .null, .null⟩ × Nat) := #[]
   let mut rcs : Array (Option UInt32) := Array.replicate jobs.size none
   let mut next := 0
@@ -46,16 +57,21 @@ def coordinate (pat : Option String) : IO UInt32 := do
       let some (s, n, _) := jobs[next]? | break
       if alone s && !running.isEmpty then break
       let args := #["-c", "exec \"$0\" --one \"$1\" \"$2\" >\"$3\" 2>&1", self, s, n, s!"{tmp}/{next}.out"]
-      let c ← IO.Process.spawn { cmd := "sh", args, stdin := .null, stdout := .null, stderr := .null }
+      -- its own process group: a kill takes the watchds and fakes it started with it
+      let c ← IO.Process.spawn { cmd := "sh", args, env, setsid := true, stdin := .null, stdout := .null, stderr := .null }
       running := running.push (next, c, (← IO.monoMsNow))
       next := next + 1
     let mut still := #[]
     for (i, c, t0) in running do
       match ← c.tryWait with
-      | some rc => rcs := rcs.set! i (some rc); done := done + 1
+      | some rc =>
+        -- whatever of its group outlived it (its group id is not reused while any member lives)
+        try c.kill catch _ => pure ()
+        rcs := rcs.set! i (some rc); done := done + 1
       | none =>
         if (← IO.monoMsNow) - t0 > timeout * 1000 then
-          c.kill; discard c.wait
+          try c.kill catch _ => pure ()
+          discard c.wait
           rcs := rcs.set! i (some 137); done := done + 1
         else still := still.push (i, c, t0)
     running := still

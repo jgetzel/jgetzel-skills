@@ -47,6 +47,15 @@ def until_ (p : IO Bool) : IO Unit := do
     IO.sleep 100
   fail "timed out"
 
+/-- The pid a shell's `echo` wrote to `p`, once its whole line is there (it exists empty first: a kill of "" or 0 would hit
+the test's own process group). -/
+def pidIn (p : String) : IO String := do
+  until_ do return ((← slurp p).getD "").endsWith "\n"
+  let s := strip ((← slurp p).getD "")
+  match s.toNat? with
+  | some n => if n > 0 then return s else fail s!"{p}: no pid: {s}"
+  | none => fail s!"{p}: no pid: {s}"
+
 /-- `swarm run …` in the background as `who`: its pid, once it has one; its stdout, stderr and exit code are `o`, `e`, `rc`
 under t.d. -/
 def bg (t : T) (who : String) (args : List String) (bin : Option String := none)
@@ -58,8 +67,7 @@ def bg (t : T) (who : String) (args : List String) (bin : Option String := none)
     ("XDG_DATA_HOME", some (← xdg))] ++ extra
   discard <| t.exec (["sh", "-c", s!"( \"$@\" >{D}/o 2>{D}/e & p=$!; echo $p > {D}/pid; wait $p; echo $? > {D}/rc ) >/dev/null 2>&1 &",
     "sh", ← bin.getDM swarmBin, "run"] ++ args) { env, cwd := some (← t.cwdOf who) }
-  until_ (exists_ (t.d ++ "/pid"))
-  return (strip (← readF [t.d, "pid"])).toInt!
+  return (← pidIn (t.d ++ "/pid")).toInt!
 
 def claimsHere (t : T) : IO Nat := do
   let r ← scr t (state t) ["ls"]
@@ -292,10 +300,9 @@ def test_run_nothing_can_fit_is_255 (t : T) : IO Unit := do
 
 def test_run_claim_is_gone_after_a_killed_job (t : T) : IO Unit := do
   let p ← bg t "b" ["--cores", "2", "--", s!"echo $$ > {t.d}/job; exec sleep 60"]
-  until_ (exists_ (t.d ++ "/job"))
+  let j ← pidIn (t.d ++ "/job")
   eq (← claimsHere t) 1
   has (← t.sw "b" ["compute"]).stdout "2 cores"
-  let j := strip (← readF [t.d, "job"])
   discard <| t.exec ["kill", "-9", toString p]
   discard <| t.exec ["kill", "-9", j]
   eq (← claimsHere t) 0
@@ -371,11 +378,11 @@ def test_run_detach_with_no_one_to_tell_goes_to_comms (t : T) : IO Unit := do
 def test_run_detach_a_killed_process_is_lost (t : T) : IO Unit := do
   t.agent "b"
   discard <| t.sw "b" ["run", "--detach", "--", s!"echo $$ > {t.d}/job; exec sleep 60"] det
-  until_ (exists_ (t.d ++ "/job"))
+  let j ← pidIn (t.d ++ "/job")
   eq (← claimsHere t) 1
   let st ← parse (((← t.q1 "select data from event where kind='job-start'").f "data").s?.getD "")
   discard <| t.exec ["kill", "-9", (st.f "pid").compress]
-  discard <| t.exec ["kill", "-9", strip (← readF [t.d, "job"])]
+  discard <| t.exec ["kill", "-9", j]
   eq (← claimsHere t) 0
   t.tick
   let e ← parse (((← t.q1 "select data from event where kind='job-end'").f "data").s?.getD "")
