@@ -362,7 +362,7 @@ def fakeRemote (t : T) (state : String := "connected") : IO String := do
   let sub (s : String) := ((s.replace "@D" D).replace "@H" H).replace "@M" m
   discard <| t.fake "hc" (sub r#"#!/bin/sh
 echo "$*" >> @D/hc.log
-case "$1 $2" in "machine ls") echo '@M'; exit 0;; esac
+case "$1 $2" in "machine ls") if [ -f @D/machines.json ]; then cat @D/machines.json; else echo '@M'; fi; exit 0;; esac
 case "$1" in
   ls) echo '{"terminals": []}';;
   run) while [ "$1" != sh ]; do shift; done
