@@ -271,7 +271,7 @@ case $op in
     rcv=$resc; if [ \"$rcv\" -gt \"$ncpu\" ]; then rcv=$ncpu; fi
     rmv=$resm; if [ \"$rmv\" -gt \"$total_kb\" ]; then rmv=$total_kb; fi
     echo \"$ncpu $busy $total_kb $avail_kb $capc $capm $offv $rcv $rmv\"
-    for f in \"$d\"/claims/*; do if [ -f \"$f\" ]; then printf 'c '; cat \"$f\"; fi; done
+    for f in \"$d\"/claims/*; do if [ -f \"$f\" ]; then printf 'c %s ' \"${f##*/}\"; cat \"$f\"; fi; done
     for f in \"$d\"/queue/*; do if [ -f \"$f\" ]; then printf 'q %s ' \"${f##*/}\"; cat \"$f\"; fi; done
     for f in \"$d\"/notes/*; do if [ -f \"$f\" ]; then printf 'n '; cat \"$f\"; fi; done;;
   cap)
@@ -350,8 +350,9 @@ def hold {m : Type → Type} [Monad m] (h : Host m) (mach : Option String) (id :
 def renew {m : Type → Type} [Monad m] (h : Host m) (mach : Option String) (id : String) : m Bool := do
   return (← callRaw h mach ["hold", id, "t"]).all (·.1 != 3)
 
-/-- A claim row of `ls`. -/
+/-- A claim row of `ls`; `id` is its file's name. -/
 structure Claim where
+  id : String := ""
   cores : Int
   mem_kb : Int
   holder : String
@@ -407,12 +408,12 @@ def parseLs (s : String) : Option Ls := do
                       res_cores := ← parseInt h, res_mem_kb := ← parseInt i }
   for l in ls.tail do
     match words l with
-    | "c" :: x :: y :: h :: z :: rest =>
+    | "c" :: i :: x :: y :: h :: z :: rest =>
       let (est, rest) ← match rest with
         | e :: tl => if e.startsWith "~" then pure (some (← parseInt (e.drop 1).toString), tl) else pure (none, rest)
         | [] => none
       let w :: cmd := rest | none
-      r := { r with claims := r.claims ++ [{ cores := ← parseInt x, mem_kb := ← parseInt y, holder := h, start := ← parseInt z, est,
+      r := { r with claims := r.claims ++ [{ id := i, cores := ← parseInt x, mem_kb := ← parseInt y, holder := h, start := ← parseInt z, est,
                                               who := w, cmd := " ".intercalate cmd }] }
     | "q" :: i :: x :: y :: z :: rest =>
       let cores ← if y == "all" then pure none else (parseInt y).map some
@@ -539,6 +540,31 @@ def Ls.waitLine (l : Ls) (now : Int) (id : String) : Option String := do
 /-- A wait line with its numbers taken out: what `acquire` compares to say it again only when the reason changes. -/
 def waitKey (s : String) : String := String.ofList (s.toList.filter fun c => !c.isDigit && c != '.')
 
+/-- What waiting ticket `q` lacks on the claims alone, as `Admit.fitsAt` reads it now (unclaimed cores aside): cores,
+memory. An exclusive ticket lacks both while any claim lives. -/
+def Ls.short (l : Ls) (now : Int) (q : Ticket) : Bool × Bool :=
+  let m := l.model now
+  match q.cores with
+  | some c => (c > Admit.limC m - Admit.cc m, q.mem_kb > Admit.freeM m)
+  | none => (!l.claims.isEmpty, !l.claims.isEmpty)
+
+/-- Claim `c` keeps ticket `q` waiting (sw-compute.md §4a): `q` is not held, does not fit on the claims, and `c` holds
+some of what it lacks. -/
+def Ls.keepsWaiting (l : Ls) (now : Int) (c : Claim) (q : Ticket) : Bool :=
+  let (sc, sm) := l.short now q
+  !Admit.held (l.model now) q.model && ((sc && c.cores > 0) || (sm && c.mem_kb > 0))
+
+/-- The claims that have kept a ticket waiting more than `n` seconds at `now`, each with those tickets: `c` has kept `q`
+waiting since the later of its start and `q`'s first. -/
+def Ls.longWaits (l : Ls) (now n : Int) : List (Claim × List Ticket) :=
+  l.claims.filterMap fun c =>
+    let qs := l.queue.filter fun q => now - max c.start q.first > n && l.keepsWaiting now c q
+    if qs.isEmpty then none else some (c, qs)
+
+/-- A claim's size in words: `the whole machine` for every core, else `4 cores 2.0G`. -/
+def Ls.claimWhat (l : Ls) (c : Claim) : String :=
+  if c.cores ≥ l.ncpu then "the whole machine" else s!"{c.cores} cores {gi c.mem_kb}G"
+
 /-- `swarm compute`'s lines for a machine (sw-compute.md §4, sw-compute-backfill.md §3.1). -/
 def render (name : String) (l : Ls) (now : Int) : List String :=
   let cc := (l.claims.map (·.cores)).sum
@@ -570,7 +596,7 @@ def Ls.json (l : Ls) (now : Int) : Json :=
     ("cap_cores", jint l.cap_cores), ("cap_mem_kb", jint l.cap_mem_kb), ("off", .bool l.off),
     ("reserve_cores", jint l.res_cores), ("reserve_mem_kb", jint l.res_mem_kb),
     ("limit_cores", jint (Admit.limC m)), ("limit_mem_kb", jint (Admit.limM m)),
-    ("claims", .arr (l.claims.toArray.map fun c => Json.mkObj [("cores", jint c.cores), ("mem_kb", jint c.mem_kb),
+    ("claims", .arr (l.claims.toArray.map fun c => Json.mkObj [("id", .str c.id), ("cores", jint c.cores), ("mem_kb", jint c.mem_kb),
       ("holder", .str c.holder), ("start", jint c.start), ("est_s", c.est.elim .null jint), ("who", .str c.who), ("cmd", .str c.cmd)])),
     ("queue", .arr (l.queue.toArray.map fun q => Json.mkObj [("id", .str q.id), ("first", jint q.first), ("cores", jint (q.cores.getD l.ncpu)),
       ("mem_kb", jint q.mem_kb), ("who", .str q.who), ("exclusive", .bool q.cores.isNone),

@@ -390,6 +390,8 @@ def new : IO T := do
   put (d ++ "/meminfo") "MemTotal:       16777216 kB\nMemAvailable:   16777216 kB\n"
   Shim.setenv "SWARM_COMPUTE_STAT" (d ++ "/stat")
   Shim.setenv "SWARM_COMPUTE_MEM" (d ++ "/meminfo")
+  -- the idle stat's reading, without the script's half-second sample (watchd reads the ledger on its first tick)
+  Shim.setenv "SWARM_COMPUTE_BUSY" "0.00"
   Shim.setenv "SWARM_COMPUTE_POLL_MS" "200"
   -- the calling agent's session: the communicator's commands would record its transcript's context (board #206)
   Shim.setenv "CLAUDE_CODE_SESSION_ID" ""

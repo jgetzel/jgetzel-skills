@@ -106,7 +106,9 @@ with subagents.
    one already runs for another swarm, that refusal is all you need.
    `--takeover` replaces it (the old one exits once the new one has ticked). `swarm watchd --restart` starts the same watchd (the flags
    it recorded) in a hidden hc terminal and reports success only once the new one has ticked; else it exits 1
-   and the old one runs on.
+   and the old one runs on. On its first tick and every two minutes after, it reads each machine's compute ledger: a claim that has kept another
+   claim waiting more than `--claim-wait` min (default 30) is reported once to its submitter and to the communicator
+   of each swarm with a waiter; nothing is ended.
    Auto-spawn goes through `swarm spawn --task N`, which makes the agent's worktree in each repo of the task
    (`../<repo>-<agent>`, branch `<agent>/<task>`, from the task's base there; none for a task of no repo) and records it; `--attach <wt>` starts a read-only peer in one. It claims the task for
    the new agent before launching, so a task a peer claimed first is skipped.

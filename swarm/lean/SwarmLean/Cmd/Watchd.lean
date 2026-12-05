@@ -13,14 +13,14 @@ open Args _root_.SwarmLean.Agents _root_.SwarmLean.Watchd
 
 /-- `swarm watchd -h`. -/
 def helpWatchd : String :=
-  "Usage: swarm watchd [-h] [--comms <comms>] [--interval <interval>]\n       [--once] [--ci] [--takeover] [--restart] [--dry-run]\n       [--max-agents <max_agents>] [--min-free-mem <min_free_mem>]\n       [--blocker-idle <blocker_idle>] [--model <model>]\n       [--effort {low,medium,high,xhigh,max}]\n\nOptions:\n   -h, --help            Show this help message and exit.\n   --comms <comms>       set the communicator of the swarm this acts on\n   --interval <interval>\n   --once\n   --ci                  turn on the swarm's `ci` knob: watch its repos' base CI and PRs with gh\n   --takeover            replace a live watchd; it exits on its next tick\n   --restart             start the same watchd (its recorded flags) in a hidden hc terminal, taking over\n   --dry-run             only list the worktrees the sweep would remove in the folder's repo, then exit\n   --max-agents <max_agents>\n                         set the swarm's auto-spawn number (`swarm limits --min`; default: its live agents when unset)\n   --min-free-mem <min_free_mem>\n                         GiB of MemAvailable needed to auto-spawn\n   --blocker-idle <blocker_idle>\n                         minutes an agent may sit idle holding a claim other tasks wait on before it is nudged and comms told\n   --model <model>       set the swarm's model for auto-spawned agents (`spawn_model`; default: sonnet; a task's own --model wins)\n   --effort {low,medium,high,xhigh,max}\n                         set the swarm's effort for auto-spawned agents (`spawn_effort`; default: their settings)\n\nOne watchd runs per machine: each tick it runs every live swarm's agent and swarm passes, every repo's conflict,\nlock, sweep and (a staffing swarm's `ci` knob on) CI passes, then the machine's, and hourly copies the db to\nswarm.db.bak beside it. --comms, --max-agents, --ci, --model and --effort set knobs of the swarm this command acts\non (`--swarm`, $SWARM, ...); the others are the machine's.\n\nThe communicator needs no waiter: with none alive, each tick sends its unread messages (as `swarm\nread` prints them, once the oldest is 20 s old, at most 40 lines) and marks them read once sent; only while hc shows\nthe terminal idle or working, never blocked or compacting, and while no other agent lives only for an urgent one.\n\nwatchd sends to an agent (these messages, the continue line after a compaction or an API error) as a Claude Code\ncross-session message, posted to the inbox socket its `swarm` commands recorded; with none recorded, or once a\npost fails (the communicator is told once), it types the line with hc send. A /compact is always typed."
+  "Usage: swarm watchd [-h] [--comms <comms>] [--interval <interval>]\n       [--once] [--ci] [--takeover] [--restart] [--dry-run]\n       [--max-agents <max_agents>] [--min-free-mem <min_free_mem>]\n       [--blocker-idle <blocker_idle>] [--claim-wait <claim_wait>]\n       [--model <model>] [--effort {low,medium,high,xhigh,max}]\n\nOptions:\n   -h, --help            Show this help message and exit.\n   --comms <comms>       set the communicator of the swarm this acts on\n   --interval <interval>\n   --once\n   --ci                  turn on the swarm's `ci` knob: watch its repos' base CI and PRs with gh\n   --takeover            replace a live watchd; it exits on its next tick\n   --restart             start the same watchd (its recorded flags) in a hidden hc terminal, taking over\n   --dry-run             only list the worktrees the sweep would remove in the folder's repo, then exit\n   --max-agents <max_agents>\n                         set the swarm's auto-spawn number (`swarm limits --min`; default: its live agents when unset)\n   --min-free-mem <min_free_mem>\n                         GiB of MemAvailable needed to auto-spawn\n   --blocker-idle <blocker_idle>\n                         minutes an agent may sit idle holding a claim other tasks wait on before it is nudged and comms told\n   --claim-wait <claim_wait>\n                         minutes a compute claim (`swarm run`, `claim run`) may keep another claim on its machine waiting\n                         before its submitter and each waiter's communicator are told, once (default 30); nothing is ended\n   --model <model>       set the swarm's model for auto-spawned agents (`spawn_model`; default: sonnet; a task's own --model wins)\n   --effort {low,medium,high,xhigh,max}\n                         set the swarm's effort for auto-spawned agents (`spawn_effort`; default: their settings)\n\nOne watchd runs per machine: each tick it runs every live swarm's agent and swarm passes, every repo's conflict,\nlock, sweep and (a staffing swarm's `ci` knob on) CI passes, then the machine's, and hourly copies the db to\nswarm.db.bak beside it. --comms, --max-agents, --ci, --model and --effort set knobs of the swarm this command acts\non (`--swarm`, $SWARM, ...); the others are the machine's.\n\nThe communicator needs no waiter: with none alive, each tick sends its unread messages (as `swarm\nread` prints them, once the oldest is 20 s old, at most 40 lines) and marks them read once sent; only while hc shows\nthe terminal idle or working, never blocked or compacting, and while no other agent lives only for an urgent one.\n\nwatchd sends to an agent (these messages, the continue line after a compaction or an API error) as a Claude Code\ncross-session message, posted to the inbox socket its `swarm` commands recorded; with none recorded, or once a\npost fails (the communicator is told once), it types the line with hc send. A /compact is always typed."
 
 /-- The parser, as main.lua declares it. -/
 def watchdSpec : Spec :=
   .mk "watchd" helpWatchd []
     [opt "--comms", opt "--interval" none (some int), flag "--once", flag "--ci", flag "--takeover", flag "--restart",
      flag "--dry-run", opt "--max-agents" none (some int), opt "--min-free-mem" none (some Cmd.Msgs.num),
-     opt "--blocker-idle" none (some Cmd.Msgs.num), opt "--model",
+     opt "--blocker-idle" none (some Cmd.Msgs.num), opt "--claim-wait" none (some Cmd.Msgs.num), opt "--model",
      { opt "--effort" with choices := ["low", "medium", "high", "xhigh", "max"] }] [] [] none
 
 /-- `swarm worktrees -h`. -/
@@ -41,6 +41,8 @@ structure St where
   notLanded : List String := []
   lastErr : Option String := none
   cost : Cost.TickMem := {}
+  /-- when the claim-wait pass last ran (0: not yet, so a watchd's first tick runs it) -/
+  claimWaitAt : Int := 0
 
 /-- A `--…` number as Lua's tostring prints it (`4`, `4.5`). -/
 def numText (s : String) : String := fmtG ((parseFloat (strip s)).getD 0)
@@ -48,11 +50,11 @@ def numText (s : String) : String := fmtG ((parseFloat (strip s)).getD 0)
 /-- The machine's flags watchd ran with, as argv for `--restart` (watchd.flags); a swarm's knobs are its meta. -/
 def flags (a : Parsed) : List String :=
   ["--interval", d ((a.int "interval").getD 30), "--min-free-mem", numText ((a.str "min_free_mem").getD "4"),
-   "--blocker-idle", numText ((a.str "blocker_idle").getD "25")]
+   "--blocker-idle", numText ((a.str "blocker_idle").getD "25"), "--claim-wait", numText ((a.str "claim_wait").getD "30")]
 
 /-- The machine's flags given on this command line, as argv (what `--restart` amends the recorded flags with). -/
 def given (a : Parsed) : List String :=
-  [("interval", "--interval"), ("min_free_mem", "--min-free-mem"), ("blocker_idle", "--blocker-idle")].flatMap (fun (k, f) =>
+  [("interval", "--interval"), ("min_free_mem", "--min-free-mem"), ("blocker_idle", "--blocker-idle"), ("claim_wait", "--claim-wait")].flatMap (fun (k, f) =>
     match a.str k with | some v => [f, v] | none => (match a.int k with | some v => [f, d v] | none => []))
 
 /-- The recorded flags with those of `over` replacing same-named ones. -/
@@ -690,6 +692,10 @@ def tick (opts : Opts) (st : St) : m (St × Option String) := do
     errs ← pass errs "remote: " (Run.remoteTick t)
     errs ← pass errs "gone: " (Run.goneTick t none (t % 300 < opts.interval))
     errs ← pass errs "detached: " (Run.detachedTick t)
+    -- every two minutes: a report is minutes late at most, and each read of a ledger samples the machine for 0.5 s
+    if t - st.claimWaitAt ≥ 120 then
+      errs ← pass errs "claim-wait: " (Run.claimWaitTick t (opts.claimWait * 60).round.toInt64.toInt)
+      st := { st with claimWaitAt := t }
     errs ← pass errs "backup: " (backup t)
     errs ← pass errs "skipped rows: " (reportSkipped t)
     return (st, if errs.isEmpty then none else some ("; ".intercalate errs))
@@ -864,7 +870,7 @@ def serve (a : Parsed) : m UInt32 := do
   Sock.checkAll  -- a recorded inbox socket that no longer connects falls back to hc send, comms told
   let num (k dflt : String) : Float := (parseFloat (strip ((a.str k).getD dflt))).getD 0
   let opts : Opts := { minFreeGib := num "min_free_mem" "4", interval := (a.int "interval").getD 30, once,
-                       blockerIdle := num "blocker_idle" "25" }
+                       blockerIdle := num "blocker_idle" "25", claimWait := num "claim_wait" "30" }
   let pid ← Sys.getpid
   let why ← loop mine opts
   if let some why := why then die s!"watchd (pid {pid}){why}; exiting"
