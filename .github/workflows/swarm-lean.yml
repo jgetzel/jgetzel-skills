@@ -18,16 +18,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: cachix/install-nix-action@v31
+      # nixpkgs' elan, as check.sh uses locally: its leanc finds glibc's headers (c/shim.c needs errno.h and the rest);
+      # upstream elan's leanc ships none. Pinned to flake.lock's nixpkgs: elan patches the toolchains it installs against
+      # its own store paths, so the ~/.elan cache is keyed on elan's store path too.
+      - name: Lean through nixpkgs' elan (lean-toolchain picks the version)
+        id: elan
+        run: |
+          nix build --inputs-from . nixpkgs#elan -o "$RUNNER_TEMP/elan"
+          echo "$RUNNER_TEMP/elan/bin" >> "$GITHUB_PATH"
+          echo "store=$(basename "$(readlink "$RUNNER_TEMP/elan")")" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v4
         with:
           path: ~/.elan
-          key: elan-nix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('swarm/lean/lean-toolchain') }}
-      # nixpkgs' elan, as check.sh uses locally: its leanc finds glibc's headers (c/shim.c needs errno.h and the rest);
-      # upstream elan's leanc ships none.
-      - name: Lean through nixpkgs' elan (lean-toolchain picks the version)
-        run: |
-          nix build nixpkgs#elan -o "$RUNNER_TEMP/elan"
-          echo "$RUNNER_TEMP/elan/bin" >> "$GITHUB_PATH"
+          key: elan-nix-${{ runner.os }}-${{ runner.arch }}-${{ steps.elan.outputs.store }}-${{ hashFiles('swarm/lean/lean-toolchain') }}
       - uses: actions/cache@v4
         with:
           path: swarm/lean/.lake
@@ -42,4 +45,5 @@ jobs:
           SWARM_DB=$RUNNER_TEMP/swarm.db env -u SWARM -u SWARM_NAME swarm/swarm new ci --repo . >/dev/null
           out=$(SWARM_DB=$RUNNER_TEMP/swarm.db SWARM=ci SWARM_NAME=ci swarm/swarm task add launcher-check 2>&1)
           echo "$out"
-          [ "$out" = "task #1" ] || { echo "swarm/swarm did not run swarm-lean quietly" >&2; exit 1; }
+          # a non-communicator's task add also says it landed Proposed
+          [ "${out%%$'\n'*}" = "task #1" ] || { echo "swarm/swarm did not run swarm-lean quietly" >&2; exit 1; }
