@@ -14,15 +14,15 @@ open Claims
 #guard parseTry "wait 2" == .gone
 
 def lsSample : String := "24 9.30 25165824 15000000 24 25165824 0 4 8388608
-c 6 8388608 p31 700 ~600 sr-3 nix build .#x
-c 2 2097152 t999 800 sr-5 cargo test
+c a1 6 8388608 p31 700 ~600 sr-3 nix build .#x
+c a2 2 2097152 t999 800 sr-5 cargo test
 q t1 880 22 2097152 sr-7
 q t2 890 all 0 bench
 "
 
 #guard (parseLs lsSample).map (fun l => (l.ncpu, l.cap_mem_kb, l.off, l.res_cores, l.res_mem_kb, l.claims.length, l.queue.length)) == some (24, 25165824, false, 4, 8388608, 2, 2)
 -- a claim with `~600` has its estimate and its who; one without has none
-#guard (parseLs lsSample).bind (·.claims.head?) == some { cores := 6, mem_kb := 8388608, holder := "p31", start := 700, est := some 600, who := "sr-3", cmd := "nix build .#x" }
+#guard (parseLs lsSample).bind (·.claims.head?) == some { id := "a1", cores := 6, mem_kb := 8388608, holder := "p31", start := 700, est := some 600, who := "sr-3", cmd := "nix build .#x" }
 #guard ((parseLs lsSample).bind (·.claims[1]?)).map (fun c => (c.est, c.who, c.cmd)) == some (none, "sr-5", "cargo test")
 -- a ticket with `all` is exclusive
 #guard ((parseLs lsSample).map (·.queue.map (·.cores))) == some [some 22, none]
@@ -173,19 +173,19 @@ open Claims.Admit in
 #guard !held { desk with avail := 27262976 } ⟨"old", 989140, some 8, 31457280, none⟩ &&
   (decide { desk with avail := 27262976 } ⟨"young", some 3, 12582912, some 60⟩).line == "wait 12 27262976 1"
 -- the rendering says why: unclaimed use, not the reservation
-#guard ((parseLs "24 15.00 67108864 24117248 24 67108864 0 0 0\nc 4 2097152 t9999999 999400 ~1200 a x\nc 4 2097152 t9999999 999940 b y\nq old 989140 8 31457280 old\n").map
+#guard ((parseLs "24 15.00 67108864 24117248 24 67108864 0 0 0\nc k1 4 2097152 t9999999 999400 ~1200 a x\nc k2 4 2097152 t9999999 999940 b y\nq old 989140 8 31457280 old\n").map
   (render "desktop" · 1000000 |>.getLast!)) == some "  waiting: old 8 cores 30.0G 3h, held by unclaimed memory use"
 
 -- the wait line names what the head waits on
-#guard ((parseLs "8 4.00 16777216 16777216 8 16777216 0 0 0\nc 4 2097152 t9999999 992200 hpl-ci ci\nq me 999000 all 0 timing\n").bind
+#guard ((parseLs "8 4.00 16777216 16777216 8 16777216 0 0 0\nc k3 4 2097152 t9999999 992200 hpl-ci ci\nq me 999000 all 0 timing\n").bind
   (·.waitLine 1000000 "me")) == some "whole machine waits on hpl-ci (4 cores, no estimate, 2h10m)"
-#guard ((parseLs "8 4.00 16777216 16777216 8 16777216 0 0 0\nc 4 2097152 t9999999 999400 ~1200 b x\nq me 999000 all 0 timing\n").bind
+#guard ((parseLs "8 4.00 16777216 16777216 8 16777216 0 0 0\nc k4 4 2097152 t9999999 999400 ~1200 b x\nq me 999000 all 0 timing\n").bind
   (·.waitLine 1000000 "me")) == some "whole machine waits on b (4 cores, ~10m left)"
 #guard ((parseLs "8 4.00 16777216 16777216 8 16777216 0 0 0\nq me 999000 all 0 @999700 timing\n").bind
   (·.waitLine 1000000 "me")) == some "whole machine waits on 4.0 cores unclaimed use, yields in 5m"
 #guard ((parseLs "8 4.00 16777216 16777216 8 16777216 0 0 0\nq me 999000 all 0 @999000 timing\n").bind
   (·.waitLine 1000000 "me")) == some "whole machine held: 4.0 cores unclaimed use; younger jobs go first"
-#guard ((parseLs "8 4.00 16777216 16777216 8 16777216 0 0 0\nc 4 2097152 t9999999 992200 hpl-ci ci\nq h 990000 all 0 bench\nq me 999000 2 1048576 w\n").bind
+#guard ((parseLs "8 4.00 16777216 16777216 8 16777216 0 0 0\nc k5 4 2097152 t9999999 992200 hpl-ci ci\nq h 990000 all 0 bench\nq me 999000 2 1048576 w\n").bind
   (·.waitLine 1000000 "me")) == some "2 cores 1.0G, 1 ahead: bench (whole machine, 2h46m) waits on hpl-ci (4 cores, no estimate, 2h10m)"
 #guard ((parseLs "8 0.00 16777216 16777216 8 16777216 0 0 0\nq me 999000 2 1048576 w\n").bind (·.waitLine 1000000 "nobody")) == none
 #guard waitKey "desktop: whole machine waits on hpl-ci (4 cores, no estimate, 2h10m)" ==
@@ -196,8 +196,23 @@ open Claims.Admit in
 def short45 : String := "10 0.50 16777216 4718592 10 16777216 0 0 0\nq me 999000 4 10485760 w\n"
 #guard (parseLs short45).map (fun l => (l.memShort 10485760, l.memShort 4718592, l.memRoom 1000000)) == some (true, false, 4718592)
 -- a live claim of 8G would leave 12.5G when it ends: waiting for it is no shortage
-#guard (parseLs "10 0.50 16777216 4718592 10 16777216 0 0 0\nc 2 8388608 t9999999 999000 a x\nq me 999000 4 10485760 w\n").map
+#guard (parseLs "10 0.50 16777216 4718592 10 16777216 0 0 0\nc k6 2 8388608 t9999999 999000 a x\nq me 999000 4 10485760 w\n").map
   (·.memShort 10485760) == some false
+-- the claim-wait report (board #2378): j16162's shape, a whole-machine claim with a sized and an exclusive ticket behind it;
+-- a ticket counts once it has waited more than n seconds behind the claim (since the later of the two starts)
+def j16162 : String := "12 1.00 33554432 33554432 12 33554432 0 0 0\nc j1 12 30000000 p5 1000 hpl-alloc batch.sh\nq ci 1100 4 2097152 hpl-ci\nq r 2500 all 0 hpl-red\n"
+#guard (parseLs j16162).map (·.longWaits 2900 1800) == some []
+#guard (parseLs j16162).map (fun l => (l.longWaits 2901 1800).map fun (c, qs) => (c.id, qs.map (·.id), l.claimWhat c)) == some [("j1", ["ci"], "the whole machine")]
+#guard (parseLs j16162).map (fun l => (l.longWaits 4400 1800).map fun (c, qs) => (c.id, qs.map (·.id))) == some [("j1", ["ci", "r"])]
+-- a claim younger than the ticket counts from its own start
+#guard (parseLs "12 1.00 33554432 33554432 12 33554432 0 0 0\nc j1 12 30000000 p5 3000 a x\nq ci 1100 4 2097152 b\n").map (·.longWaits 4800 1800) == some []
+-- sized claims: each one holding cores the ticket lacks keeps it waiting
+#guard (parseLs "8 0.00 16777216 16777216 8 16777216 0 0 0\nc a 4 2097152 p5 0 a x\nc b 4 2097152 p6 0 b y\nq w 100 4 2097152 w\n").map
+  (fun l => (l.longWaits 2000 1800).map fun (c, qs) => (c.id, qs.map (·.id), l.claimWhat c)) == some [("a", ["w"], "4 cores 2.0G"), ("b", ["w"], "4 cores 2.0G")]
+-- one that fits on the claims (it waits on unclaimed use or its turn) and one held by the reservation: no report
+#guard (parseLs "8 6.00 16777216 16777216 8 16777216 0 0 0\nc a 2 2097152 p5 0 a x\nq w 100 4 2097152 w\n").map (·.longWaits 2000 1800) == some []
+#guard (parseLs "8 0.00 16777216 16777216 8 16777216 0 4 0\nc a 2 2097152 p5 0 a x\nq w 100 6 2097152 w\n").map (·.longWaits 2000 1800) == some []
+
 -- the room is no more than the cap less the reservation
 #guard (parseLs "10 0.50 16777216 4718592 10 16777216 0 0 14680064\n").map (·.memRoom 1000000) == some 2097152
 -- the wait, then a defaulted size lowered to nine tenths of the room, a given one (or a room under 1 GiB) refused

@@ -68,7 +68,7 @@ def test_script_a_failed_reading_grants_nothing (t : T) : IO Unit := do
   let r ← t.scr st ["try", "b", "1", "1024", "-", "t", "w", "cmd"] [("SWARM_COMPUTE_BUSY", some "x")]
   eq r.code 1; eq r.stdout ""
   eq (← try_ t st "c" "1") "ok 1 1024"
-  eq ((← lsRows t st "c").map fun l => (words l).take 3) [["c", "1", "1024"]]
+  eq ((← lsRows t st "c").map fun l => (words l).take 4) [["c", "c", "1", "1024"]]
 
 def test_script_dead_claims_are_not_counted (t : T) : IO Unit := do
   let st := t.d ++ "/s2"
