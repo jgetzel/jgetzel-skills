@@ -5,11 +5,11 @@ use rusqlite::{params, Connection, OptionalExtension, Result, TransactionBehavio
 
 pub type Bytes = Vec<u8>;
 
-pub struct StreamStore {
+pub struct Store {
     conn: Connection,
 }
 
-impl StreamStore {
+impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let conn = Connection::open(path)?;
         conn.execute_batch(
@@ -34,7 +34,7 @@ impl StreamStore {
                 PRIMARY KEY (scope, op)
             ) WITHOUT ROWID;",
         )?;
-        Ok(StreamStore { conn })
+        Ok(Store { conn })
     }
 
     pub fn append(&mut self, scope: &str, op: &str, payload: &[u8], now_ms: u64) -> Result<u64> {

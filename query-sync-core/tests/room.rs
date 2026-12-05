@@ -1,4 +1,7 @@
+mod rng;
+
 use query_sync_core::room::{Drain, Room};
+use rng::Rng;
 use std::collections::HashMap;
 
 fn room() -> Room<u64> {
@@ -184,16 +187,6 @@ fn join_and_leave_between_drains_is_never_reported_to_a_reader_that_never_saw_it
     );
 }
 
-struct Rng(u64);
-impl Rng {
-    fn next(&mut self, n: u64) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0 % n
-    }
-}
-
 type Model = HashMap<String, (String, u64, u64, u64)>;
 
 #[test]
@@ -205,27 +198,27 @@ fn randomized_readers_converge_to_the_naive_model() {
         let mut clients: Vec<(query_sync_core::room::Reader, HashMap<String, u64>)> = vec![];
         let (mut now, mut sessions) = (0u64, 0u64);
         for _ in 0..400 {
-            now += rng.next(20);
-            let p = format!("p{}", rng.next(5));
+            now += rng.below(20);
+            let p = format!("p{}", rng.below(5));
             let known = |m: &Model| {
                 m.get(&p)
                     .map(|e| e.0.clone())
                     .unwrap_or_else(|| "none".into())
             };
-            let session = if rng.next(4) == 0 {
+            let session = if rng.below(4) == 0 {
                 "stale".into()
             } else {
                 known(&model)
             };
-            match rng.next(8) {
+            match rng.below(8) {
                 0 | 1 => {
                     sessions += 1;
-                    let (s, v) = (format!("s{sessions}"), rng.next(1000));
+                    let (s, v) = (format!("s{sessions}"), rng.below(1000));
                     room.join(&p, &s, v, now);
                     model.insert(p, (s, 0, v, now));
                 }
                 2..=4 => {
-                    let (c, v) = (rng.next(6), rng.next(1000));
+                    let (c, v) = (rng.below(6), rng.below(1000));
                     let ok = room.update(&p, &session, c, v, now);
                     let want = model.get(&p).is_some_and(|e| e.0 == session && c > e.1);
                     assert_eq!(ok, want);
@@ -254,13 +247,13 @@ fn randomized_readers_converge_to_the_naive_model() {
                     model.retain(|_, e| now - e.3 <= 50);
                 }
             }
-            match rng.next(6) {
+            match rng.below(6) {
                 0 => {
                     let (r, snap) = room.open();
                     clients.push((r, snap.into_iter().collect()));
                 }
                 1 | 2 if !clients.is_empty() => {
-                    let i = rng.next(clients.len() as u64) as usize;
+                    let i = rng.below(clients.len() as u64) as usize;
                     let (r, view) = &mut clients[i];
                     let d = room.drain(*r);
                     for k in d.left {
