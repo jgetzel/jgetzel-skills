@@ -30,6 +30,13 @@ def hcTerminals [Monad m] [Proc m] : m (Option (List Term)) := do
 /-- The addresses of the terminals hc lists as live. -/
 def liveAddrs (ts : List Term) : List String := ts.filterMap fun x => if x.state == some "live" then x.address else none
 
+/-- The live addresses on an hc list read now, for `looks`: rows that look gone on a list read before them. A terminal
+missing from a list is evidence against only the rows read before that list (board #2383, #2512). None when nothing looks
+gone (no read) or hc fails: the caller then acts on no absence. -/
+def relist {α} [Monad m] [Proc m] (looks : List α) : m (Option (List String)) := do
+  if looks.isEmpty then return none
+  return (← hcTerminals).map liveAddrs
+
 /-- Live rows split by the terminal now (hc ls): present, gone. No hc, or an unbound row, can't show a terminal gone
 (agents.split_agents). -/
 def splitAgents [Monad m] [Proc m] (db : Db) : m (List Agent × List Agent) := do
