@@ -1,7 +1,5 @@
-//! The kernel as it was before the slice refactor, verbatim, as the oracle.
 #![allow(clippy::ptr_arg, dead_code)]
 
-/// A pending write: its id, and whether the server's said yes to it.
 #[derive(Clone, Copy)]
 pub struct Pend {
     pub id: u32,
@@ -19,7 +17,6 @@ pub fn has(v: &Vec<u32>, x: u32) -> bool {
     false
 }
 
-/// out, then each of v.
 pub fn push_all(out: Vec<u32>, v: &Vec<u32>) -> Vec<u32> {
     let mut out = out;
     let mut i: usize = 0;
@@ -30,7 +27,6 @@ pub fn push_all(out: Vec<u32>, v: &Vec<u32>) -> Vec<u32> {
     out
 }
 
-/// Each of v not in ex, in order.
 pub fn without(v: &Vec<u32>, ex: &Vec<u32>) -> Vec<u32> {
     let mut out: Vec<u32> = Vec::new();
     let mut i: usize = 0;
@@ -43,7 +39,6 @@ pub fn without(v: &Vec<u32>, ex: &Vec<u32>) -> Vec<u32> {
     out
 }
 
-/// Each of v in inc, in order.
 pub fn within(v: &Vec<u32>, inc: &Vec<u32>) -> Vec<u32> {
     let mut out: Vec<u32> = Vec::new();
     let mut i: usize = 0;
@@ -56,7 +51,6 @@ pub fn within(v: &Vec<u32>, inc: &Vec<u32>) -> Vec<u32> {
     out
 }
 
-/// Sync.receive: the writes a pull says done leave pending for applied.
 pub fn receive(done: &Vec<u32>, pending: &Vec<u32>, applied: &Vec<u32>) -> (Vec<u32>, Vec<u32>) {
     let took = within(pending, done);
     (
@@ -65,7 +59,6 @@ pub fn receive(done: &Vec<u32>, pending: &Vec<u32>, applied: &Vec<u32>) -> (Vec<
     )
 }
 
-/// Whether some kept answer (each, the writes it included) lacks x.
 pub fn lacked(incs: &Vec<Vec<u32>>, x: u32) -> bool {
     let mut j: usize = 0;
     while j < incs.len() {
@@ -77,7 +70,6 @@ pub fn lacked(incs: &Vec<Vec<u32>>, x: u32) -> bool {
     false
 }
 
-/// Whether inc has each of the first n of v.
 pub fn has_first(inc: &Vec<u32>, v: &Vec<u32>, n: usize) -> bool {
     let mut i: usize = 0;
     while i < n && i < v.len() {
@@ -89,8 +81,6 @@ pub fn has_first(inc: &Vec<u32>, v: &Vec<u32>, n: usize) -> bool {
     true
 }
 
-/// Sync.prune: the applied writes some kept answer lacks, the newest 100;
-/// and, for each kept answer, whether it stays: it has every older one.
 pub fn prune(applied: &Vec<u32>, incs: &Vec<Vec<u32>>) -> (Vec<u32>, Vec<bool>) {
     let mut needed: Vec<u32> = Vec::new();
     let mut i: usize = 0;
@@ -120,8 +110,6 @@ pub fn prune(applied: &Vec<u32>, incs: &Vec<Vec<u32>>) -> (Vec<u32>, Vec<bool>) 
     (newest, keep)
 }
 
-/// Two lists of ids, each in order, as one: a merge, not a sort, so each
-/// keeps its own order (ids stored before they were made in order).
 pub fn merge(a: &Vec<u32>, b: &Vec<u32>) -> Vec<u32> {
     let mut out: Vec<u32> = Vec::new();
     let mut i: usize = 0;
@@ -138,8 +126,6 @@ pub fn merge(a: &Vec<u32>, b: &Vec<u32>) -> Vec<u32> {
     out
 }
 
-/// Sync.under: a tab's pending and applied (lp, la) under what's stored
-/// (mp, ma): every write in either, and one applied in either isn't pending.
 pub fn under(mp: &Vec<u32>, ma: &Vec<u32>, lp: &Vec<u32>, la: &Vec<u32>) -> (Vec<u32>, Vec<u32>) {
     let new_a = without(ma, la);
     let done = push_all(push_all(Vec::new(), la), &new_a);
@@ -147,8 +133,6 @@ pub fn under(mp: &Vec<u32>, ma: &Vec<u32>, lp: &Vec<u32>, la: &Vec<u32>) -> (Vec
     (merge(&without(lp, &done), &new_p), done)
 }
 
-/// Sync.leaving: the writes a change lets go of, applied ones it drops, and,
-/// unless it refused one (refused: false), pending ones it drops.
 pub fn leaving(
     wp: &Vec<u32>,
     wa: &Vec<u32>,
@@ -160,7 +144,6 @@ pub fn leaving(
     without(&push_all(push_all(Vec::new(), wa), &took), la)
 }
 
-/// Sync.answered: the writes an answer from now has, applied or sent.
 pub fn answered(applied: &Vec<u32>, pending: &Vec<Pend>) -> Vec<u32> {
     let mut out = push_all(Vec::new(), applied);
     let mut i: usize = 0;
@@ -173,8 +156,6 @@ pub fn answered(applied: &Vec<u32>, pending: &Vec<Pend>) -> Vec<u32> {
     out
 }
 
-/// What a screen's patch lays over a kept answer, in the order the server
-/// applies them: applied, sent, then the rest, each it didn't include.
 pub fn lays(inc: &Vec<u32>, applied: &Vec<u32>, pending: &Vec<Pend>) -> Vec<u32> {
     let mut laid = push_all(Vec::new(), applied);
     let mut unsent: Vec<u32> = Vec::new();
@@ -190,7 +171,6 @@ pub fn lays(inc: &Vec<u32>, applied: &Vec<u32>, pending: &Vec<Pend>) -> Vec<u32>
     without(&push_all(laid, &unsent), inc)
 }
 
-/// A tab keeps its own cursor over another tab's later one.
 pub fn cursor_of(stored: i32, had: Option<i32>) -> i32 {
     match had {
         None => stored,
@@ -204,8 +184,6 @@ pub fn cursor_of(stored: i32, had: Option<i32>) -> i32 {
     }
 }
 
-/// Prefer a stored answer only if it was kept at a later cursor.
-/// An answer without a cursor is earliest.
 pub fn newer(a: Option<i32>, o: Option<i32>) -> bool {
     match o {
         None => false,
