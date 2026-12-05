@@ -42,10 +42,11 @@ pub type Policy = fn(&str, &str, Action, &dyn Fn(&str) -> Option<Vec<u8>>) -> bo
 pub fn members(
     user: &str,
     _scope: &str,
-    _action: Action,
+    action: Action,
     get: &dyn Fn(&str) -> Option<Vec<u8>>,
 ) -> bool {
-    user == APP || get(&format!("members/{user}")).is_some()
+    let writes_members = matches!(action, Action::Push(w) if w.changes.iter().any(|(k, _)| k.starts_with("members/")));
+    user == APP || (!writes_members && get(&format!("members/{user}")).is_some())
 }
 
 pub fn now_ms() -> u64 {

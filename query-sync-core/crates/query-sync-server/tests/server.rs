@@ -363,7 +363,8 @@ async fn revocation_ends_live_subscriptions_and_the_room_session_and_refuses_cat
     let mut ann = env.client("ann").await;
     ann.ask(join("s", json!(0))).await;
 
-    ann.ask(push("s", "revoke-bob", "members/bob", None)).await;
+    let mut app = env.client(APP).await;
+    app.ask(push("s", "revoke-bob", "members/bob", None)).await;
     assert_eq!(
         bob.until(|m| !matches!(m, Message::Room { .. })).await,
         Message::Revoked { scope: "s".into() }
@@ -518,6 +519,40 @@ async fn a_non_members_push_is_denied_and_not_remembered() {
         .await;
     assert!(matches!(
         eve.ask(push("s", "w-eve", "doc/x", Some(json!(1)))).await,
+        Message::Pushed {
+            outcome: Outcome::Applied { .. },
+            ..
+        }
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_app_writes_membership_by_default() {
+    let env = start("membership", "s", &["ann"]).await;
+    let mut ann = env.client("ann").await;
+    for (id, key, v) in [
+        ("add-eve", "members/eve", Some(json!(true))),
+        ("drop-ann", "members/ann", None),
+    ] {
+        assert!(matches!(
+            ann.ask(push("s", id, key, v)).await,
+            Message::Pushed {
+                outcome: Outcome::Refused { .. },
+                ..
+            }
+        ));
+    }
+    assert!(matches!(
+        ann.ask(push("s", "doc", "doc/x", Some(json!(1)))).await,
+        Message::Pushed {
+            outcome: Outcome::Applied { .. },
+            ..
+        }
+    ));
+    let mut app = env.client(APP).await;
+    assert!(matches!(
+        app.ask(push("s", "app-add-eve", "members/eve", Some(json!(true))))
+            .await,
         Message::Pushed {
             outcome: Outcome::Applied { .. },
             ..
