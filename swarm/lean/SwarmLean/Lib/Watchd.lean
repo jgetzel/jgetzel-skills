@@ -302,6 +302,43 @@ def wtLines (ls : List String) : List (String × Option String) :=
       wts.modify (wts.size - 1) fun (p, _) => (p, some (l.drop 18).toString)
     else wts) #[]).toList
 
+/-- `/proc/<pid>/stat`'s field 22, the process's start time in clock ticks: the 20th word after the last `)` (the
+command name before it may hold spaces). -/
+def statStart (stat : String) : Option String :=
+  ((((stat.splitOn ")").getLast?).getD "").splitOn " " |>.filter (· ≠ ""))[19]?
+
+/-- The pid and start of a Claude Code worktree lock, `claude agent <name> (pid P start S)`; none for any other text. -/
+def claudeLock (lock : String) : Option (Int × String) :=
+  let s := strip lock
+  if !s.startsWith "claude agent " || !s.endsWith ")" then none else
+  let rest := String.ofList ((s.toList.drop "claude agent ".length).dropLast)
+  match (rest.splitOn " (pid ").getLast?.map (·.splitOn " start ") with
+  | some [p, st] => p.toInt?.bind fun n => if toString n == p then some (n, st) else none
+  | _ => none
+
+/-- A worktree's git lock as the sweep reads it. -/
+inductive WtLock
+  | free
+  /-- Claude Code's lock naming a holder that has ended (its pid dead, or reused: another start) -/
+  | stale
+  /-- kept: the lock's text, or why it can't be judged -/
+  | held (why : String)
+
+/-- The lock of the worktree whose git dir is `gd` (none: unreadable): no `<gd>/locked` is `free`; a Claude Code lock
+whose pid is not alive, or whose `/proc/<pid>/stat` start differs, is `stale`; any other, or one whose text or stat
+can't be read, is `held` (sw-sweep.md §1). -/
+def lockOf (gd : Option String) : m WtLock := do
+  let some gd := gd | return .held "git dir unreadable"
+  let f := joinPath gd "locked"
+  if (← Sys.kind f false) == .none then return .free
+  let some txt ← Fs.read f | return .held "unreadable"
+  let shown := strip (" ".intercalate (splitlines txt))
+  let some (p, st) := claudeLock txt | return .held shown
+  if !(← Sys.pidAlive p) then return .stale
+  match (← Fs.read s!"/proc/{p}/stat").map statStart with
+  | some s => return if s != some st then .stale else .held shown
+  | none => return .held shown
+
 /-- Workspace GC: removes clean, landed worktrees (and their local branch) that no live agent or process uses; `dry`
 only lists them. The worktrees and swept sizes (MB), and the "not landed" cache (worktree, HEAD and the bases' shas)
 grown (watchd.sweep_worktrees, NOT_LANDED). With `dir` (a realpath), only the worktrees inside it are looked at; with
@@ -330,9 +367,12 @@ def sweep (comms : Option String) (dry : Bool) (notLanded : List String) (dir : 
         (!(dir.all (inside wt)) || !(made.all (·.contains wt))) then continue
     let gd ← git ["-C", wt, "rev-parse", "--absolute-git-dir"]
     let last := max (max 0 ((← Sys.mtime wt).getD 0)) ((← Sys.mtime (joinPath (joinPath ((py gd).getD wt) "logs") "HEAD")).getD 0)
+    let lock ← lockOf gd
     -- no index.lock: an agent committing in wt meanwhile must not fail (#127)
     let st ← Lifecycle.run ["git", "--no-optional-locks", "-C", wt, "status", "--porcelain"]
     if t - last < SWEEP_IDLE || st.isNone || strip (st.getD "") != "" then continue  -- dirty or unreadable: never landed
+    -- git refuses to remove a locked worktree: keep it, unless its lock is Claude Code's and its holder has ended
+    if let .held _ := lock then continue
     let shas ← bs.mapM fun b => return (← git ["-C", main, "rev-parse", b]).getD ""
     -- read before `landed`: the branch delete's guard is the HEAD landed then judged, not a later commit
     let head := py (← git ["-C", wt, "rev-parse", "HEAD"])
@@ -343,6 +383,8 @@ def sweep (comms : Option String) (dry : Bool) (notLanded : List String) (dir : 
     let mb := fdiv ((String.ofList ((du.toList.dropWhile (!·.isDigit)).takeWhile Char.isDigit)).toNat?.getD 0) 1024
     let mut removed := true
     if !dry then
+      if lock matches .stale then
+        discard <| Lifecycle.code ["git", "-C", main, "worktree", "unlock", wt]
       if (← Lifecycle.code ["git", "-C", main, "worktree", "remove", wt]) != 0 then removed := false
       else
         Run.cleanRemote wt
@@ -381,8 +423,10 @@ def keepReasons (dir : String) : m (List (String × Option String × String)) :=
       else
         let gd ← git ["-C", wt, "rev-parse", "--absolute-git-dir"]
         let last := max (max 0 ((← Sys.mtime wt).getD 0)) ((← Sys.mtime (joinPath (joinPath ((py gd).getD wt) "logs") "HEAD")).getD 0)
+        let lock ← lockOf gd
         let st ← Lifecycle.run ["git", "--no-optional-locks", "-C", wt, "status", "--porcelain"]
-        if st.isNone then pure "status unreadable"
+        if let .held why := lock then pure (if why == "" then "locked" else s!"locked: {why}")
+        else if st.isNone then pure "status unreadable"
         else if strip (st.getD "") != "" then pure "dirty"
         else if t - last < SWEEP_IDLE then pure "touched recently"
         else if (← Lifecycle.landed wt bs (some main)) then pure "landed" else pure "work not in the base"
