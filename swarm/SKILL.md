@@ -225,14 +225,13 @@ with subagents.
 - **Ending.** `watchd` ends agents (kills the terminal, nothing else) once they are idle with no claim, lock or
   stay and their work is on their task's base. `swarm end <agent> [--force]` does it by hand with the same checks.
   Worktrees are a separate sweep, per repo: watchd removes a worktree that `swarm spawn` made (a `workspace` row)
-  that is clean, has no live agent attached and no process in it, was untouched for 30 minutes and is on a ref some task base, `main` or
+  or a Claude Code subagent's (`<main>/.claude/worktrees/agent-<id>`, whose branch it deletes only when it is
+  `worktree-agent-<id>`, never a renamed one) that is clean, has no live agent attached and no process in it, was untouched for 30 minutes and is on a ref some task base, `main` or
   `origin/*` already has, then deletes its branch (`git branch -d`, else `update-ref -d` guarded by the tip it checked; never a base, never `-D`;
   `swarm watchd --dry-run`, run in a repo, lists what the sweep would remove there). One made by hand or by a tool
   is never touched by watchd, today or after the tasks below: `swarm worktrees prune [--dir <dir>] [--apply]` runs the same gate on
   every worktree under `<dir>` (default `<main>/.worktrees`), whoever made it, a dry run without `--apply`. The scope
   decided in [research/sw-sweep.md](research/sw-sweep.md), landing with the tasks named:
-  - Claude Code subagent worktrees (`<main>/.claude/worktrees/agent-*`) are swept too (#2522); its branch
-    `worktree-agent-<id>` is deleted only when landed.
   - A git-locked worktree is kept and `prune` says "locked"; a Claude Code lock whose pid is dead is unlocked first
     (#2519). A tool keeps a worktree it reuses with `git worktree add --lock` (or `git worktree lock`).
   - "Landed" means merging the branch, and merging its last commit alone, would change nothing in the base

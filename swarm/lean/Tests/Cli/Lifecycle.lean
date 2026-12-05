@@ -340,6 +340,34 @@ def test_sweep_locked (t : T) : IO Unit := do
   lockWt t "claude agent agent-a1 (pid 999999999 start 1)"
   sweep; ok (!(← exists_ t.wt)) "a dead holder's lock is stale: unlocked and swept"
 
+-- #2522: a Claude Code subagent's worktree (<main>/.claude/worktrees/agent-<id>) is swept with no workspace row; only
+-- its own worktree-agent-<id> branch is deleted; a renamed branch, a live Claude lock and a hand-made worktree are kept
+def test_sweep_subagent_worktrees (t : T) : IO Unit := do
+  let pr ← fakeProc t
+  let sweep : IO Unit := t.sw_ "a" ["watchd", "--once", "--comms", "comms", "--max-agents", "0"] (swp pr)
+  let ag (id br : String) : IO String := do
+    let p := t.repo ++ "/.claude/worktrees/agent-" ++ id
+    discard <| t.git t.repo ["worktree", "add", "-q", "-b", br, p]
+    oldWt t p
+    return p
+  let a1 ← ag "a1" "worktree-agent-a1"
+  let a2 ← ag "a2" "m1-split"
+  let a3 ← ag "a3" "worktree-agent-a3"
+  discard <| t.git t.repo ["worktree", "lock", "--reason", ← claudeLockOf, a3]
+  let hand := t.d ++ "/hand"
+  discard <| t.git t.repo ["worktree", "add", "-q", "-b", "hand", hand]
+  oldWt t hand; oldWt t t.wt
+  let dry := (← t.sw "a" ["watchd", "--dry-run"] (swp pr)).stdout
+  has dry a1; has dry a2; hasnt dry a3; hasnt dry hand; hasnt dry t.wt
+  sweep
+  ok (!(← exists_ a1)) "a landed subagent worktree is swept"
+  eq (← t.git t.repo ["branch", "--list", "worktree-agent-a1"]) "" "its worktree-agent-<id> branch is deleted"
+  ok (!(← exists_ a2)) "a renamed branch's worktree is swept"
+  ok ((← t.git t.repo ["branch", "--list", "m1-split"]) != "") "a renamed branch is kept"
+  ok (← exists_ a3) "a live Claude lock keeps it"
+  ok (← exists_ hand) "a hand-made worktree is untouched"
+  ok (← exists_ t.wt) "a worktree no row made is untouched"
+
 def test_sweep_caches_not_landed (t : T) : IO Unit := do
   t.made t.wt
   commitWip t "u.txt"
@@ -1703,6 +1731,7 @@ def tests : List Case := [
   ("test_worktrees_prune", test_worktrees_prune),
   ("test_worktrees_prune_locked", test_worktrees_prune_locked),
   ("test_sweep_locked", test_sweep_locked),
+  ("test_sweep_subagent_worktrees", test_sweep_subagent_worktrees),
   ("test_sweep_caches_not_landed", test_sweep_caches_not_landed),
   ("test_landed_agent_ended_and_cleaned", test_landed_agent_ended_and_cleaned),
   ("test_comms_with_landed_worktree_not_ended", test_comms_with_landed_worktree_not_ended),
