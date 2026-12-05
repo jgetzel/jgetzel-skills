@@ -1,0 +1,352 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { Connection, RecordsClient, RoomClient, StreamClient, load } from "./index.js";
+
+const kernel = await load(await readFile(new URL("./query_sync.wasm", import.meta.url)));
+const sleep = (ms = 5) => new Promise((resolve) => setTimeout(resolve, ms));
+
+class FakeSocket {
+  sent = [];
+  send(data) {
+    this.sent.push(JSON.parse(data));
+  }
+  close() {
+    this.onclose?.();
+  }
+  open() {
+    this.onopen();
+  }
+  reply(message) {
+    this.onmessage({ data: JSON.stringify(message) });
+  }
+  types() {
+    return this.sent.map((m) => m.type);
+  }
+  take(type) {
+    return this.sent.filter((m) => m.type === type);
+  }
+}
+
+function rig(options = {}) {
+  const sockets = [];
+  const connection = new Connection({
+    url: "ws://x",
+    token: "tok",
+    socket: () => sockets.push(new FakeSocket()) && sockets.at(-1),
+    backoff: options.backoff ?? (() => 0),
+  });
+  const online = () => {
+    connection.open();
+    const socket = sockets.at(-1);
+    socket.open();
+    socket.reply({ type: "welcome", user: "ann" });
+    return socket;
+  };
+  return { connection, sockets, online };
+}
+
+const applied = (cursor) => ({ applied: { cursor } });
+const pulled = (cursor, acks = [], answers = []) => ({ type: "pulled", scope: "b", cursor, acks, answers });
+const records = (connection, options = {}) =>
+  new RecordsClient(connection, { kernel, scope: "b", queries: [""], newId: counter(), ...options });
+const counter = () => {
+  let n = 0;
+  return () => `w${++n}`;
+};
+
+test("a connection says hello with its token first", () => {
+  const { online } = rig();
+  const socket = online();
+  assert.deepEqual(socket.sent[0], { type: "hello", token: "tok" });
+});
+
+test("a dropped connection reconnects with growing backoff that resets after a welcome", async () => {
+  const delays = [];
+  const { connection, sockets } = rig({ backoff: (n) => (delays.push(n), 0) });
+  connection.open();
+  sockets[0].close();
+  await sleep();
+  sockets[1].close();
+  await sleep();
+  sockets[2].open();
+  sockets[2].reply({ type: "welcome", user: "ann" });
+  sockets[2].close();
+  await sleep();
+  assert.deepEqual(delays, [0, 1, 0]);
+  assert.equal(sockets.length, 4);
+});
+
+test("after a reconnect watches, subscriptions and room joins are re-established", async () => {
+  const { connection, sockets, online } = rig();
+  const first = online();
+  records(connection);
+  new StreamClient(connection, { kernel, scope: "s", last: 3 });
+  new RoomClient(connection, { scope: "r", value: [1] });
+  first.close();
+  await sleep();
+  const second = sockets[1];
+  second.open();
+  assert.deepEqual(second.types(), ["hello", "watch", "pull", "subscribe", "join"]);
+  assert.equal(second.take("subscribe")[0].after, 3);
+});
+
+test("a write is pushed with a client id and resent with the same id after a reconnect", async () => {
+  const { connection, sockets, online } = rig();
+  const first = online();
+  const client = records(connection);
+  const id = client.push([["title", "A"]]);
+  assert.deepEqual(first.take("push"), [{ type: "push", scope: "b", id, changes: [["title", "A"]] }]);
+  first.close();
+  await sleep();
+  sockets[1].open();
+  assert.deepEqual(sockets[1].take("push").map((m) => m.id), [id]);
+});
+
+test("the outbox is reported to the caller and a persisted outbox is resent on start", () => {
+  const { connection, online } = rig();
+  let state;
+  const stored = { outbox: [{ id: "old", changes: [["k", 1]] }] };
+  const first = records(connection, { state: stored, onChange: (s) => (state = s) });
+  const socket = online();
+  assert.deepEqual(socket.take("push").map((m) => m.id), ["old"]);
+  first.push([["k", 2]]);
+  assert.deepEqual(state.outbox.map((w) => w.id), ["old", "w1"]);
+});
+
+test("a pull carries the pending write ids", () => {
+  const { connection, online } = rig();
+  const client = records(connection);
+  const socket = online();
+  client.push([["k", 1]]);
+  assert.deepEqual(socket.take("pull")[0].pending, []);
+  assert.deepEqual(socket.take("pull")[0].since, 0);
+  socket.reply({ type: "watching", scope: "b" });
+  socket.reply(pulled(1));
+  socket.reply({ type: "pushed", scope: "b", id: "w1", outcome: applied(2) });
+  assert.equal(socket.take("pull").length, 2);
+});
+
+test("an acked write leaves the outbox and is still overlaid until an answer includes it", () => {
+  const { connection, online } = rig();
+  const client = records(connection);
+  const socket = online();
+  socket.reply({ type: "watching", scope: "b" });
+  socket.reply(pulled(1, [], [["", [["title", "A"]]]]));
+  client.push([["title", "B"]]);
+  assert.deepEqual(client.view("").writes.map((w) => w.id), ["w1"]);
+  socket.reply({ type: "pushed", scope: "b", id: "w1", outcome: applied(2) });
+  assert.deepEqual(client.state().outbox, []);
+  assert.deepEqual(client.view("").writes.map((w) => w.id), ["w1"]);
+  socket.reply(pulled(2, [["w1", applied(2)]], [["", [["title", "B"]]]]));
+  assert.deepEqual(client.view("").writes, []);
+  assert.deepEqual(client.state().applied, []);
+});
+
+test("after a pull every kept answer includes the writes the pull acked", () => {
+  const { connection, online } = rig();
+  const client = records(connection, { queries: ["", "x"] });
+  const socket = online();
+  socket.reply({ type: "watching", scope: "b" });
+  socket.reply(pulled(1, [], [["", []], ["x", []]]));
+  client.push([["k", 1]]);
+  socket.reply({ type: "pushed", scope: "b", id: "w1", outcome: applied(2) });
+  socket.reply(pulled(2, [["w1", applied(2)]], [["", [["k", 1]]]]));
+  assert.deepEqual(client.view("x").writes, []);
+  assert.deepEqual(client.view("").writes, []);
+});
+
+test("a hint only triggers a pull", () => {
+  const { connection, online } = rig();
+  records(connection);
+  const socket = online();
+  socket.reply({ type: "watching", scope: "b" });
+  socket.reply(pulled(1, [], [["", []]]));
+  const before = socket.sent.length;
+  socket.reply({ type: "hint", scope: "b", cursor: 2 });
+  assert.deepEqual(socket.sent.slice(before), [
+    { type: "pull", scope: "b", since: 1, queries: [""], pending: [] },
+  ]);
+});
+
+test("a query added later is pulled once with since 0", () => {
+  const { connection, online } = rig();
+  const client = records(connection);
+  const socket = online();
+  socket.reply({ type: "watching", scope: "b" });
+  socket.reply(pulled(5, [], [["", []]]));
+  client.addQuery("late");
+  assert.deepEqual(socket.take("pull").at(-1), { type: "pull", scope: "b", since: 0, queries: ["late"], pending: [] });
+  socket.reply(pulled(5, [], [["late", [["k", 1]]]]));
+  assert.equal(socket.take("pull").length, 2);
+  assert.deepEqual(client.view("late").rows, [["k", 1]]);
+});
+
+test("a refused write leaves the outbox and is reported", () => {
+  const { connection, online } = rig();
+  const refused = [];
+  const client = records(connection, { onRefused: (r) => refused.push(r) });
+  const socket = online();
+  client.push([["k", 1]]);
+  socket.reply({ type: "watching", scope: "b" });
+  socket.reply({ type: "pushed", scope: "b", id: "w1", outcome: { refused: { reason: "no" } } });
+  assert.deepEqual(refused, [{ id: "w1", changes: [["k", 1]], reason: "no" }]);
+  assert.deepEqual(client.state().outbox, []);
+  assert.deepEqual(client.view("").writes, []);
+});
+
+const streamRig = (last = 0) => {
+  const r = rig();
+  const events = [];
+  const snapshots = [];
+  const stream = new StreamClient(r.connection, {
+    kernel,
+    scope: "s",
+    last,
+    newId: counter(),
+    onEvent: (e) => events.push(e.seq),
+    onSnapshot: (s) => snapshots.push(s.seq),
+  });
+  return { ...r, stream, events, snapshots };
+};
+const ev = (seq) => ({ type: "event", scope: "s", seq, op: `o${seq}`, payload: seq });
+
+test("a stream subscribes from the reader's last sequence", () => {
+  const { online } = streamRig(7);
+  assert.deepEqual(online().take("subscribe"), [{ type: "subscribe", scope: "s", after: 7 }]);
+});
+
+test("catchup applies the snapshot then the events through the reader", () => {
+  const { online, events, snapshots, stream } = streamRig();
+  const socket = online();
+  socket.reply({
+    type: "catchup",
+    scope: "s",
+    snapshot: { seq: 5, state: {} },
+    events: [{ seq: 5, op: "a", payload: 0 }, { seq: 6, op: "b", payload: 0 }, { seq: 7, op: "c", payload: 0 }],
+  });
+  assert.deepEqual(snapshots, [5]);
+  assert.deepEqual(events, [6, 7]);
+  assert.equal(stream.last, 7n);
+});
+
+test("a live event applies once and a repeat is ignored", () => {
+  const { online, events } = streamRig();
+  const socket = online();
+  socket.reply({ type: "catchup", scope: "s", snapshot: null, events: [] });
+  socket.reply(ev(1));
+  socket.reply(ev(1));
+  socket.reply(ev(2));
+  assert.deepEqual(events, [1, 2]);
+});
+
+test("a gap resubscribes from last instead of applying", () => {
+  const { online, events } = streamRig();
+  const socket = online();
+  socket.reply({ type: "catchup", scope: "s", snapshot: null, events: [] });
+  socket.reply(ev(1));
+  socket.reply(ev(3));
+  assert.deepEqual(events, [1]);
+  assert.deepEqual(socket.take("subscribe").at(-1), { type: "subscribe", scope: "s", after: 1 });
+  socket.reply(ev(4));
+  assert.deepEqual(events, [1]);
+  socket.reply({ type: "catchup", scope: "s", snapshot: null, events: [{ seq: 2, op: "o2", payload: 2 }, { seq: 3, op: "o3", payload: 3 }] });
+  assert.deepEqual(events, [1, 2, 3]);
+});
+
+test("after a reconnect the stream resubscribes from last so nothing is missed or applied twice", async () => {
+  const { online, sockets, events } = streamRig();
+  const first = online();
+  first.reply({ type: "catchup", scope: "s", snapshot: null, events: [] });
+  first.reply(ev(1));
+  first.reply(ev(2));
+  first.close();
+  await sleep();
+  sockets[1].open();
+  assert.deepEqual(sockets[1].take("subscribe"), [{ type: "subscribe", scope: "s", after: 2 }]);
+  sockets[1].reply({ type: "welcome", user: "ann" });
+  sockets[1].reply({ type: "catchup", scope: "s", snapshot: null, events: [{ seq: 2, op: "o2", payload: 2 }, { seq: 3, op: "o3", payload: 3 }] });
+  assert.deepEqual(events, [1, 2, 3]);
+});
+
+test("an append keeps its op id and is resent after a reconnect until appended", async () => {
+  const { online, sockets, stream } = streamRig();
+  const first = online();
+  const done = stream.append({ x: 1 });
+  assert.deepEqual(first.take("append"), [{ type: "append", scope: "s", op: "w1", payload: { x: 1 } }]);
+  first.close();
+  await sleep();
+  sockets[1].open();
+  assert.deepEqual(sockets[1].take("append").map((m) => m.op), ["w1"]);
+  sockets[1].reply({ type: "welcome", user: "ann" });
+  sockets[1].reply({ type: "catchup", scope: "s", snapshot: null, events: [] });
+  sockets[1].reply({ type: "appended", scope: "s", op: "w1", seq: 9 });
+  assert.equal(await done, 9);
+  sockets[1].close();
+  await sleep();
+  sockets[2].open();
+  assert.deepEqual(sockets[2].take("append"), []);
+});
+
+const roomRig = () => {
+  const r = rig();
+  const changes = [];
+  const ended = [];
+  const room = new RoomClient(r.connection, {
+    scope: "r",
+    value: [0],
+    onChange: (p) => changes.push([...p]),
+    onEnded: (e) => ended.push(e),
+  });
+  return { ...r, room, changes, ended };
+};
+
+test("room updates carry a strictly increasing counter that restarts per join", async () => {
+  const { online, sockets, room } = roomRig();
+  const first = online();
+  room.update([1]);
+  room.update([2]);
+  assert.deepEqual(first.take("update").map((m) => m.counter), [1, 2]);
+  first.close();
+  await sleep();
+  sockets[1].open();
+  sockets[1].reply({ type: "welcome", user: "ann" });
+  room.update([3]);
+  assert.deepEqual(sockets[1].take("update").map((m) => m.counter), [1]);
+});
+
+test("a local map of participants follows joined and room messages", () => {
+  const { online, changes, room } = roomRig();
+  const socket = online();
+  socket.reply({ type: "joined", scope: "r", state: [["ann", [0]], ["bob", [1]]] });
+  socket.reply({ type: "room", scope: "r", changed: [["bob", [2]], ["cy", [3]]], left: ["ann"] });
+  assert.deepEqual([...room.participants], [["bob", [2]], ["cy", [3]]]);
+  assert.equal(changes.length, 2);
+});
+
+test("a room rejoins after a reconnect with the latest local value", async () => {
+  const { online, sockets, room } = roomRig();
+  const first = online();
+  room.update([7]);
+  first.close();
+  await sleep();
+  sockets[1].open();
+  assert.deepEqual(sockets[1].take("join"), [{ type: "join", scope: "r", value: [7] }]);
+});
+
+test("revoked and denied are surfaced and stop the rejoin", async () => {
+  const { online, sockets, ended } = roomRig();
+  const first = online();
+  first.reply({ type: "joined", scope: "r", state: [] });
+  first.reply({ type: "revoked", scope: "r" });
+  assert.deepEqual(ended, [{ type: "revoked", reason: undefined }]);
+  first.close();
+  await sleep();
+  sockets[1].open();
+  assert.deepEqual(sockets[1].take("join"), []);
+
+  const second = roomRig();
+  const socket = second.online();
+  socket.reply({ type: "denied", scope: "r", reason: "not a member" });
+  assert.deepEqual(second.ended, [{ type: "denied", reason: "not a member" }]);
+});

@@ -1,0 +1,77 @@
+const noop = () => {};
+
+export class StreamClient {
+  kind = "streams";
+
+  constructor(connection, options) {
+    const { kernel, scope, last = 0, onEvent = noop, onSnapshot = noop, onDenied = noop } = options;
+    this.connection = connection;
+    this.scope = scope;
+    this.newId = options.newId ?? (() => crypto.randomUUID());
+    this.onEvent = onEvent;
+    this.onSnapshot = onSnapshot;
+    this.onDenied = onDenied;
+    this.reader = new kernel.StreamReader();
+    this.reader.load(BigInt(last));
+    this.ops = new Map();
+    this.waiting = 0;
+    connection.register(this);
+  }
+
+  get last() {
+    return this.reader.last;
+  }
+
+  subscribe() {
+    if (this.connection.send({ type: "subscribe", scope: this.scope, after: Number(this.reader.last) })) {
+      this.waiting++;
+    }
+  }
+
+  append(payload, op = this.newId()) {
+    return new Promise((resolve) => {
+      this.ops.set(op, { payload, resolve });
+      this.sendAppend(op);
+    });
+  }
+
+  sendAppend(op) {
+    this.connection.send({ type: "append", scope: this.scope, op, payload: this.ops.get(op).payload });
+  }
+
+  reopen() {
+    this.waiting = 0;
+    this.subscribe();
+    for (const op of this.ops.keys()) this.sendAppend(op);
+  }
+
+  closed() {
+    this.waiting = 0;
+  }
+
+  apply(event) {
+    const offer = this.reader.offer(BigInt(event.seq));
+    if (offer === "apply") this.onEvent(event);
+    if (offer === "gap") this.subscribe();
+    return offer !== "gap";
+  }
+
+  handle(msg) {
+    if (msg.type === "appended") {
+      this.ops.get(msg.op)?.resolve(msg.seq);
+      this.ops.delete(msg.op);
+    } else if (msg.type === "catchup") {
+      this.waiting = Math.max(0, this.waiting - 1);
+      if (msg.snapshot && BigInt(msg.snapshot.seq) > this.reader.last) {
+        this.onSnapshot(msg.snapshot);
+        this.reader.load(BigInt(msg.snapshot.seq));
+      }
+      msg.events.every((event) => this.apply(event));
+    } else if (msg.type === "event") {
+      if (this.waiting === 0) this.apply(msg);
+    } else {
+      this.waiting = 0;
+      this.onDenied(msg);
+    }
+  }
+}
