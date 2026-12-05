@@ -1,6 +1,4 @@
-// Typed client over the query-sync-core wasm kernel. Plain ES module: no bundler, no Node imports.
 
-/** Instantiate the kernel from a URL, a fetch Response (or promise of one), or the wasm bytes. */
 export async function load(source = new URL("./query_sync.wasm", import.meta.url)) {
   const src = await source;
   let instance;
