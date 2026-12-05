@@ -2,7 +2,12 @@ import SwarmLean.Proofs.Trust
 
 /-! The sweep loses no work, end to end (board #132): after any run of sweeps, branch sweeps and ends, every commit
 reachable before is reachable after unless it was below the HEAD of a worktree the sweep removed after `Gate` (which
-found it landed), and every worktree there before is there after unless the sweep removed it clean. -/
+found it landed), and every worktree there before is there after unless the sweep removed it clean.
+
+Since #2523 the sweep also removes an ended owner's unlanded worktree (`Gate.kept`'s second arm). The statement still
+holds for it: its branch is not deleted, and a detached HEAD no ref reaches is first archived under
+`refs/archive/sweep/` (`HeadKept`), so nothing below that HEAD becomes unreachable. The proofs are out of the build
+(#1854); `sweep_kept` is to be redone against this arm there. -/
 
 set_option linter.deprecated.syntax false
 attribute [local irreducible] String.startsWith String.drop SwarmLean.splitlines SwarmLean.strip String.splitOn String.intercalate SwarmLean.joinPath

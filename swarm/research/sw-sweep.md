@@ -187,7 +187,7 @@ prefix. A branch worktree needs no archive ref: its branch stays.
 - `Spec/Machine.lean` gains `statStart`, `StaleLock` and `Unlocked`.
 - `Assumptions.lean` gains `MergeNoopReach`. `SameContentReach` stays until #2520 replaces the check it
   describes.
-- The spec is ahead of the code until #2519, #2520 and #2523 land.
+- The spec was ahead of the code until #2519, #2520 and #2523 landed (#2523: `Watchd.ownerEnded`, `archiveRef`).
 - The proofs (Sweep, Keep, Trust) are out of the build and broken already (#1854); this adds to that. `Keep`'s
   statement (a commit is lost only below a landed removed HEAD) still holds for the unlanded arm, by the branch or the
   archive ref.

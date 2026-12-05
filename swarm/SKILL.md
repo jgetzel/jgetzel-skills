@@ -226,9 +226,12 @@ with subagents.
   stay and their work is on their task's base. `swarm end <agent> [--force]` does it by hand with the same checks.
   Worktrees are a separate sweep, per repo: watchd removes a worktree that `swarm spawn` made (a `workspace` row)
   or a Claude Code subagent's (`<main>/.claude/worktrees/agent-<id>`, whose branch it deletes only when it is
-  `worktree-agent-<id>`, never a renamed one) that is clean, has no live agent attached and no process in it, was untouched for 30 minutes and is on a ref some task base, `main` or
-  `origin/*` already has, then deletes its branch (`git branch -d`, else `update-ref -d` guarded by the tip it checked; never a base, never `-D`;
-  `swarm watchd --dry-run`, run in a repo, lists what the sweep would remove there). One made by hand or by a tool
+  `worktree-agent-<id>`, never a renamed one) that is clean, has no live agent attached and no process in it, was untouched for 30 minutes, and either is on a ref some task base, `main` or
+  `origin/*` already has, then deletes its branch (`git branch -d`, else `update-ref -d` guarded by the tip it checked; never a base, never `-D`),
+  or has an ended owner (every agent with a row for it ended; a subagent's with no live lock), when it keeps the branch
+  and names it in its notice ("removed N unlanded worktree(s), branches kept: …"). A detached HEAD no ref reaches gets
+  `refs/archive/sweep/<name>-<sha12>` first (`git log` it), landed or not; if that write fails the worktree stays.
+  `swarm watchd --dry-run`, run in a repo, lists what the sweep would remove there. One made by hand or by a tool
   is never touched by watchd, today or after the tasks below: `swarm worktrees prune [--dir <dir>] [--apply]` runs the same gate on
   every worktree under `<dir>` (default `<main>/.worktrees`), whoever made it, a dry run without `--apply`. The scope
   decided in [research/sw-sweep.md](research/sw-sweep.md), landing with the tasks named:
@@ -237,9 +240,8 @@ with subagents.
   - "Landed" means merging the branch, and merging its last commit alone, would change nothing in the base
     (`git merge-tree`): a squash landing stays landed after main edits the same files, and a revert committed after
     it does not (#2520).
-  - An ended owner's clean, idle worktree is removed even when unlanded: its branch is kept, and a detached HEAD no ref
-    reaches gets `refs/archive/sweep/<name>-<sha12>` first, landed or not (#2523).
-  - Removing a worktree deletes its ignored files: keep anything you need in a commit or your scratchpad.
+  - Removing a worktree, landed or an ended owner's, deletes its ignored files (build output by convention): keep
+    anything you need in a commit or your scratchpad.
   - `~/.cache/swarm-run` copies are freed on every machine once no worktree or live job uses them, or after 14 days
     unused, retrying a failed removal (#2518). When all tasks are done, tell
   the user. A stayer idle 50 min is asked if it still stays; one that does not wake within 5 min, has no
