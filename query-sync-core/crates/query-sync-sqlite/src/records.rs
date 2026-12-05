@@ -71,6 +71,10 @@ impl Store {
         Ok(outcome)
     }
 
+    pub fn get(&self, scope: &str, key: &str) -> Result<Option<Vec<u8>>> {
+        value(&self.conn, scope, key)
+    }
+
     pub fn pull(
         &mut self,
         scope: &str,

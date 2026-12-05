@@ -1,3 +1,4 @@
+use query_sync_core::{records, stream};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -116,6 +117,42 @@ pub enum Message {
         scope: String,
         reason: String,
     },
+}
+
+pub(crate) fn bytes(v: &Value) -> Vec<u8> {
+    serde_json::to_vec(v).expect("a Value serializes")
+}
+
+pub(crate) fn value(b: &[u8]) -> Value {
+    serde_json::from_slice(b).unwrap_or(Value::Null)
+}
+
+impl From<records::Outcome> for Outcome {
+    fn from(o: records::Outcome) -> Outcome {
+        match o {
+            records::Outcome::Applied { cursor } => Outcome::Applied { cursor },
+            records::Outcome::Refused { reason } => Outcome::Refused { reason },
+        }
+    }
+}
+
+impl From<stream::Event<Vec<u8>>> for Event {
+    fn from(e: stream::Event<Vec<u8>>) -> Event {
+        Event {
+            seq: e.seq,
+            op: e.op,
+            payload: value(&e.payload),
+        }
+    }
+}
+
+impl From<stream::Snapshot<Vec<u8>>> for Snapshot {
+    fn from(s: stream::Snapshot<Vec<u8>>) -> Snapshot {
+        Snapshot {
+            seq: s.seq,
+            state: value(&s.state),
+        }
+    }
 }
 
 #[cfg(test)]

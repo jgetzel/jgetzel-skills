@@ -1,13 +1,14 @@
+mod records;
+mod rooms;
+mod streams;
+mod token;
 pub mod wire;
 
 use futures_util::{SinkExt, StreamExt};
-use hmac::{Hmac, KeyInit, Mac};
-use query_sync_core::records::{self, Write};
+use query_sync_core::records::Write;
 use query_sync_core::room::{Reader, Room};
 use query_sync_sqlite::{records::Store as Records, stream::Store as Streams};
 use serde_json::Value;
-use sha2::Sha256;
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -17,7 +18,9 @@ use tokio::sync::mpsc::{self, OwnedPermit, Sender};
 use tokio::task::{spawn_blocking, AbortHandle};
 use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
 use tokio_tungstenite::tungstenite::Message as Frame;
-use wire::{Event, Message, Outcome, Request, Snapshot};
+use wire::{Message, Request};
+
+pub use token::{mint, verify};
 
 pub const APP: &str = "@app";
 pub const QUEUE: usize = 64;
@@ -39,38 +42,11 @@ pub type Policy = fn(&str, &str, Action, &dyn Fn(&str) -> Option<Vec<u8>>) -> bo
 pub fn members(
     user: &str,
     _scope: &str,
-    _action: Action,
+    action: Action,
     get: &dyn Fn(&str) -> Option<Vec<u8>>,
 ) -> bool {
-    user == APP || get(&format!("members/{user}")).is_some()
-}
-
-fn mac(secret: &[u8], claims: &str) -> Hmac<Sha256> {
-    let mut m = <Hmac<Sha256> as KeyInit>::new_from_slice(secret).expect("any key length");
-    m.update(claims.as_bytes());
-    m
-}
-
-pub fn mint(secret: &[u8], user: &str, exp_s: u64) -> String {
-    let claims = format!("{user}.{exp_s}");
-    let sig: String = mac(secret, &claims)
-        .finalize()
-        .into_bytes()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    format!("{claims}.{sig}")
-}
-
-pub fn verify(secret: &[u8], token: &str, now_s: u64) -> Option<String> {
-    let (claims, sig) = token.rsplit_once('.')?;
-    let (user, exp) = claims.rsplit_once('.')?;
-    let sig = (0..sig.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(sig.get(i..i + 2)?, 16).ok())
-        .collect::<Option<Vec<u8>>>()?;
-    mac(secret, claims).verify_slice(&sig).ok()?;
-    (exp.parse::<u64>().ok()? > now_s).then(|| user.to_string())
+    let writes_members = matches!(action, Action::Push(w) if w.changes.iter().any(|(k, _)| k.starts_with("members/")));
+    user == APP || (!writes_members && get(&format!("members/{user}")).is_some())
 }
 
 pub fn now_ms() -> u64 {
@@ -131,6 +107,14 @@ struct State {
     next: u64,
 }
 
+impl State {
+    fn scope(&mut self, scope: &str) -> &mut Scope {
+        self.scopes
+            .entry(scope.to_string())
+            .or_insert_with(Scope::new)
+    }
+}
+
 pub struct Server {
     secret: Vec<u8>,
     policy: Policy,
@@ -139,24 +123,10 @@ pub struct Server {
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
-fn bytes(v: &Value) -> Vec<u8> {
-    serde_json::to_vec(v).expect("a Value serializes")
-}
-
-fn value(b: &[u8]) -> Value {
-    serde_json::from_slice(b).unwrap_or(Value::Null)
-}
-
-fn get(records: &mut Records, scope: &str, key: &str) -> Option<Vec<u8>> {
-    let pull = records.pull(scope, 0, &[key.to_string()], &[]).ok()?;
-    let (_, answer) = pull.answers.into_iter().next()?;
-    answer.into_iter().find(|(k, _)| k == key).map(|(_, v)| v)
-}
-
-fn outcome(o: records::Outcome) -> Outcome {
-    match o {
-        records::Outcome::Applied { cursor } => Outcome::Applied { cursor },
-        records::Outcome::Refused { reason } => Outcome::Refused { reason },
+fn denied(scope: String, reason: impl ToString) -> Message {
+    Message::Denied {
+        scope,
+        reason: reason.to_string(),
     }
 }
 
@@ -204,28 +174,6 @@ impl Server {
             .values()
             .map(|c| c.tx.max_capacity() - c.tx.capacity())
             .sum()
-    }
-
-    pub fn tick(&self, now_ms: u64) {
-        let mut st = self.state.lock().unwrap();
-        let State { scopes, conns, .. } = &mut *st;
-        for (scope, sc) in scopes.iter_mut() {
-            sc.room.expire(now_ms);
-            for (c, r) in &sc.readers {
-                let Some(Ok(permit)) = conns.get(c).map(|c| c.tx.try_reserve()) else {
-                    continue;
-                };
-                let d = sc.room.drain(*r);
-                if !d.changed.is_empty() || !d.left.is_empty() {
-                    permit.send(Message::Room {
-                        scope: scope.clone(),
-                        changed: d.changed,
-                        left: d.left,
-                    });
-                }
-            }
-        }
-        scopes.retain(|_, sc| !sc.idle());
     }
 
     async fn connection(self: Arc<Self>, tcp: TcpStream) {
@@ -286,7 +234,7 @@ impl Server {
                 },
                 Some(Ok(Frame::Pong(_))) => {
                     let (s, user) = (self.clone(), user.clone());
-                    let _ = spawn_blocking(move || s.heartbeat(id, &user)).await;
+                    let _ = spawn_blocking(move || s.heartbeat(id, &user, now_ms())).await;
                     continue;
                 }
                 Some(Ok(Frame::Close(_))) | None | Some(Err(_)) => break,
@@ -325,265 +273,50 @@ impl Server {
         }
     }
 
-    fn heartbeat(&self, id: u64, user: &str) {
-        let mut st = self.state.lock().unwrap();
-        let now = now_ms();
-        for sc in st.scopes.values_mut() {
-            if sc.readers.contains_key(&id) {
-                sc.room.heartbeat(user, &id.to_string(), now);
-            }
-        }
-    }
-
-    fn allowed(&self, records: &mut Records, user: &str, scope: &str, action: Action) -> bool {
-        let records = RefCell::new(records);
+    fn allowed(&self, records: &Records, user: &str, scope: &str, action: Action) -> bool {
         (self.policy)(user, scope, action, &|k| {
-            get(&mut records.borrow_mut(), scope, k)
+            records.get(scope, k).ok().flatten()
         })
     }
 
-    fn handle(&self, id: u64, user: &str, req: Request, reply: OwnedPermit<Message>) {
+    fn handle(&self, conn: u64, user: &str, req: Request, reply: OwnedPermit<Message>) {
         let mut st = self.state.lock().unwrap();
         let st = &mut *st;
         let now = now_ms();
-        let denied = |scope: String, reason: String| Message::Denied { scope, reason };
-        let msg = match req {
-            Request::Hello { .. } => denied(String::new(), "already welcomed".into()),
-            Request::Push {
-                scope,
-                id: wid,
-                changes,
-            } => {
-                let w = Write {
-                    id: wid.clone(),
-                    changes: changes
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v.as_ref().map(bytes)))
-                        .collect(),
-                };
-                let policy = self.policy;
-                let written = st.records.write(&scope, &w, |w, get| {
-                    if policy(user, &scope, Action::Push(w), get) {
-                        Ok(())
-                    } else {
-                        Err("not allowed".into())
-                    }
-                });
-                match written {
-                    Err(e) => denied(scope, e.to_string()),
-                    Ok(o) => {
-                        if let records::Outcome::Applied { cursor } = o {
-                            self.committed(st, &scope, cursor);
-                        }
-                        Message::Pushed {
-                            scope,
-                            id: wid,
-                            outcome: outcome(o),
-                        }
-                    }
-                }
+        let gate = match &req {
+            Request::Hello { .. } | Request::Update { .. } => None,
+            Request::Push { scope, .. }
+            | Request::Pull { scope, .. }
+            | Request::Watch { scope } => Some((scope, Action::Pull)),
+            Request::Append { scope, .. } => Some((scope, Action::Append)),
+            Request::Subscribe { scope, .. } => Some((scope, Action::Subscribe)),
+            Request::Join { scope, .. } => Some((scope, Action::Join)),
+        };
+        if let Some((scope, action)) = gate {
+            if !self.allowed(&st.records, user, scope, action) {
+                reply.send(denied(scope.clone(), "not allowed"));
+                return;
             }
+        }
+        let msg = match req {
+            Request::Hello { .. } => denied(String::new(), "already welcomed"),
+            Request::Push { scope, id, changes } => self.push(st, user, scope, id, changes),
             Request::Pull {
                 scope,
                 since,
                 queries,
                 pending,
-            } => {
-                if !self.allowed(&mut st.records, user, &scope, Action::Pull) {
-                    denied(scope, "not allowed".into())
-                } else {
-                    match st.records.pull(&scope, since, &queries, &pending) {
-                        Err(e) => denied(scope, e.to_string()),
-                        Ok(p) => Message::Pulled {
-                            scope,
-                            cursor: p.cursor,
-                            acks: p.acks.into_iter().map(|(i, o)| (i, outcome(o))).collect(),
-                            answers: p
-                                .answers
-                                .into_iter()
-                                .map(|(q, a)| {
-                                    (q, a.into_iter().map(|(k, v)| (k, value(&v))).collect())
-                                })
-                                .collect(),
-                        },
-                    }
-                }
-            }
-            Request::Watch { scope } => {
-                if !self.allowed(&mut st.records, user, &scope, Action::Pull) {
-                    denied(scope, "not allowed".into())
-                } else {
-                    st.scopes
-                        .entry(scope.clone())
-                        .or_insert_with(Scope::new)
-                        .watch
-                        .insert(id);
-                    Message::Watching { scope }
-                }
-            }
-            Request::Append { scope, op, payload } => {
-                if !self.allowed(&mut st.records, user, &scope, Action::Append) {
-                    denied(scope, "not allowed".into())
-                } else {
-                    match st.streams.append(&scope, &op, &bytes(&payload), now) {
-                        Err(e) => denied(scope, e.to_string()),
-                        Ok(seq) => {
-                            let event = Event {
-                                seq,
-                                op: op.clone(),
-                                payload,
-                            };
-                            Self::broadcast(st, &scope, event);
-                            Message::Appended { scope, op, seq }
-                        }
-                    }
-                }
-            }
-            Request::Subscribe { scope, after } => {
-                if !self.allowed(&mut st.records, user, &scope, Action::Subscribe) {
-                    denied(scope, "not allowed".into())
-                } else {
-                    match st.streams.read(&scope, after) {
-                        Err(e) => denied(scope, e.to_string()),
-                        Ok(c) => {
-                            let last = c
-                                .events
-                                .last()
-                                .map(|e| e.seq)
-                                .or(c.snapshot.as_ref().map(|s| s.seq))
-                                .unwrap_or(after);
-                            st.scopes
-                                .entry(scope.clone())
-                                .or_insert_with(Scope::new)
-                                .subs
-                                .insert(id, last);
-                            Message::Catchup {
-                                scope,
-                                snapshot: c.snapshot.map(|s| Snapshot {
-                                    seq: s.seq,
-                                    state: value(&s.state),
-                                }),
-                                events: c
-                                    .events
-                                    .into_iter()
-                                    .map(|e| Event {
-                                        seq: e.seq,
-                                        op: e.op,
-                                        payload: value(&e.payload),
-                                    })
-                                    .collect(),
-                            }
-                        }
-                    }
-                }
-            }
-            Request::Join { scope, value } => {
-                if !self.allowed(&mut st.records, user, &scope, Action::Join) {
-                    denied(scope, "not allowed".into())
-                } else {
-                    let sc = st.scopes.entry(scope.clone()).or_insert_with(Scope::new);
-                    sc.room.join(user, &id.to_string(), value, now);
-                    sc.readers.entry(id).or_insert_with(|| sc.room.open().0);
-                    Message::Joined {
-                        scope,
-                        state: sc.room.snapshot(),
-                    }
-                }
-            }
+            } => records::pull(st, scope, since, &queries, &pending),
+            Request::Watch { scope } => records::watch(st, conn, scope),
+            Request::Append { scope, op, payload } => streams::append(st, scope, op, payload, now),
+            Request::Subscribe { scope, after } => streams::subscribe(st, conn, scope, after),
+            Request::Join { scope, value } => rooms::join(st, conn, user, scope, value, now),
             Request::Update {
                 scope,
                 counter,
                 value,
-            } => {
-                if let Some(sc) = st.scopes.get_mut(&scope) {
-                    if sc.readers.contains_key(&id) {
-                        sc.room.update(user, &id.to_string(), counter, value, now);
-                    }
-                }
-                return;
-            }
+            } => return rooms::update(st, conn, user, &scope, counter, value, now),
         };
         reply.send(msg);
-    }
-
-    fn broadcast(st: &mut State, scope: &str, event: Event) {
-        let Some(sc) = st.scopes.get_mut(scope) else {
-            return;
-        };
-        let mut behind = Vec::new();
-        for (c, last) in sc.subs.iter_mut() {
-            if event.seq <= *last {
-                continue;
-            }
-            *last = event.seq;
-            let msg = Message::Event {
-                scope: scope.to_string(),
-                event: event.clone(),
-            };
-            if st
-                .conns
-                .get(c)
-                .is_none_or(|conn| conn.tx.try_send(msg).is_err())
-            {
-                behind.push(*c);
-            }
-        }
-        for c in behind {
-            sc.subs.remove(&c);
-            kill(&st.conns, c);
-        }
-    }
-
-    fn committed(&self, st: &mut State, scope: &str, cursor: u64) {
-        let Some(sc) = st.scopes.get(scope) else {
-            return;
-        };
-        let live: Vec<(u64, Vec<Action>)> = st
-            .conns
-            .keys()
-            .filter(|c| sc.has(**c))
-            .map(|c| {
-                let mut actions = Vec::new();
-                if sc.watch.contains(c) {
-                    actions.push(Action::Pull);
-                }
-                if sc.subs.contains_key(c) {
-                    actions.push(Action::Subscribe);
-                }
-                if sc.readers.contains_key(c) {
-                    actions.push(Action::Join);
-                }
-                (*c, actions)
-            })
-            .collect();
-        for (c, actions) in live {
-            let user = st.conns[&c].user.clone();
-            if actions
-                .into_iter()
-                .all(|a| self.allowed(&mut st.records, &user, scope, a))
-            {
-                continue;
-            }
-            if let Some(sc) = st.scopes.get_mut(scope) {
-                sc.end(c, &user);
-            }
-            let revoked = Message::Revoked {
-                scope: scope.to_string(),
-            };
-            if st.conns[&c].tx.try_send(revoked).is_err() {
-                kill(&st.conns, c);
-            }
-        }
-        let Some(sc) = st.scopes.get(scope) else {
-            return;
-        };
-        for c in &sc.watch {
-            if let Some(conn) = st.conns.get(c) {
-                let _ = conn.tx.try_send(Message::Hint {
-                    scope: scope.to_string(),
-                    cursor,
-                });
-            }
-        }
     }
 }
