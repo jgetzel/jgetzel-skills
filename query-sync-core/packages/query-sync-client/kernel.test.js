@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { load } from "./index.js";
+import { includeAcked, load } from "./index.js";
 
 const k = await load(await readFile(new URL("./query_sync.wasm", import.meta.url)));
 
@@ -58,4 +58,37 @@ test("empty lists and large inputs round-trip", () => {
   assert.deepEqual(k.receive([], [], []), { pending: [], applied: [] });
   const big = Array.from({ length: 5000 }, (_, i) => i);
   assert.deepEqual(k.receive(big, big, []).applied, big);
+});
+
+test("a stream reader applies the next sequence, ignores a seen one, reports a gap", () => {
+  const reader = new k.StreamReader();
+  assert.equal(reader.offer(1n), "apply");
+  assert.equal(reader.offer(2n), "apply");
+  assert.equal(reader.offer(2n), "ignore");
+  assert.equal(reader.offer(1n), "ignore");
+  assert.equal(reader.offer(4n), "gap");
+  assert.equal(reader.last, 2n);
+});
+
+test("loading a snapshot moves the reader to its sequence", () => {
+  const reader = new k.StreamReader();
+  reader.load(10n);
+  assert.equal(reader.offer(10n), "ignore");
+  assert.equal(reader.offer(12n), "gap");
+  assert.equal(reader.offer(11n), "apply");
+  assert.equal(reader.last, 11n);
+});
+
+test("a stream reader holds sequences beyond 2^53", () => {
+  const reader = new k.StreamReader();
+  reader.load(2n ** 60n);
+  assert.equal(reader.offer(2n ** 60n + 1n), "apply");
+  assert.equal(reader.last, 2n ** 60n + 1n);
+});
+
+test("after a pull every kept answer includes the writes the pull acked", () => {
+  const answers = includeAcked([[1], [7, 2], []], [7, 3]);
+  assert.deepEqual(answers, [[1, 7, 3], [7, 2, 3], [7, 3]]);
+  assert.deepEqual(k.lays(answers[2], [7, 3], []), []);
+  assert.deepEqual(k.lays([], [7, 3], []), [7, 3]);
 });

@@ -3,6 +3,16 @@ export interface Pend {
   sent: boolean;
 }
 
+export type Offer = "apply" | "ignore" | "gap";
+
+export declare class StreamReader {
+  last: bigint;
+  offer(seq: bigint): Offer;
+  load(seq: bigint): void;
+}
+
+export function includeAcked(answers: number[][], acked: number[]): number[][];
+
 export interface Kernel {
   receive(done: number[], pending: number[], applied: number[]): { pending: number[]; applied: number[] };
   prune(applied: number[], incs: number[][]): { needed: number[]; keep: boolean[] };
@@ -12,6 +22,7 @@ export interface Kernel {
   lays(inc: number[], applied: number[], pending: Pend[]): number[];
   cursorOf(stored: number, had: number | null): number;
   newer(a: number | null, o: number | null): boolean;
+  StreamReader: typeof StreamReader;
 }
 
 export function load(
