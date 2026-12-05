@@ -280,6 +280,12 @@ fn the_model_and_the_store_agree_on_random_operations() {
                     store = Store::open(path).unwrap();
                 }
             }
+            let key = rng.pick(KEYS);
+            assert_eq!(
+                store.get(scope, key).unwrap(),
+                model.get(key),
+                "seed {seed} step {step}"
+            );
         }
     }
 }

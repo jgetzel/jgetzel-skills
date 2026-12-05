@@ -7,7 +7,6 @@ use query_sync_core::room::{Reader, Room};
 use query_sync_sqlite::{records::Store as Records, stream::Store as Streams};
 use serde_json::Value;
 use sha2::Sha256;
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -145,12 +144,6 @@ fn bytes(v: &Value) -> Vec<u8> {
 
 fn value(b: &[u8]) -> Value {
     serde_json::from_slice(b).unwrap_or(Value::Null)
-}
-
-fn get(records: &mut Records, scope: &str, key: &str) -> Option<Vec<u8>> {
-    let pull = records.pull(scope, 0, &[key.to_string()], &[]).ok()?;
-    let (_, answer) = pull.answers.into_iter().next()?;
-    answer.into_iter().find(|(k, _)| k == key).map(|(_, v)| v)
 }
 
 fn outcome(o: records::Outcome) -> Outcome {
@@ -335,10 +328,9 @@ impl Server {
         }
     }
 
-    fn allowed(&self, records: &mut Records, user: &str, scope: &str, action: Action) -> bool {
-        let records = RefCell::new(records);
+    fn allowed(&self, records: &Records, user: &str, scope: &str, action: Action) -> bool {
         (self.policy)(user, scope, action, &|k| {
-            get(&mut records.borrow_mut(), scope, k)
+            records.get(scope, k).ok().flatten()
         })
     }
 
@@ -389,7 +381,7 @@ impl Server {
                 queries,
                 pending,
             } => {
-                if !self.allowed(&mut st.records, user, &scope, Action::Pull) {
+                if !self.allowed(&st.records, user, &scope, Action::Pull) {
                     denied(scope, "not allowed".into())
                 } else {
                     match st.records.pull(&scope, since, &queries, &pending) {
@@ -410,7 +402,7 @@ impl Server {
                 }
             }
             Request::Watch { scope } => {
-                if !self.allowed(&mut st.records, user, &scope, Action::Pull) {
+                if !self.allowed(&st.records, user, &scope, Action::Pull) {
                     denied(scope, "not allowed".into())
                 } else {
                     st.scopes
@@ -422,7 +414,7 @@ impl Server {
                 }
             }
             Request::Append { scope, op, payload } => {
-                if !self.allowed(&mut st.records, user, &scope, Action::Append) {
+                if !self.allowed(&st.records, user, &scope, Action::Append) {
                     denied(scope, "not allowed".into())
                 } else {
                     match st.streams.append(&scope, &op, &bytes(&payload), now) {
@@ -440,7 +432,7 @@ impl Server {
                 }
             }
             Request::Subscribe { scope, after } => {
-                if !self.allowed(&mut st.records, user, &scope, Action::Subscribe) {
+                if !self.allowed(&st.records, user, &scope, Action::Subscribe) {
                     denied(scope, "not allowed".into())
                 } else {
                     match st.streams.read(&scope, after) {
@@ -478,7 +470,7 @@ impl Server {
                 }
             }
             Request::Join { scope, value } => {
-                if !self.allowed(&mut st.records, user, &scope, Action::Join) {
+                if !self.allowed(&st.records, user, &scope, Action::Join) {
                     denied(scope, "not allowed".into())
                 } else {
                     let sc = st.scopes.entry(scope.clone()).or_insert_with(Scope::new);
@@ -560,7 +552,7 @@ impl Server {
             let user = st.conns[&c].user.clone();
             if actions
                 .into_iter()
-                .all(|a| self.allowed(&mut st.records, &user, scope, a))
+                .all(|a| self.allowed(&st.records, &user, scope, a))
             {
                 continue;
             }
