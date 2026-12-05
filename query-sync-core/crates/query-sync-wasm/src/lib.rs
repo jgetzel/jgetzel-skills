@@ -121,22 +121,11 @@ pub extern "C" fn newer(a_set: i32, a: i32, o_set: i32, o: i32) -> i32 {
     q::newer((a_set != 0).then_some(a), (o_set != 0).then_some(o)) as i32
 }
 
-fn offered(last: u64, seq: u64) -> (Offer, u64) {
-    let mut reader = Reader { last };
-    let offer = reader.offer(seq);
-    (offer, reader.last)
-}
-
 #[no_mangle]
-pub extern "C" fn reader_offer_code(last: u64, seq: u64) -> u32 {
-    match offered(last, seq).0 {
+pub extern "C" fn reader_offer(last: u64, seq: u64) -> u32 {
+    match (Reader { last }).offer(seq) {
         Offer::Apply => 0,
         Offer::Ignore => 1,
         Offer::Gap => 2,
     }
-}
-
-#[no_mangle]
-pub extern "C" fn reader_offer_last(last: u64, seq: u64) -> u64 {
-    offered(last, seq).1
 }

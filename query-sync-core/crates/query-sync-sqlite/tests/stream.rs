@@ -4,9 +4,9 @@ use std::collections::HashMap;
 
 use common::{Rng, TempDb};
 use query_sync_core::stream::{Catchup, Event, Log, Offer, Reader};
-use query_sync_sqlite::stream::{Bytes, Store};
+use query_sync_sqlite::stream::Store;
 
-fn fold(prev: Option<Bytes>, events: &[Event<Bytes>]) -> Bytes {
+fn fold(prev: Option<Vec<u8>>, events: &[Event<Vec<u8>>]) -> Vec<u8> {
     let mut s = prev.unwrap_or_default();
     for e in events {
         s.extend_from_slice(&e.payload);
@@ -14,7 +14,7 @@ fn fold(prev: Option<Bytes>, events: &[Event<Bytes>]) -> Bytes {
     s
 }
 
-fn apply(reader: &mut Reader, state: &mut Bytes, c: Catchup<Bytes, Bytes>) {
+fn apply(reader: &mut Reader, state: &mut Vec<u8>, c: Catchup<Vec<u8>, Vec<u8>>) {
     if let Some(s) = c.snapshot {
         reader.load(s.seq);
         *state = s.state;
@@ -26,7 +26,7 @@ fn apply(reader: &mut Reader, state: &mut Bytes, c: Catchup<Bytes, Bytes>) {
     }
 }
 
-fn payloads(c: &Catchup<Bytes, Bytes>) -> Vec<Bytes> {
+fn payloads(c: &Catchup<Vec<u8>, Vec<u8>>) -> Vec<Vec<u8>> {
     c.events.iter().map(|e| e.payload.clone()).collect()
 }
 
@@ -110,7 +110,7 @@ fn snapshot_plus_tail_yields_the_same_state_as_replay() {
     let mut s = Store::open(db.path()).unwrap();
     for round in 0..50 {
         let scope = round.to_string();
-        let mut all: Vec<Bytes> = Vec::new();
+        let mut all: Vec<Vec<u8>> = Vec::new();
         for i in 0..rng.below(20) {
             let p = vec![rng.next() as u8];
             s.append(&scope, &i.to_string(), &p, 0).unwrap();
@@ -152,7 +152,7 @@ fn reconnect_misses_nothing() {
     let mut s = Store::open(db.path()).unwrap();
     for round in 0..200 {
         let scope = round.to_string();
-        let mut all: Bytes = Vec::new();
+        let mut all: Vec<u8> = Vec::new();
         let away = rng.below(10);
         for i in 0..away {
             all.push(i as u8);
@@ -161,7 +161,7 @@ fn reconnect_misses_nothing() {
         let mut reader = Reader { last: away };
         let mut state = all.clone();
         let total = away + 1 + rng.below(20);
-        let mut live: Vec<Event<Bytes>> = Vec::new();
+        let mut live: Vec<Event<Vec<u8>>> = Vec::new();
         let mut pending = Some(s.read(&scope, reader.last).unwrap());
         let mut n = away;
         while n < total || !live.is_empty() || pending.is_some() {
@@ -209,7 +209,7 @@ fn store_matches_model_under_random_operations() {
     let path = db.path();
     let mut rng = Rng(2026);
     let mut store = Store::open(path).unwrap();
-    let mut models: HashMap<String, Log<Bytes, Bytes>> = HashMap::new();
+    let mut models: HashMap<String, Log<Vec<u8>, Vec<u8>>> = HashMap::new();
     let mut now = 0;
     for _ in 0..3_000 {
         let scope = format!("s{}", rng.below(3));

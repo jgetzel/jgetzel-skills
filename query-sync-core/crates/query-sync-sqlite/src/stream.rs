@@ -3,7 +3,7 @@ use std::path::Path;
 use query_sync_core::stream::{Catchup, Event, Snapshot};
 use rusqlite::{params, Connection, OptionalExtension, Result, TransactionBehavior};
 
-pub type Bytes = Vec<u8>;
+use crate::sql;
 
 pub struct Store {
     conn: Connection,
@@ -51,7 +51,7 @@ impl Store {
         Ok(seq)
     }
 
-    pub fn read(&self, scope: &str, after: u64) -> Result<Catchup<Bytes, Bytes>> {
+    pub fn read(&self, scope: &str, after: u64) -> Result<Catchup<Vec<u8>, Vec<u8>>> {
         let tx = self.conn.unchecked_transaction()?;
         let snapshot = tx
             .query_row(
@@ -75,12 +75,12 @@ impl Store {
         scope: &str,
         upto: u64,
         forget_before_ms: u64,
-        fold: impl FnOnce(Option<Bytes>, &[Event<Bytes>]) -> Bytes,
+        fold: impl FnOnce(Option<Vec<u8>>, &[Event<Vec<u8>>]) -> Vec<u8>,
     ) -> Result<()> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let row: Option<(u64, u64, Option<Bytes>)> = tx
+        let row: Option<(u64, u64, Option<Vec<u8>>)> = tx
             .query_row(
                 "SELECT head, snap_seq, snap FROM stream_scopes WHERE scope = ?1",
                 params![scope],
@@ -116,7 +116,7 @@ fn events_between(
     scope: &str,
     after: u64,
     upto: u64,
-) -> Result<Vec<Event<Bytes>>> {
+) -> Result<Vec<Event<Vec<u8>>>> {
     let mut stmt = conn.prepare_cached(
         "SELECT seq, op, payload FROM stream_events
          WHERE scope = ?1 AND seq > ?2 AND seq <= ?3 ORDER BY seq",
@@ -129,8 +129,4 @@ fn events_between(
         })
     })?;
     rows.collect()
-}
-
-fn sql(n: u64) -> i64 {
-    n.min(i64::MAX as u64) as i64
 }
