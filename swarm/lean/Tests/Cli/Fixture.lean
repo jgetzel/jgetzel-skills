@@ -16,7 +16,7 @@ Running things (`R`: stdout, stderr, code):
 Db: `t.q sql ps` (`t.q_` for its effect) rows as JSON objects keyed by column name (NULL is absent: alias count(*) etc.), `t.q1` the first row
 (null when none), `t.agent name cols` joins then sets columns.
 Files and conflicts: `t.write who path text`, `t.tick` (watchd --once), `t.notices who`, `t.land path text`.
-Fakes: `t.fakes` puts fake hc, gh and launch script in place; `t.setHc terminals` (none: hc ls fails), `t.setGh sub out`
+Fakes: `t.fakes` puts fake hc, gh, ps (a fixed table: only init) and launch script in place; `t.setHc terminals` (none: hc ls fails), `t.setGh sub out`
 (none: gh <sub> fails), `t.calls name` logged argv lines, `t.launched` {argv, task: [[owner, state]...]} per launch,
 `t.liveHc addrs` an hc whose ls shows these live, `t.fake name body` any executable in t.fakebin.
 Asserts (msg optional): `eq got want` deep (as JSON), `has s sub` / `hasnt s sub` plain substring (or list member).
@@ -314,12 +314,15 @@ def fake (t : T) (name body : String) : IO String := do
   put (fb ++ "/" ++ name) body "755"
   return fb ++ "/" ++ name
 
-/-- Fake hc, gh and launch script: hc ls answers from setHc (absent: hc fails); gh answers from setGh by subcommand
-(absent: fails); the launch script logs its argv and the task rows it saw. Every call is logged to <name>.log. -/
+/-- Fake hc, gh, ps and launch script: ps lists only init; hc ls answers from setHc (absent: hc fails); gh answers from setGh by subcommand
+(absent: fails); the launch script logs its argv and the task rows it saw. Every hc, gh and launch call is logged to <name>.log. -/
 def fakes (t : T) : IO Unit := do
   let D := shquote t.d
   discard <| t.fake "hc" s!"#!/bin/sh\necho \"$*\" >> {D}/hc.log\nif [ \"$1\" = ls ]; then\n  [ -f {D}/hc.json ] || exit 1\n  cat {D}/hc.json; echo\nelse echo '\{}'; fi\n"
   discard <| t.fake "gh" s!"#!/bin/sh\necho \"$*\" >> {D}/gh.log\n[ -f {D}/gh.\"$1\" ] || exit 1\ncat {D}/gh.\"$1\"\n"
+  -- a fixed process table (machine.procs), unless a test's own ps is in place
+  unless ← (t.d ++ "/fb/ps" : System.FilePath).pathExists do
+    discard <| t.fake "ps" "#!/bin/sh\necho '    1     0  9000 10-00:00:00 00:00:05 /sbin/init'\n"
   let l := t.d ++ "/launch"
   t.launchR.set (some l)
   put l s!"#!/bin/sh\nexec {shquote (← selfBin)} --fake-launch {D} \"$@\"\n" "755"
