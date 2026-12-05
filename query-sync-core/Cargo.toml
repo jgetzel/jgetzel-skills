@@ -3,7 +3,7 @@ name = "query-sync-core"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Pure write reconciliation and optimistic overlays for query sync"
+description = "Pure kernel and channel models for query sync"
 readme = "README.md"
 repository = "https://github.com/jgetzel/jgetzel-skills"
 
