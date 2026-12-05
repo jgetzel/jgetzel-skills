@@ -36,6 +36,17 @@ _Owned by the streams lane._
 
 _Owned by the rooms lane._
 
+`room::Room<V>`: one scope's ephemeral state, generic over the value a participant publishes. Strings are opaque ids.
+
+- **Keyed by participant; one live session each.** `join(participant, session, value, now)` supersedes any earlier session, so a reconnect needs no cleanup of the old one. After that, `update`, `heartbeat` and `leave` from the old session are rejected. Session ids must be unique per connection.
+- **Counter.** Starts at 0 on join; `update` needs a strictly greater counter. A counter is per session, so a new session may restart low.
+- **Join carries a value.** A participant is never visible without one, as the app's first position is known on connect.
+- **Timeout.** A participant expires when `now - last heard > timeout` (heard exactly a timeout ago is alive). Accepted updates and heartbeats count as heard; a rejected update does not, so a replaying stale session can't keep itself alive. The caller calls `expire(now)` on its tick.
+- **Readers.** `open()` returns the reader and the current snapshot atomically; there is no backlog. Per reader the room keeps `known` (participants its client was told about at its last drain) and `dirty` (participants changed or left since). Never a queue of values: a drain reads each dirty participant's latest value once. A leave is reported only to readers that knew the participant, so join-then-leave between drains is invisible.
+- **Memory bound.** `dirty` holds a participant only if it is currently in the room or was in `known`, so a reader that never drains holds at most its last-drain room size plus the current room size, however much churn happens.
+- **A reader sees its own changes**, like everyone's; filtering self or by distance is the caller's.
+- **Drain output** is sorted by participant so ticks are deterministic.
+
 ## Transport and authorization
 
 _Owned by the server lane._
