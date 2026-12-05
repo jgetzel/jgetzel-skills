@@ -78,10 +78,10 @@ def recAlive (rec : String) : m Bool := do
   | some p => Sys.pidAlive p
   | none => pure false
 
-/-- A swarm's communicator is present (sw-global §4): its live row bound to a terminal hc lists live. No space, label or
-folder enters it. -/
-def commsPresent (r : Option Agent) (terms : List Term) : Bool :=
-  r.any fun a => a.ended.isNone && (py a.hc).any fun h => terms.any fun x => x.address == some h && x.state == some "live"
+/-- A swarm's communicator is present (sw-global §4): its live row bound to a terminal hc lists live (`up`). No space,
+label or folder enters it. -/
+def commsPresent (r : Option Agent) (up : List String) : Bool :=
+  r.any fun a => a.ended.isNone && (py a.hc).any up.contains
 
 /-- What `ensureComms` reads: its knobs, the communicator's row, and what `Queue.staffing` reads. -/
 def ensureCommsReads (comms : String) : Txn Db := do
@@ -89,7 +89,7 @@ def ensureCommsReads (comms : String) : Txn Db := do
   Txn.slice (ps ++ [Sels.agent comms, Sels.metas ["comms_hc", "comms_backoff"]])
 
 /-- A swarm whose communicator joined from a Herdr terminal gets one launched and bound when its bound terminal is gone
-(not `commsPresent`) and the swarm has work it can start (`Queue.staffing` of its repos: a held task is none, board
+(not `commsPresent` on a list read after its row: `terms`, the tick's, may predate its binding) and the swarm has work it can start (`Queue.staffing` of its repos: a held task is none, board
 #67). A live
 binding is never moved: only `swarm join --takeover` moves one. Why it can't, for the board's auto-spawn line, or none
 (watchd.ensure_comms). `t` is the tick's. -/
@@ -100,9 +100,14 @@ def ensureComms (comms : String) (terms : Option (List Term)) (t : Int) : m (Opt
   let some sw ← env "SWARM" | return none
   let some terms := terms | return none
   -- a communicator whose row does not decode is there, unread: none is launched
-  if commsPresent (db.agent comms) terms || db.skips "agent" comms then return none
+  if commsPresent (db.agent comms) (liveAddrs terms) || db.skips "agent" comms then return none
   let mine ← Swarms.staffable sw  -- work of its repos (sw-global §2), as auto-spawn staffs it
   if !(Queue.staffing db).any (mine.contains ·.id) then return none
+  -- a live row bound to a terminal the tick's list lacks: judged on a list read now (none: hc fails, no launch)
+  let bound := (db.agent comms).bind fun a => if a.ended.isNone then py a.hc else none
+  if bound.isSome then
+    let some up ← relist bound.toList | return none
+    if commsPresent (db.agent comms) up then return none
   if let some bo := (db.getMeta "comms_backoff").bind (·.v) then
     if t < (parseInt bo).getD 0 then return some "no communicator can be launched (last launch failed)"
   let brief := s!"You are the communicator of swarm {sw} (your name: {comms}), started by watchd because the swarm had " ++
@@ -118,7 +123,7 @@ def ensureComms (comms : String) (terms : Option (List Term)) (t : Int) : m (Opt
   let addr := (splitlines (strip out)).getLastD ""
   -- a `join` while it launched bound the row to a live terminal: that binding stays
   let r ← Store.view [Sels.agent comms] (·.agent comms)
-  if commsPresent r ((← hcTerminals).getD []) then return none
+  if commsPresent r (((← hcTerminals).map liveAddrs).getD []) then return none
   Cmd.Agents.bindAgent comms (some cwd) (some addr) none false
   discard <| Proc.output ["hc", "label", addr, "swarm=" ++ sw] none []
   Store.run (Txn.update [Sels.metas ["comms_backoff"]] [] fun db =>
