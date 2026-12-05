@@ -222,10 +222,25 @@ with subagents.
   A background job of your own, a blocked task, a stay, an API-error turn or a `swarm compact` not yet run (for 5 minutes from the first stop it lets through) let the stop through. Two blocks per reason, then it lets go and tells comms.
 - **Ending.** `watchd` ends agents (kills the terminal, nothing else) once they are idle with no claim, lock or
   stay and their work is on their task's base. `swarm end <agent> [--force]` does it by hand with the same checks.
-  Worktrees are a separate sweep, per repo: watchd removes a worktree that `swarm spawn` made (a `workspace` row;
-  one made by hand is never touched) that is clean, has no live agent attached and no process in it, was untouched for 30 minutes and is on a ref some task base, `main` or
+  Worktrees are a separate sweep, per repo: watchd removes a worktree that `swarm spawn` made (a `workspace` row)
+  that is clean, has no live agent attached and no process in it, was untouched for 30 minutes and is on a ref some task base, `main` or
   `origin/*` already has, then deletes its branch (`git branch -d`, else `update-ref -d` guarded by the tip it checked; never a base, never `-D`;
-  `swarm watchd --dry-run`, run in a repo, lists what the sweep would remove there). When all tasks are done, tell
+  `swarm watchd --dry-run`, run in a repo, lists what the sweep would remove there). One made by hand or by a tool
+  is never touched by watchd, today or after the tasks below: `swarm worktrees prune [--dir <dir>] [--apply]` runs the same gate on
+  every worktree under `<dir>` (default `<main>/.worktrees`), whoever made it, a dry run without `--apply`. The scope
+  decided in [research/sw-sweep.md](research/sw-sweep.md), landing with the tasks named:
+  - Claude Code subagent worktrees (`<main>/.claude/worktrees/agent-*`) are swept too (#2522); its branch
+    `worktree-agent-<id>` is deleted only when landed.
+  - A git-locked worktree is kept and `prune` says "locked"; a Claude Code lock whose pid is dead is unlocked first
+    (#2519). A tool keeps a worktree it reuses with `git worktree add --lock` (or `git worktree lock`).
+  - "Landed" means merging the branch, and merging its last commit alone, would change nothing in the base
+    (`git merge-tree`): a squash landing stays landed after main edits the same files, and a revert committed after
+    it does not (#2520).
+  - An ended owner's clean, idle worktree is removed even when unlanded: its branch is kept, and a detached HEAD no ref
+    reaches gets `refs/archive/sweep/<name>-<sha12>` first, landed or not (#2523).
+  - Removing a worktree deletes its ignored files: keep anything you need in a commit or your scratchpad.
+  - `~/.cache/swarm-run` copies are freed on every machine once no worktree or live job uses them, or after 14 days
+    unused, retrying a failed removal (#2518). When all tasks are done, tell
   the user. A stayer idle 50 min is asked if it still stays; one that does not wake within 5 min, has no
   waiter, or ignores a message gets you an urgent or plain notice (`stay-hung`): unstick it with `swarm nudge <agent>`
   (one fixed line typed into its terminal), or end it. `swarm stay --end <agent>` (you or `human`) ends another
