@@ -504,3 +504,23 @@ async fn an_expired_or_forged_token_is_refused() {
     refused(&env.url, "garbage".into()).await;
     env.client("ann").await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_non_members_push_is_denied_and_not_remembered() {
+    let env = start("nonmember", "s", &[]).await;
+    let mut eve = env.client("eve").await;
+    assert!(matches!(
+        eve.ask(push("s", "w-eve", "doc/x", Some(json!(1)))).await,
+        Message::Denied { .. }
+    ));
+    let mut app = env.client(APP).await;
+    app.ask(push("s", "admit-eve", "members/eve", Some(json!(true))))
+        .await;
+    assert!(matches!(
+        eve.ask(push("s", "w-eve", "doc/x", Some(json!(1)))).await,
+        Message::Pushed {
+            outcome: Outcome::Applied { .. },
+            ..
+        }
+    ));
+}
