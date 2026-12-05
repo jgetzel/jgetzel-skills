@@ -32,8 +32,18 @@ def CD : Re.Pat := .lit "(?:^|[;&|(]\\s*)cd\\s+([^\\s;&|)]+)"
 /-- `swarm wait`: a background task that waits on the swarm, which does not keep an agent from stopping. -/
 def SWARM_WAIT : Re.Pat := .lit "swarm\\s+wait"
 
-/-- A command that takes from the inbox: `swarm read` or `swarm wait`. -/
-def SWARM_TAKE : Re.Pat := .lit "(?:^|[;&|(]\\s*)swarm\\s+(?:--swarm\\s+\\S+\\s+)?(?:read|wait)\\b"
+/-- A command that takes from the inbox: `swarm read` or `swarm wait` where the shell starts a command. That is the
+start of any line or after `; & | (` or a backtick, then any of the words that put the next word in command position
+(`{ ! then do else if elif while until time exec nohup`, `env` and `command` with their flags, `timeout` with its
+duration, `VAR=x` assignments), then `swarm` or a path ending in `/swarm`. Shell text is matched, not parsed, so
+this is best effort. Open: another shell (`sh -c '…'`, `bash -c`), `eval`, a script file, `xargs`, `sudo`, a `case`
+arm, an alias or function, `swarm` named by a variable (`$S read`) or quoted (`"swarm" read`). Refused although not
+run: a quoted string or heredoc with a line starting `swarm read`, or with `; ( |` or a backtick before it inside
+(a commit message that quotes `swarm read` in backticks, `rg "(swarm read|x)"`). -/
+def SWARM_TAKE : Re.Pat :=
+  .lit ("(?m)(?:^|[;&|(`])(?:\\s*(?:[{!]|then|do|else|if|elif|while|until|time|exec|nohup|(?:env|command)(?:\\s+-\\S+)*|" ++
+    "timeout(?:\\s+-\\S+)*\\s+\\S+|[A-Za-z_]\\w*=(?:\"[^\"]*\"|'[^']*'|\\S*))(?=\\s))*\\s*(?:[^\\s;&|()`'\"]*/)?" ++
+    "swarm\\s+(?:--swarm(?:=|\\s+)\\S+\\s+)?(?:read|wait)\\b")
 
 /-- `swarm hook -h`. -/
 def helpHook : String :=

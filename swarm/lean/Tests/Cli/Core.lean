@@ -340,6 +340,18 @@ def test_subagent_leaves_messages_unread (t : T) : IO Unit := do
   -- only the command itself: a post that mentions it passes
   eq ((← t.hook "b" "pre-tool" (json% {"tool_name": "Bash", "tool_input": {"command": "swarm post a \"run swarm read\""}, "agent_id": "a1dfd5d3"})).f "permissionDecision") Json.null
   eq ((← t.hook "b" "pre-tool" (json% {"tool_name": "Bash", "tool_input": {"command": "cd x && swarm wait --timeout 5"}, "agent_id": "a1dfd5d3"})).f "permissionDecision") "deny"
+  -- #2399: every way the shell starts a command, `swarm` by name or by path
+  let sub (cmd : String) : IO Json := do
+    return (← t.hook "b" "pre-tool" (json% {"tool_name": "Bash", "tool_input": {"command": $cmd}, "agent_id": "a1dfd5d3"})).f "permissionDecision"
+  for c in ["a; swarm read", "$(swarm read)", "swarm --swarm x read", "echo x\nswarm read", "  swarm read",
+      "/abs/path/swarm read", "env X=1 swarm read", "X=1 swarm read", "`swarm read`", "if true; then swarm read; fi",
+      "{ swarm read; }", "! swarm read", "command swarm read", "echo x\nswarm wait", "  swarm wait", "/abs/path/swarm wait",
+      "env X=1 swarm wait", "X=1 swarm wait", "`swarm wait`", "if true; then swarm wait; fi", "{ swarm wait; }",
+      "! swarm wait", "command swarm wait"] do
+    eq (← sub c) "deny" c
+  -- a mention passes, and another shell is open (SWARM_TAKE's doc)
+  for c in ["echo \"swarm read\"", "swarm post a 'swarm read'", "sh -c 'swarm read'"] do
+    eq (← sub c) Json.null c
   has ((← t.hook "b" "post-tool" (json% {"tool_name": "Read", "tool_input": {}})).f "additionalContext") "look at Y"
 
 -- board #136: the hook records context (watchd's compaction pass reads it) and adds no note; claims stop at the nudge
