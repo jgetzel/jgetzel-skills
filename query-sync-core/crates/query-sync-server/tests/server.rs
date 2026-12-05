@@ -113,6 +113,14 @@ impl Client {
         }
     }
 
+    async fn left_soon(&mut self, user: &str) {
+        let left =
+            self.until(|m| matches!(m, Message::Room { left, .. } if left == &[user.to_string()]));
+        tokio::time::timeout(Duration::from_secs(2), left)
+            .await
+            .expect("a leave well before the room timeout");
+    }
+
     async fn ask(&mut self, r: Request) -> Message {
         self.send(r).await;
         self.until(is_reply).await
@@ -381,8 +389,7 @@ async fn revocation_ends_live_subscriptions_and_the_room_session_and_refuses_cat
     bob.send(watch("s")).await;
     assert!(matches!(bob.next().await, Message::Denied { .. }));
 
-    ann.until(|m| matches!(m, Message::Room { left, .. } if left == &["bob".to_string()]))
-        .await;
+    ann.left_soon("bob").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -457,8 +464,7 @@ async fn a_disconnect_is_seen_by_the_others_as_a_leave() {
     )
     .await;
     drop(bob);
-    ann.until(|m| matches!(m, Message::Room { left, .. } if left == &["bob".to_string()]))
-        .await;
+    ann.left_soon("bob").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
