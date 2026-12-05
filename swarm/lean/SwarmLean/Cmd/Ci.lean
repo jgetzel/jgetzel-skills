@@ -1,6 +1,7 @@
 import SwarmLean.Cmd
 import SwarmLean.Cmd.OpsHelp
 import SwarmLean.Lib.Ci
+import SwarmLean.Lib.Workspaces
 import SwarmLean.Sys
 import SwarmLean.Db.Sels
 
@@ -29,7 +30,7 @@ def spec : Spec :=
   .mk "ci" helpCi [{ name := "sha", minArgs := 0, default := some "HEAD" }]
     [flag "--wait", opt "--timeout" (some "3600") (some int), opt "--poll" (some "10") (some num)] [] [] none
 
-variable {m : Type → Type} [Monad m] [MonadExceptOf Exit m] [Store m] [Clock m] [Env m] [Proc m] [Git m] [Sys m]
+variable {m : Type → Type} [Monad m] [MonadExceptOf Exit m] [Store m] [Clock m] [Env m] [Proc m] [Git m] [Sys m] [Scoped m]
 
 /-- `swarm ci …`. Exit 0 green, 1 red, 2 pending, 124 timed out waiting. -/
 def ci (a : Parsed) : m UInt32 := do
@@ -42,8 +43,10 @@ def ci (a : Parsed) : m UInt32 := do
   let mut fetched : Int := 0
   let mut warned := false
   let mut res : String × Option _root_.SwarmLean.Ci := ("pending", none)
+  -- watchd's per-repo loop: its CI rows and its `ci_polled` at meta scope `repo:<main worktree>`
+  let here : Scope := { swarm := "", repo := (← Workspaces.main (some cwd)).getD "", every := true }
   repeat
-    let db ← Store.view [Sels.all .ci, Sels.metas ["ci_polled"]] id
+    let db ← Scoped.within here (Store.view [Sels.all .ci, Sels.metas ["ci_polled"]] id)
     let now ← Clock.now
     let polled := (db.getMeta "ci_polled").map fun r => (r.v.bind parseInt).getD 0
     if (polled.all (now - · > 300)) && !warned then
