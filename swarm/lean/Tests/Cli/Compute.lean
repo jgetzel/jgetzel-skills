@@ -161,6 +161,99 @@ def test_run_waits_and_runs_when_a_claim_is_dropped (t : T) : IO Unit := do
   eq (decide ((en.f "wait_s").i ≥ 1)) true
   eq (← claimsHere t) 0
 
+/-- The tickets in the ledger here. -/
+def ticketsHere (t : T) : IO Nat := do
+  let r ← scr t (state t) ["ls"]
+  return ((splitlines r.stdout).filter (·.startsWith "q ")).length
+
+/-- A `swarm run` in the background that reads its machines again every second, once it waits. -/
+def bgWaiting (t : T) : IO Unit := do
+  discard <| bg t "b" ["--", "echo ran"] none [("SWARM_COMPUTE_REREAD_S", some "1"), ("SWARM_COMPUTE_POLL_MS", some "200")]
+  until_ (return (← slurp (t.d ++ "/e")).any (subIn · "waiting for room"))
+
+/-- Waits for the background run to end on laptop, and checks nothing of it is left here. -/
+def ranOnLaptop (t : T) : IO Unit := do
+  -- the fake hc writes rc too: the job's end line is the sign
+  until_ (do return (subIn ((← slurp (t.d ++ "/o")).getD "") "on laptop"))
+  has ((← slurp (t.d ++ "/o")).getD "") "ran"
+  eq (← claimsHere t) 1  -- the filler only
+  eq (← ticketsHere t) 0
+
+-- board #2453: a machine that connects during the wait is tried from then on
+def test_run_a_machine_that_connects_while_waiting_gets_the_job (t : T) : IO Unit := do
+  discard <| fakeRemote t "disconnected"
+  mkdir (t.wt ++ "/.claude")
+  put (t.wt ++ "/.claude/swarm.json") (json% {"run": {"machines": ["laptop"]}}).compress
+  fill t "8"
+  bgWaiting t
+  IO.sleep 1500
+  eq (← slurp (t.d ++ "/rc")) (none : Option String)
+  hasnt ((← slurp (t.d ++ "/e")).getD "") "laptop"
+  put (t.d ++ "/machines.json") (json% {"machines": [{"name": "laptop", "state": "connected", "target": "u@laptop"}]}).compress
+  ranOnLaptop t
+  has ((← slurp (t.d ++ "/e")).getD "") "laptop joined: waiting on here, laptop"
+
+-- board #2453: a machine added to run.machines during the wait is tried from then on
+def test_run_a_machine_added_to_run_machines_while_waiting_gets_the_job (t : T) : IO Unit := do
+  discard <| fakeRemote t
+  fill t "8"
+  bgWaiting t
+  IO.sleep 1500
+  eq (← slurp (t.d ++ "/rc")) (none : Option String)
+  mkdir (t.wt ++ "/.claude")
+  put (t.wt ++ "/.claude/swarm.json") (json% {"run": {"machines": ["laptop"]}}).compress
+  ranOnLaptop t
+
+-- board #2453: a machine that disconnects during the wait leaves (its ticket dropped) and keeps the job waiting, as a
+-- machine that does not answer does; it joins again when it connects
+def test_run_a_machine_that_disconnects_while_waiting_leaves (t : T) : IO Unit := do
+  let home ← fakeRemote t
+  mkdir (t.wt ++ "/.claude")
+  put (t.wt ++ "/.claude/swarm.json") (json% {"run": {"machines": ["laptop"]}}).compress
+  fill t "8"
+  discard <| scr t (home ++ "/.local/state") ["try", "hog", "8", "1024", "-", "t", "w", "cmd"]
+  bgWaiting t
+  until_ (do return (← scr t (home ++ "/.local/state") ["ls"]).stdout.splitOn "\nq " |>.length |> (· > 1))
+  discard <| t.sw "b" ["compute", "off", "here"]
+  put (t.d ++ "/machines.json") (json% {"machines": [{"name": "laptop", "state": "disconnected", "target": "u@laptop"}]}).compress
+  until_ (return (← slurp (t.d ++ "/e")).any (subIn · "laptop left (disconnected): waiting on here"))
+  IO.sleep 1500
+  hasnt ((← slurp (t.d ++ "/e")).getD "") "nothing can run"
+  eq (← slurp (t.d ++ "/o")).isSome true
+  eq ((← slurp (t.d ++ "/o")).getD "") ""
+  eq ((splitlines (← scr t (home ++ "/.local/state") ["ls"]).stdout).filter (·.startsWith "q ")).length 0
+  discard <| scr t (home ++ "/.local/state") ["drop", "hog"]
+  put (t.d ++ "/machines.json") (json% {"machines": [{"name": "laptop", "state": "connected", "target": "u@laptop"}]}).compress
+  ranOnLaptop t
+
+-- board #2453: a machine that joined during the wait has its ticket dropped when the job places elsewhere
+def test_run_a_machine_that_joined_is_released_when_the_job_places_elsewhere (t : T) : IO Unit := do
+  let home ← fakeRemote t "disconnected"
+  mkdir (t.wt ++ "/.claude")
+  put (t.wt ++ "/.claude/swarm.json") (json% {"run": {"machines": ["laptop"]}}).compress
+  fill t "8"
+  discard <| scr t (home ++ "/.local/state") ["try", "hog", "8", "1024", "-", "t", "w", "cmd"]
+  bgWaiting t
+  put (t.d ++ "/machines.json") (json% {"machines": [{"name": "laptop", "state": "connected", "target": "u@laptop"}]}).compress
+  until_ (return (← slurp (t.d ++ "/e")).any (subIn · "laptop joined"))
+  until_ (do return (← scr t (home ++ "/.local/state") ["ls"]).stdout.splitOn "\nq " |>.length |> (· > 1))
+  discard <| scr t (state t) ["drop", "hog"]
+  until_ (do return (subIn ((← slurp (t.d ++ "/o")).getD "") "on this machine"))
+  eq ((splitlines (← scr t (home ++ "/.local/state") ["ls"]).stdout).filter (·.startsWith "q ")).length 0
+
+-- a machine connected at the start and off, then turned on, gets the job (each try reads the ledger)
+def test_run_a_machine_turned_on_while_waiting_gets_the_job (t : T) : IO Unit := do
+  discard <| fakeRemote t
+  mkdir (t.wt ++ "/.claude")
+  put (t.wt ++ "/.claude/swarm.json") (json% {"run": {"machines": ["laptop"]}}).compress
+  fill t "8"
+  discard <| t.sw "b" ["compute", "off", "laptop"]
+  bgWaiting t
+  IO.sleep 1500
+  eq (← slurp (t.d ++ "/rc")) (none : Option String)
+  discard <| t.sw "b" ["compute", "on", "laptop"]
+  ranOnLaptop t
+
 -- board #2415: a build replaces the binary while a detached run waits; its background run starts from the new file
 def test_run_detach_after_the_binary_is_replaced (t : T) : IO Unit := do
   t.agent "b"
@@ -437,6 +530,11 @@ def tests : List Case := [
   ("test_run_equal_idle_places_here", test_run_equal_idle_places_here),
   ("test_run_a_machine_gone_is_retried", test_run_a_machine_gone_is_retried),
   ("test_run_waits_and_runs_when_a_claim_is_dropped", test_run_waits_and_runs_when_a_claim_is_dropped),
+  ("test_run_a_machine_that_connects_while_waiting_gets_the_job", test_run_a_machine_that_connects_while_waiting_gets_the_job),
+  ("test_run_a_machine_added_to_run_machines_while_waiting_gets_the_job", test_run_a_machine_added_to_run_machines_while_waiting_gets_the_job),
+  ("test_run_a_machine_turned_on_while_waiting_gets_the_job", test_run_a_machine_turned_on_while_waiting_gets_the_job),
+  ("test_run_a_machine_that_disconnects_while_waiting_leaves", test_run_a_machine_that_disconnects_while_waiting_leaves),
+  ("test_run_a_machine_that_joined_is_released_when_the_job_places_elsewhere", test_run_a_machine_that_joined_is_released_when_the_job_places_elsewhere),
   ("test_run_nothing_can_fit_is_255", test_run_nothing_can_fit_is_255),
   ("test_run_claim_is_gone_after_a_killed_job", test_run_claim_is_gone_after_a_killed_job),
   ("test_run_detach_returns_before_the_job_ends_and_posts_the_end_line", test_run_detach_returns_before_the_job_ends_and_posts_the_end_line),
