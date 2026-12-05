@@ -1134,8 +1134,14 @@ def test_ci_reads_the_table (t : T) : IO Unit := do
   let c1 ← sha; commit; let c2 ← sha; commit; let c3 ← sha
   t.sw_ "a" ["join"]
   eq (count (← t.sw "a" ["ci", c1, "--wait", "--timeout", "2", "--poll", "1"] { ok := false }).stderr "nobody is polling") 1
-  t.q_ "insert into meta(k,v) values('ci_polled',?)" [.text (toString (← now))]
-  eq (← t.sw "a" ["ci", c1] { ok := false }).code 2  -- no run yet
+  t.q_ "insert into meta(scope,k,v) values('t','ci_polled',?)" [.text (toString (← now))]  -- a swarm's: watchd's are per repo
+  has (← t.sw "a" ["ci", c1] { ok := false }).stderr "nobody is polling"
+  t.q_ "delete from meta where k='ci_polled'"
+  t.q_ "insert into meta(scope,k,v) values(?,'ci_polled',?)" [.text ("repo:" ++ t.repo), .text (toString (← now))]
+  let r ← t.sw "a" ["ci", c1] { ok := false }
+  eq r.code 2  -- no run yet
+  eq (count r.stderr "nobody is polling") 0
+  eq (count (← t.sw "b" ["ci", c1] { ok := false }).stderr "nobody is polling") 0  -- from the linked worktree too
   t.q_ "insert into ci(id,sha,status,conclusion,url,created) values(1,?,'completed','cancelled','u','2026-11-08T10:00:00Z')" [.text c2]  -- replaced by the next push
   t.q_ "insert into ci(id,sha,status,conclusion,url,created) values(2,?,'in_progress',null,'u','2026-11-08T10:01:00Z')" [.text c3]
   eq (← t.sw "a" ["ci", c1] { ok := false }).code 2  -- c3's run includes c1, still running
