@@ -124,6 +124,23 @@ def test_watchd_launches_when_the_bound_terminal_is_gone (t : T) : IO Unit := do
   has ((← slurp (t.d ++ "/launch.space")).getD "") "c"
   eq ((← t.q1 "select hc from agent where name='c' and ended is null").f "hc") "t9"
 
+-- board #2512: the tick's hc ls lacks the communicator's terminal, bound as it returned (a join --takeover); a list read
+-- after the row holds it: no communicator is launched
+def test_watchd_launches_no_communicator_bound_after_the_tick_list (t : T) : IO Unit := do
+  setup t [json% {"address": "t1"}]
+  t.q_ "update swarm set comms='c' where name='t'"
+  eq (← join t "c" "t1").code 0
+  t.agent "a" [("status", "working")]
+  t.q_ "insert into task(title,state) values('x','ready')"
+  let D := shquote t.d
+  let bind := shquote "update agent set hc='t2' where name='c'"
+  let later := shquote (Json.mkObj [("terminals", json% [{"address": "t2", "state": "live"}])]).compress
+  discard <| t.fake "hc" s!"#!/bin/sh\nD={D}\ncase \"$1\" in\n  ls) cat $D/hc.json; echo\n    if [ ! -f $D/bound ]; then touch $D/bound; {shquote (← selfBin)} --sql {shquote t.db} {bind}; echo {later} > $D/hc.json; fi ;;\n  get) cat $D/label.$2.json 2>/dev/null || echo '\{}' ;;\n  label) shift; a=$1; shift; echo \"$a $*\" >> $D/labels.log ;;\n  *) echo '\{}' ;;\nesac\n"
+  tick t
+  eq (← slurp (t.d ++ "/launch.space")) Json.null
+  eq (← t.q "select 1 from event where kind='comms-launch'").size 0
+  eq ((← t.q1 "select hc from agent where name='c' and ended is null").f "hc") "t2"
+
 -- board #67: only work this swarm can start counts: a held task, or live agents with nothing open, launch none
 def test_watchd_launches_no_communicator_without_startable_work (t : T) : IO Unit := do
   setup t [json% {"address": "t3"}]
@@ -181,6 +198,7 @@ def tests : List Case := [
   ("test_watchd_leaves_a_good_communicator", test_watchd_leaves_a_good_communicator),
   ("test_watchd_never_moves_a_live_communicator", test_watchd_never_moves_a_live_communicator),
   ("test_watchd_launches_when_the_bound_terminal_is_gone", test_watchd_launches_when_the_bound_terminal_is_gone),
+  ("test_watchd_launches_no_communicator_bound_after_the_tick_list", test_watchd_launches_no_communicator_bound_after_the_tick_list),
   ("test_watchd_launches_no_communicator_without_startable_work", test_watchd_launches_no_communicator_without_startable_work),
   ("test_watchd_launches_only_the_communicator_whose_swarm_has_work", test_watchd_launches_only_the_communicator_whose_swarm_has_work),
   ("test_watchd_holds_autospawn_when_comms_cant_launch", test_watchd_holds_autospawn_when_comms_cant_launch)]

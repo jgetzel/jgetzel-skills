@@ -202,13 +202,16 @@ def claimSels (r : Task) : List Sel :=
     | none => []
 
 /-- Reap's step on lapsed claim `r` (read before), on the rows read now: its owner keeps it for its work or lives
-(`keeps`, `lives`; `bg` the agents running a background job, `live` hc's live terminals): told (`leaseLate`, `hhmm` the
-lease's end); else reopened (`reapTask`), and a hung owner's reopen told to the communicator. True when it reopened it. -/
+(`keeps`, `lives`; `bg` the agents running a background job, `live` hc's live terminals on a list read after the owner
+row that showed it bound to `seen`): told (`leaseLate`, `hhmm` the lease's end); else reopened (`reapTask`), and a hung
+owner's reopen told to the communicator. An owner bound elsewhere now than `seen` is judged as if hc can't tell (`live`
+may predate its terminal). True when it reopened it. -/
 def reapClaim (r : Task) (t : Int) (hhmm : String) (comms : Option String) (bg : List String)
-    (live : Option (List String)) (db : Db) : Db × Bool :=
+    (live : Option (List String)) (seen : Option String) (db : Db) : Db × Bool :=
   -- an owner whose row does not decode is there, unread: its claim is kept
   if r.owner.any (db.skips "agent") then (db, false) else
   let o := r.owner.bind db.agent
+  let live := if o.bind (py ·.hc) == seen then live else none
   let comp := o.any fun a => Compact.compacting db.events a.name (a.last_active.getD 0) t
   let hung := o.any (hungNow db.events)
   if keeps o (o.any fun a => bg.contains a.name) comp live || lives o hung live then
@@ -230,9 +233,10 @@ def lockSel (l : Lock) : Sel :=
 /-- Reopens expired task leases whose owner neither keeps them for its work nor lives (`reapClaim`): a kept one is told
 to its owner, then maybe the communicator (`leaseLate`); a hung owner's reopened one is told to the communicator. A
 claim of an agent of another swarm (`foreign`) is left to that swarm's reap. Drops expired locks of `repo`, ends the
-agents whose bound terminal hc no longer lists (on a list read after the rows: `live` is read before them, and a
-spawn may bind a new terminal in between) and asks for the kill of the terminal of an ended row hc still lists
-(`live`: none skips both) (watchd.reap). One read of the scope, then one transaction per task, lock and agent, each
+agents whose bound terminal hc no longer lists and asks for the kill of the terminal of an ended row hc still lists
+(`live`: none skips both) (watchd.reap). `live` is read before the rows, and a spawn may bind a new terminal in
+between: a live bound row whose terminal it lacks is judged on one list read after the rows (`relist`), both for its
+claims and for its end; with none (hc fails) no row is judged gone. One read of the scope, then one transaction per task, lock and agent, each
 deciding on the rows it reads; `t` stamps the writes. What it did, and the kills for `runActs`. -/
 def reap (live : Option (List String)) (t : Int) (comms : Option String) (foreign : List String := [])
     (repo : String := "") : m (List String × List Act) := do
@@ -243,15 +247,20 @@ def reap (live : Option (List String)) (t : Int) (comms : Option String) (foreig
   -- the process table only when an idle live owner may be waiting on a background job
   let idle := lapsed.any fun r => (r.owner.bind db.agent).any fun a => a.ended.isNone && a.status == some .idle
   let bg ← if idle then do pure ((Machine.bgAgents db.agents (← Machine.procs)).map (·.1)) else pure []
+  let up := live.getD []
+  let looks := if live.isNone then [] else
+    (Agents.live db).filterMap fun a => (py a.hc).bind fun h => if up.contains h then none else some (a.name, h)
+  let now ← relist looks
+  let claimLive := if looks.isEmpty then live else now
   let mut out := []
   for r in lapsed do
     let hm ← Clock.hhmm (r.lease_until.getD t)
-    if ← Store.run (Txn.update (claimSels r) [.msg] (reapClaim r t hm comms bg live)) then out := out ++ [s!"task #{d r.id}"]
+    let seen := (r.owner.bind db.agent).bind (py ·.hc)
+    if ← Store.run (Txn.update (claimSels r) [.msg] (reapClaim r t hm comms bg claimLive seen)) then
+      out := out ++ [s!"task #{d r.id}"]
   for l in db.locks.filter (·.lease_until.any (· < t)) do
     if ← Store.run (Txn.update [lockSel l] [] (reapLock l t t)) then out := out ++ [s!"lock {l.path}"]
-  let some up := live | return (out, [])
-  let looks := (Agents.live db).filterMap fun a => (py a.hc).bind fun h => if up.contains h then none else some (a.name, h)
-  let now ← if looks.isEmpty then pure none else pure ((← hcTerminals).map liveAddrs)
+  if live.isNone then return (out, [])
   for (n, h) in looks do
     let some now := now | break
     if now.contains h then continue
