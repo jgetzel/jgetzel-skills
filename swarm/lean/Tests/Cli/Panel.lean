@@ -219,7 +219,8 @@ def test_watchd_restart_same_flags_old_exits (t : T) : IO Unit := do
   eq (run.f "flags") (json% ["--interval", "1", "--min-free-mem", "4", "--blocker-idle", "25", "--claim-wait", "30"])
   eq ((← t.q1 "select v from meta where scope='t' and k='spawn_model'").f "v") "haiku"
   t.sw_ "a" ["limits", "--min", "5"]
-  let r ← t.sw "x" ["watchd", "--restart"] { env := [("SWARM_NAME", none)] }
+  -- a restart that fails says so before the harness's timeout
+  let r ← t.sw "x" ["watchd", "--restart"] { env := [("SWARM_NAME", none), ("SWARM_WATCHD_UP_WAIT", some "20")] }
   has r.stdout "watchd restarted: pid "
   let new := strip ((← slurp (t.d ++ "/new.pid")).getD "")
   eq (← mval t "watchd") s!"{new} -"
@@ -239,7 +240,8 @@ def test_watchd_restart_amends_flags (t : T) : IO Unit := do
   t.sw_ "comms" ["join"]
   let (_, old) ← firstWatchd t ["--interval", "1", "--comms", "comms", "--model", "haiku"]
   until_ "the first watchd's tick" 10 do return (← mval t "watchd_up") == Json.str s!"{old} -"
-  let r ← t.sw "x" ["watchd", "--restart", "--interval", "2", "--ci", "--model", "sonnet"] { env := [("SWARM_NAME", none)] }
+  let r ← t.sw "x" ["watchd", "--restart", "--interval", "2", "--ci", "--model", "sonnet"]
+    { env := [("SWARM_NAME", none), ("SWARM_WATCHD_UP_WAIT", some "20")] }
   has r.stdout "watchd restarted: pid "
   let call := ((← t.calls "hc").filter (·.startsWith "run ")).getLast?.getD ""
   has call "watchd --takeover --min-free-mem 4 --blocker-idle 25 --claim-wait 30 --interval 2"
