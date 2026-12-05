@@ -182,8 +182,10 @@ def attach (name path : String) : m (String × Option String × Option String) :
 def protectedOf (db : Db) (cwd : Option String) : m (List String) :=
   Bases.protectedBases ((db.tasks.filterMap (·.base)).eraseDups) cwd
 
-/-- `git checkout <ref>` or `git switch <ref>`, the ref its group 1. -/
-def CHECKOUT : Re.Pat := .lit "\\bgit\\s+(?:checkout|switch)\\s+(?:-[qf]\\s+)*([^\\s;&|-][^\\s;&|]*)\\s*(?:$|[;&|])"
+/-- `git checkout <ref>` or `git switch <ref>` as a whole command (it ends the text or a line, or at `; & | )` or a
+backtick), the ref its group 1. -/
+def CHECKOUT : Re.Pat :=
+  .lit "\\bgit\\s+(?:checkout|switch)\\s+(?:-[qf]\\s+)*([^\\s;&|)`-][^\\s;&|)`]*)\\s*(?:$|[\\n;&|)`])"
 
 /-- The base branch `cmd` would check out in an agent's workspace (`git checkout main`), if any
 (workspaces.base_checkout); `db` holds the workspace and task tables. -/

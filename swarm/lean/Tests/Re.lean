@@ -43,6 +43,7 @@ def fa (pat s : String) (fl : Flags := {}) : List String := (ok (findall pat s f
 /-- Every named literal pattern. -/
 def PATS : List (String × Pat) :=
   [("Hook.PUSH", Cmd.Hook.PUSH), ("Hook.CD", Cmd.Hook.CD), ("Hook.SWARM_WAIT", Cmd.Hook.SWARM_WAIT),
+   ("Hook.SWARM_TAKE", Cmd.Hook.SWARM_TAKE),
    ("Workspaces.CHECKOUT", Workspaces.CHECKOUT), ("Conflict.TOK", Conflict.TOK), ("Run.RUN_DIR_RE", Run.RUN_DIR_RE),
    ("Report.SINCE", Report.SINCE), ("Hr.NON_ALNUM", HarnessRetro.NON_ALNUM),
    ("Transcript.REMINDER", HarnessRetro.Transcript.REMINDER), ("TimeReport.WAIT_LOOP", HarnessRetro.TimeReport.WAIT_LOOP),
@@ -180,6 +181,33 @@ def same (r : Regex) (s : String) : Bool :=
 #guard (Cmd.Hook.PUSH.search "git pushy").isNone
 #guard (Cmd.Hook.CD.findall "cd /a && (cd b; ls").map (·.headD "") == ["/a", "b"]
 #guard ((Workspaces.CHECKOUT.search "git checkout -q main && x").bind (·.group 1)) == some "main"
+
+/-- Each way a shell starts a command (#2399), `@` where the command goes. -/
+def STARTS : List String :=
+  ["@", "a; @", "a && @", "a | @", "$(@)", "(@)", "echo x\n@", "  @", "\t@", "env X=1 @", "env -i X=1 @", "X=1 @",
+   "X='a b' @", "`@`", "if true; then @; fi", "if @; then :; fi", "while @; do :; done", "for i in 1; do @; done",
+   "if a; then :; else @; fi", "{ @; }", "! @", "command @", "timeout 60 @", "time @", "exec @", "a &\n@"]
+
+#guard STARTS.all fun f => Cmd.Hook.SWARM_TAKE.test (f.replace "@" "swarm read") &&
+  Cmd.Hook.SWARM_TAKE.test (f.replace "@" "swarm wait --timeout 5") &&
+  Cmd.Hook.SWARM_TAKE.test (f.replace "@" "/home/u/jgetzel-skills/swarm/swarm read") &&
+  Cmd.Hook.SWARM_TAKE.test (f.replace "@" "./swarm --swarm x read") &&
+  Cmd.Hook.SWARM_TAKE.test (f.replace "@" "swarm --swarm=x wait")
+-- only where the shell runs it: an argument, a quoted string, another word or subcommand passes
+#guard ["swarm post a 'swarm read'", "echo \"swarm read\"", "swarm post a \"run swarm read\"", "swarm reader",
+  "swarm post a 'done, then swarm read'", "myswarm read", "swarm task show 1", "echo swarm wait", "swarm-lean read",
+  "git commit -m 'swarm: swarm wait'"].all (!Cmd.Hook.SWARM_TAKE.test ·)
+-- open, as its doc says: another shell, eval
+#guard ["sh -c 'swarm read'", "bash -c \"swarm wait\"", "eval 'swarm read'"].all (!Cmd.Hook.SWARM_TAKE.test ·)
+-- refused although not run, as its doc says: a mention after a backtick or `(` in quotes
+#guard ["git commit -m 'drop `swarm read`'", "rg \"(swarm read|x)\""].all Cmd.Hook.SWARM_TAKE.test
+-- a long command does not run the matcher out of fuel
+#guard Cmd.Hook.SWARM_TAKE.test (String.ofList (List.replicate 5000 'x') ++ "\nY=1 swarm read")
+-- the base checkout is recognised in the same command positions, the ref alone
+#guard STARTS.all fun f => ((Workspaces.CHECKOUT.search (f.replace "@" "git checkout main")).bind (·.group 1)) == some "main"
+#guard ((Workspaces.CHECKOUT.search "git checkout main\necho done").bind (·.group 1)) == some "main"
+#guard ((Workspaces.CHECKOUT.search "/usr/bin/git switch -q main").bind (·.group 1)) == some "main"
+#guard (Workspaces.CHECKOUT.search "git checkout main -- a.txt").isNone
 #guard Cmd.Hook.SWARM_WAIT.test "swarm  wait --x" && !Cmd.Hook.SWARM_WAIT.test "swarm read"
 #guard Run.runDirOk ".cache/swarm-run/repo/wt" && !Run.runDirOk "x/.cache/swarm-run/repo/wt" &&
   !Run.runDirOk ".cache/swarm-run/repo" && !Run.runDirOk ".cache/swarm-run/repo/wt\n"
