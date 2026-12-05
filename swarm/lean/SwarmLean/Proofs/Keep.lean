@@ -167,7 +167,7 @@ macro "kext_close" s0:term : tactic => `(tactic| (
 
 theorem landedRef1_kext : KExt (Lifecycle.landedRef1 cwd ref b : RecM M Bool) := kext_of fun s0 => by
   unfold Lifecycle.landedRef1
-  mvcgen -trivial [Lifecycle.landedRef1, Lifecycle.run, Lifecycle.code, Proc.output]
+  mvcgen -trivial [Lifecycle.landedRef1, Lifecycle.mergeNoop, Lifecycle.run, Lifecycle.code, Proc.output, Git.git]
   kext_close s0
 
 theorem landed_kext : KExt (Lifecycle.landed wt bs main : RecM M Bool) := kext_of fun s0 => by

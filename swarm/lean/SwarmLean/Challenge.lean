@@ -307,7 +307,7 @@ def Workspaces.protectedOf {m : Type → Type} [Monad m] [Fs m] [Git m] (db : Db
   sorry
 
 /-- Nothing in worktree `wt` is unlanded relative to any of the refs `bs` (watchd.landed). -/
-def Lifecycle.landed {m : Type → Type} [Monad m] [Proc m] [Sys m] (wt : String) (bs : List String)
+def Lifecycle.landed {m : Type → Type} [Monad m] [Proc m] [Git m] [Sys m] (wt : String) (bs : List String)
   (main : Option String) : m Bool :=
   sorry
 
@@ -620,7 +620,7 @@ there when `worktree list` ran; no process was inside it when `Machine.cwds` rea
 `status` ran, if it was there; and it was not used in the `SWEEP_IDLE` before `status` ran, if git printed its git dir
 then and the clock had not gone back since the sweep read it; and `landed` found its directory gone, or its HEAD
 reached from one of the protected bases' refs (`Reached`). -/
-theorem sweepGate_W1 (ha : AncestorReach M) (hsc : SameContentReach M) (hlo : ListedOn M) (hsl : StatusClean M)
+theorem sweepGate_W1 (ha : AncestorReach M) (hmn : MergeNoopReach M) (hlo : ListedOn M) (hsl : StatusClean M)
     (hcp : CwdsProc M) (htr : TouchedRecent M) {s0 : Rec M} {m x : String} {L : List (M.World × Call)} (h : Gate s0 m x L) :
     (∃ (p : String) (w : M.World), M.There s0.w p ∧ x = realW w p) ∧
     (∃ s : Rec M, s.log <+: L ∧ ¬ M.Inside s.w x) ∧

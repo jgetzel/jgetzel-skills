@@ -164,12 +164,12 @@ def GhState : Prop := ∀ w repo fields o prs x p,
 
 /-- The tool assumptions hold together: the idle machine has them all. That the real tools have them is what
 swarm-tests' env_spec cases test. -/
-theorem consistent : AncestorReach .idle ∧ SameContentReach .idle ∧ StatusClean .idle ∧ ListedOn .idle ∧
+theorem consistent : AncestorReach .idle ∧ MergeNoopReach .idle ∧ StatusClean .idle ∧ ListedOn .idle ∧
     WtRemove .idle ∧ DelRef .idle ∧ BranchD .idle ∧ RevParseHead .idle ∧ GitReadsKeep .idle ∧ ToolsKeep .idle ∧ HcLsLive .idle ∧ HcKillEnds .idle ∧ HcRmKeeps .idle ∧ HcSendTargets .idle ∧
     HcRunStarts .idle ∧ CgroupKillKeeps .idle ∧ UdsSendKeeps .idle ∧ Kill0Alive .idle ∧ CwdsProc .idle ∧ TouchedRecent .idle ∧
     NowMono .idle ∧ GhChecks .idle ∧ GhState .idle := by
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;>
-    simp [AncestorReach, SameContentReach, StatusClean, ListedOn, WtRemove, DelRef, BranchD, RevParseHead, GitReadsKeep,
+    simp [AncestorReach, MergeNoopReach, StatusClean, ListedOn, WtRemove, DelRef, BranchD, RevParseHead, GitReadsKeep,
       ToolsKeep, HcLsLive, HcKillEnds, HcRmKeeps,
       HcSendTargets, HcRunStarts, CgroupKillKeeps, UdsSendKeeps, Kill0Alive, CwdsProc, TouchedRecent, NowMono, GhChecks, GhState,
       Tools.idle, Tools.SameRepo, Ok0]
