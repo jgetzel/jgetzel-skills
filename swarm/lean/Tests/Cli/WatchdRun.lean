@@ -154,6 +154,29 @@ def test_watchd_leaves_another_swarms_claim (t : T) : IO Unit := do
   eq (r.f "state") "in_progress"
   eq (r.f "owner") "x"
 
+-- board #2378: the claim-wait pass in watchd's own tick (the machine scope): e's whole-machine claim, with u's agent x
+-- queued behind it an hour, is told to e and to u's communicator once over two ticks; --claim-wait is read; nothing ends
+def test_watchd_claim_wait_reports_once (t : T) : IO Unit := do
+  t.fakes
+  t.setHc [json% {"address": "t5"}]
+  t.q_ "insert into swarm(name, comms, created) values('u', 'u-comms', 0)"
+  t.sw_ "e" ["join"] { env := [("SWARM", some "t")] }
+  t.sw_ "x" ["join"] { env := [("SWARM", some "u")] }
+  t.q_ "update agent set hc='t5', status='working' where name in ('e', 'x')"
+  let dir := (← IO.getEnv "SWARM_COMPUTE_DIR").getD (t.d ++ "/.state/swarm-compute")
+  let t0 := (← now t) - 3600
+  mkdir (dir ++ "/claims"); mkdir (dir ++ "/queue")
+  put (dir ++ "/claims/c1") s!"8 16777216 p{← myPid} {t0} e bench.sh\n"
+  put (dir ++ "/queue/q1") s!"{t0} 4 2097152 x\n"
+  t.q_ "insert into event(ts,agent,kind,path,data) values(?,'e','job-start','9',?)" [.int (← now t), .text ("{\"claim\":\"c1\",\"pid\":" ++ toString (← myPid) ++ "}")]
+  let told : IO (Array Json) := t.q "select dest from msg where body like 'claim wait%' order by id"
+  t.sw_ "a" ["watchd", "--once", "--claim-wait", "90"]
+  eq (← told).size 0
+  for _ in [0:2] do t.sw_ "a" ["watchd", "--once", "--claim-wait", "10"]
+  eq ((← told).toList.map (·.f "dest")) [Json.str "e", Json.str "u-comms"]
+  eq ((← t.q1 "select count(*) n from event where kind='claim-wait' and path='here/c1'").f "n") 1
+  eq (← exists_ (dir ++ "/claims/c1")) true
+
 def test_machine_note_and_patterns (t : T) : IO Unit := do
   let pr ← fakeProc t
   discard <| t.hook "a" "session"; discard <| t.hook "b" "session"
@@ -515,7 +538,8 @@ def test_run_note_state_and_cleanup (t : T) : IO Unit := do
   t.made t.wt "e"
   commsTick t
   unless ← ended t "e" do fail "not ended"
-  if subIn (← readF [hclog]) "rm -rf" then fail "ending an agent cleans nothing"
+  -- the remote clean's own command (a ledger read through hc exec carries the script, which has rm -rf of its own)
+  if subIn (← readF [hclog]) "--timeout 120 rm -rf" then fail "ending an agent cleans nothing"
   let gd := strip (← t.git (some t.wt) ["rev-parse", "--absolute-git-dir"])
   for p in [t.wt, gd ++ "/logs/HEAD"] do discard <| t.exec ["touch", "-d", s!"@{(← now t) - 3600}", p]
   commsTick t  -- the sweep removes the worktree, then its remote dirs
@@ -573,6 +597,7 @@ def tests : List Case := [
   ("test_one_watchd", test_one_watchd),
   ("test_one_watchd_serves_every_swarm", test_one_watchd_serves_every_swarm),
   ("test_watchd_leaves_another_swarms_claim", test_watchd_leaves_another_swarms_claim),
+  ("test_watchd_claim_wait_reports_once", test_watchd_claim_wait_reports_once),
   ("test_machine_note_and_patterns", test_machine_note_and_patterns),
   ("test_pressure_edge_oom_and_orphans", test_pressure_edge_oom_and_orphans),
   ("test_machine_line_at_decisions", test_machine_line_at_decisions),

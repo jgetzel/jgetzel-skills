@@ -8,6 +8,7 @@ import SwarmLean.Db.Notes
 import SwarmLean.Db.Sels
 import SwarmLean.Lib.Compute
 import Claims.Machines
+import SwarmLean.Lib.Swarms
 
 /-! run.lua's helpers: hc machines, live jobs, the remote probe and its readings (watchd's remote_tick), a landed
 worktree's remote dirs (clean_remote), the job's environment. `swarm run` itself is Cmd/Run.lean. -/
@@ -251,6 +252,67 @@ def detachedTick [Env m] [Sys m] [Store m] [Clock m] (t : Int) : m Unit := do
     if fresh then
       let jid := j.id.getD "?"
       postEnd (j.agent.getD "human") ((Json.field j.data "task").bind Json.int?) s!"job j{jid} lost on {(j.s "machine").getD "this machine"}: its process died; log: see jobs/{jid}/log beside the swarm db"
+
+/-- A claim that has kept a ticket waiting too long (`Claims.Ls.longWaits`): its machine (none: here), that machine's
+`ls`, the claim, the tickets, and who submitted it (its job's agent, else the claim's `who`) with the job's id. -/
+structure LongWait where
+  mach : Option String
+  ls : Claims.Ls
+  claim : Claims.Claim
+  waiters : List Claims.Ticket
+  submitter : String
+  job : Option String
+
+/-- The report's line. -/
+def LongWait.line (w : LongWait) (t : Int) : String :=
+  let c := w.claim
+  let what := match w.job with
+    | some j => s!"job j{j} ({w.submitter}, {w.ls.claimWhat c})"
+    | none => s!"the claim of {c.who} ({w.ls.claimWhat c}: {c.cmd})"
+  let ws := w.waiters.map fun q => s!"{q.who} ({q.what}, {Claims.spanHM (t - max c.start q.first)})"
+  s!"claim wait on {w.mach.getD "this machine"}: {what} has held {Claims.spanHM (t - c.start)} while others wait behind it: " ++
+    s!"{", ".intercalate ws}. Nothing is ended: if the job waits on one of them, or on anything that needs a claim on " ++
+    "the same machine, end it."
+
+/-- The claim-wait reports at `t` (board #2378): each claim of `found` with no `claim-wait` event at
+`<machine>/<claim id>` yet gets one, and one message to its submitter (when that agent is not live, its swarm's
+communicator) and to the communicator of each swarm with a waiter. `swarmOf`: the swarm of each name. Nothing is ended. -/
+def claimWaitStep (t : Int) (sws : List Swarms.Row) (swarmOf : List (String × String)) (found : List LongWait) (db : Db) : Db :=
+  let live := (Agents.live db).map (·.name)
+  let commsOf (n : String) : Option String :=
+    (swarmOf.lookup n).bind fun s => (sws.find? fun r => r.name == s && r.ended.isNone).bind (·.comms)
+  found.foldl (fun db w =>
+    let key := s!"{w.mach.getD "here"}/{w.claim.id}"
+    if db.events.any (fun e => e.kind == some "claim-wait" && e.path == some key) then db else
+    let sub := if live.contains w.submitter then some w.submitter else commsOf w.submitter
+    let tos := (sub.toList ++ w.waiters.filterMap (commsOf ·.who)).eraseDups
+    let data := Json.encode (obj [("machine", w.mach.map .str), ("claim", some (.str w.claim.id)), ("job", w.job.map .str),
+      ("submitter", some (.str w.submitter)),
+      ("held_s", some (Json.int (t - w.claim.start))), ("waiters", some (.arr (w.waiters.map (Json.str ·.who)).toArray))])
+    -- no agent: the machine's event (swarm ''), which the machine scope's next pass reads back
+    let db := db.log t none "claim-wait" (some key) (some data)
+    tos.foldl (fun db to => (Msgs.post db t .system (.agent to) (w.line t)).1) db) db
+
+/-- watchd's claim-wait pass (board #2378): reads the ledger here and, from a Herdr terminal, on each connected hc
+machine, and reports each claim that has kept a ticket waiting more than `waitS` seconds (`claimWaitStep`). -/
+def claimWaitTick [Env m] [Proc m] [Sys m] [Store m] [Clock m] (t : Int) (waitS : Int) : m Unit := do
+  let ms ← if (← env "HC_TERMINAL_ID").isSome then Claims.hcMachines Compute.host else pure []
+  let remote := ms.filterMap fun (n, x) => if Claims.machineStr x "state" == some "connected" then some (some n) else none
+  let db ← Store.view [Sels.jobs] id
+  let jobs := liveJobs db t
+  let mut found : List LongWait := []
+  for mach in (none :: remote).eraseDups do
+    let some l := (← Claims.call Compute.host mach ["ls"]).bind Claims.parseLs | continue
+    for (c, qs) in l.longWaits t waitS do
+      let job := jobs.find? fun j => j.s "claim" == some c.id
+      found := found ++ [{ mach, ls := l, claim := c, waiters := qs, submitter := (job.bind (·.agent)).getD c.who, job := job.bind (·.id) }]
+  if found.isEmpty then return
+  let sws ← Swarms.list
+  let names := (found.flatMap fun w => w.submitter :: w.waiters.map (·.who)).eraseDups
+  let mut swarmOf : List (String × String) := []
+  for n in names do
+    if let some s ← Swarms.ofAgent n then swarmOf := swarmOf ++ [(n, s)]
+  Store.run (Txn.update [Sels.kinds ["claim-wait"], Sels.live] [.msg] fun db => (claimWaitStep t sws swarmOf found db, ()))
 
 /-- A job nobody waits for, ended: its terminal killed, a job-end lost (`why`), its claim released; true when this wrote the job-end. -/
 def dropJob [Proc m] [Sys m] [Env m] [Store m] [Clock m] (why : String) (j : Job) : m Bool := do
