@@ -251,8 +251,10 @@ def test_sweep (t : T) : IO Unit := do
   sweep; ok (← exists_ t.wt) "dirty"
   IO.FS.removeFile (t.wt ++ "/new.txt")
   commitWip t "u.txt"
+  t.agent "o"; t.q_ "update workspace set agent='o' where path=?" [.text t.wt]
   oldWt t t.wt
-  sweep; ok (← exists_ t.wt) "unlanded"
+  sweep; ok (← exists_ t.wt) "unlanded, its owner live"
+  t.q_ "update workspace set agent='old' where path=?" [.text t.wt]
   discard <| t.git t.repo ["merge", "-q", "w2"]
   touch t.wt
   sweep; ok (← exists_ t.wt) "touched just now"
@@ -262,19 +264,43 @@ def test_sweep (t : T) : IO Unit := do
   eq ((← t.q1 "select count(*) n from event where kind='sweep'").f "n") 1
   has ((← t.q1 "select body from msg where kind='notice'").f "body") "swept 1"
 
--- board #211: the sweep removes a detached worktree only once its HEAD is on the base
+-- #2523: an ended owner's clean, idle, unlanded worktree is removed; its branch keeps the commits
+def test_sweep_unlanded_of_an_ended_owner (t : T) : IO Unit := do
+  t.made t.wt  -- its owner "old" has no agent row: ended
+  let pr ← fakeProc t
+  commitWip t "u.txt"
+  let h := strip (← t.git t.wt ["rev-parse", "HEAD"])
+  t.agent "r"
+  t.q_ "insert into workspace(path, branch, base, agent, ro) values(?, 'w2', 'main', 'r', 1)" [.text t.wt]
+  oldWt t t.wt
+  let sweep : IO Unit := t.sw_ "a" ["watchd", "--once", "--comms", "comms", "--max-agents", "0"] (swp pr)
+  sweep; ok (← exists_ t.wt) "a live agent reads it (a read-only row): its owner has not ended"
+  t.q_ "delete from workspace where agent='r'"
+  sweep
+  ok (!(← exists_ t.wt)) "an ended owner's unlanded worktree is removed"
+  eq (strip (← t.git t.repo ["rev-parse", "w2"])) h "its branch is kept, at its HEAD"
+  has ((← t.q1 "select body from msg where kind='notice'").f "body") "removed 1 unlanded worktree(s), branches kept: w2"
+  has ((((← t.q1 "select data from event where kind='sweep'").f "data").s?).getD "") "unlanded"
+
+-- #2523 (board #211): a detached HEAD no ref reaches is archived under refs/archive/sweep/ before its worktree goes;
+-- a failed archive keeps the worktree
 def test_sweep_detached (t : T) : IO Unit := do
   t.made t.wt
   let pr ← fakeProc t
   let sweep : IO Unit := t.sw_ "a" ["watchd", "--once", "--comms", "comms", "--max-agents", "0"] (swp pr)
   discard <| t.git t.wt ["checkout", "-q", "--detach"]
   commitWip t "u.txt"
+  let h := strip (← t.git t.wt ["rev-parse", "HEAD"])
+  let ref := Watchd.archiveRef (← IO.FS.realPath t.wt).toString h
+  discard <| t.git t.repo ["update-ref", "refs/archive/sweep", "main"]  -- a ref where the archive's folder goes
   oldWt t t.wt
-  sweep; ok (← exists_ t.wt) "a commit on its detached HEAD, not on main"
-  discard <| t.git t.wt ["reset", "-q", "--hard", "main"]
+  sweep; ok (← exists_ t.wt) "the archive ref can't be written: kept"
+  discard <| t.git t.repo ["update-ref", "-d", "refs/archive/sweep"]
   oldWt t t.wt
-  sweep; ok (!(← exists_ t.wt)) "detached at the base: swept"
+  sweep; ok (!(← exists_ t.wt)) "archived, then removed"
+  eq (strip (← t.git t.repo ["rev-parse", ref])) h "the archive ref holds its HEAD"
   ok ((← branches t) != "") "no branch of its to delete: w2 stays"
+  has ((← t.q1 "select body from msg where kind='notice'").f "body") ref
 
 def test_worktrees_prune (t : T) : IO Unit := do
   let pr ← fakeProc t
@@ -368,9 +394,12 @@ def test_sweep_subagent_worktrees (t : T) : IO Unit := do
   ok (← exists_ hand) "a hand-made worktree is untouched"
   ok (← exists_ t.wt) "a worktree no row made is untouched"
 
+-- the "not landed" verdict is cached per HEAD and bases: a worktree kept tick after tick is asked about once
 def test_sweep_caches_not_landed (t : T) : IO Unit := do
-  t.made t.wt
+  t.made t.wt  -- an ended owner's: removed unless its detached HEAD's archive fails, as it does here
+  discard <| t.git t.wt ["checkout", "-q", "--detach"]
   commitWip t "u.txt"
+  discard <| t.git t.repo ["update-ref", "refs/archive/sweep", "main"]
   oldWt t t.wt
   t.fakes; t.setGh "pr" (some "[]")
   let asked : IO Nat := return (← t.calls "gh").filter (·.startsWith "pr list") |>.length
@@ -1727,6 +1756,7 @@ def tests : List Case := [
   ("test_lock_path_is_repo_relative", test_lock_path_is_repo_relative),
   ("test_lock_across_swarms_and_repos", test_lock_across_swarms_and_repos),
   ("test_sweep", test_sweep),
+  ("test_sweep_unlanded_of_an_ended_owner", test_sweep_unlanded_of_an_ended_owner),
   ("test_sweep_detached", test_sweep_detached),
   ("test_worktrees_prune", test_worktrees_prune),
   ("test_worktrees_prune_locked", test_worktrees_prune_locked),

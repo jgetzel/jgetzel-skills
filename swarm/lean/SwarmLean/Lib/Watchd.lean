@@ -353,7 +353,20 @@ def lockOf (gd : Option String) : m WtLock := do
   | some s => return if s != some st then .stale else .held shown
   | none => return .held shown
 
-/-- Workspace GC: removes clean, landed worktrees (and their local branch) that no live agent or process uses; `dry`
+/-- Whose worktree `wt` of main checkout `main` is has ended (realpaths; `rows` the db's workspace rows, read-only ones too, with
+their realpaths, `live` the live agents' names): a `workspace` row made it and no row for it names a live agent, or it is a
+Claude Code subagent's (its lock is `lockOf`'s). A worktree of neither kind has no known owner (sw-sweep.md §1). -/
+def ownerEnded (main wt : String) (rows : List (String × Workspace)) (live : List String) : Bool :=
+  (subagentId main wt).isSome ||
+    (rows.any (fun (p, r) => p == wt && r.ro == some 0) && !rows.any fun (p, r) => p == wt && live.contains r.agent)
+
+/-- The ref the sweep archives detached HEAD `h` of worktree `wt` under: `refs/archive/sweep/<basename>-<sha12>`. -/
+def archiveRef (wt h : String) : String :=
+  s!"refs/archive/sweep/{(wt.splitOn "/").getLastD wt}-{(h.take 12).toString}"
+
+/-- Workspace GC: removes clean worktrees that no live agent or process uses, landed ones (and their local branch) and
+an ended owner's unlanded ones (its branch kept: `ownerEnded`); a detached HEAD no ref reaches gets `archiveRef` first,
+and is kept if that fails (sw-sweep.md §1, §4). `dry`
 only lists them. The worktrees and swept sizes (MB), and the "not landed" cache (worktree, HEAD and the bases' shas)
 grown (watchd.sweep_worktrees, NOT_LANDED). With `dir` (a realpath), only the worktrees inside it are looked at; with
 `made`, only those (realpaths: `madeHere`'s, sw-sweep.md §1). A subagent's worktree keeps its copies (the run-copy
@@ -373,10 +386,14 @@ def sweep (comms : Option String) (dry : Bool) (notLanded : List String) (dir : 
     Workspaces.usedOf db (← Workspaces.worktrees)
   let some cw ← Machine.cwds | return ([], notLanded)  -- which worktrees a process sits in is unknown: sweep none
   let pcwd ← cw.mapM fun (_, l) => real l
+  -- every row, a read-only one too: a live agent reading a worktree keeps its owner from having ended
+  let rows ← (← Store.view [Sels.all .workspace] (·.workspaces)).mapM fun r => return (← real r.path, r)
+  let live := (Agents.live db).map (·.name)
   let t ← Clock.now
   let mut out := []
   let mut freed : Int := 0
   let mut cache := notLanded
+  let mut kept : List String := []
   for (wt, br) in wts do
     if wt == main || (← Sys.kind wt true) != .dir || used.any (inside · wt) || pcwd.any (inside · wt) ||
         (!(dir.all (inside wt)) || !(made.all (·.contains wt))) then continue
@@ -392,8 +409,19 @@ def sweep (comms : Option String) (dry : Bool) (notLanded : List String) (dir : 
     -- read before `landed`: the branch delete's guard is the HEAD landed then judged, not a later commit
     let head := py (← git ["-C", wt, "rev-parse", "HEAD"])
     let key := "\x00".intercalate [wt, head.getD "", ",".intercalate shas]
-    if cache.contains key then continue
-    if !(← Lifecycle.landed wt bs (some main)) then cache := cache ++ [key]; continue
+    let ended := ownerEnded main wt rows live
+    -- a cached key is a "not landed" verdict on this HEAD and these bases: not asked again
+    let cached := cache.contains key
+    let landed ← if cached then pure false else Lifecycle.landed wt bs (some main)
+    if !landed && !cached then cache := cache ++ [key]
+    if !landed && !ended then continue
+    -- a detached HEAD no ref reaches: archived before its worktree goes, or the worktree is kept
+    let mut archive : Option String := none
+    if br.isNone then
+      let some h := head | continue
+      if ((← git ["-C", main, "for-each-ref", "--contains", h]).getD "") == "" then
+        archive := some (archiveRef wt h)
+        if !dry && (← Lifecycle.code ["git", "-C", main, "update-ref", archiveRef wt h, h, ""]) != 0 then continue
     let du := (← Lifecycle.run ["du", "-sk", wt]).getD "0"
     let mb := fdiv ((String.ofList ((du.toList.dropWhile (!·.isDigit)).takeWhile Char.isDigit)).toNat?.getD 0) 1024
     let mut removed := true
@@ -403,19 +431,26 @@ def sweep (comms : Option String) (dry : Bool) (notLanded : List String) (dir : 
       if (← Lifecycle.code ["git", "-C", main, "worktree", "remove", wt]) != 0 then removed := false
       else
         if (subagentId main wt).isNone then Run.cleanRemote wt
-        deleteBranch main (sweptBranch main wt br) head prot
-        Store.run (Txn.exec [logStmt t none "sweep" (some wt) (some s!"{br.getD "None"} {mb}MB")])
+        -- an unlanded branch keeps its commits: only a landed one is deleted
+        if landed then deleteBranch main (sweptBranch main wt br) head prot
+        Store.run (Txn.exec [logStmt t none "sweep" (some wt)
+          (some s!"{br.getD "None"} {mb}MB{if landed then "" else " unlanded"}")])
     if removed then
       out := out ++ [(wt, br, mb)]
       freed := freed + mb
+      if !landed then kept := kept ++ [br.getD (archive.getD s!"detached {(head.getD "").take 12}")]
   if !out.isEmpty && !dry then
     if let some c := comms then
-      Store.run (Txn.update [] [.msg] fun db =>
-        (say db t (.agent c) s!"swept {out.length} landed worktree(s), {freed} MB freed." false "notice", ()))
+      let nl := out.length - kept.length
+      let ls := (if nl > 0 then [s!"swept {nl} landed worktree(s), {freed} MB freed."] else []) ++
+        (if kept.isEmpty then [] else
+          [s!"removed {kept.length} unlanded worktree(s), branches kept: {", ".intercalate kept}" ++
+            (if nl > 0 then "." else s!"; {freed} MB freed.")])
+      Store.run (Txn.update [] [.msg] fun db => (say db t (.agent c) (" ".intercalate ls) false "notice", ()))
   return (out, cache)
 
-/-- Why the sweep keeps each worktree of the repo that lies inside `dir` (a realpath), as it reads them now; "landed" for one
-it would remove. Reads only; what `sweep` does is its own checks. -/
+/-- Why the sweep keeps each worktree of the repo that lies inside `dir` (a realpath), as it reads them now; "landed" or
+"owner ended" for one it would remove. Reads only; what `sweep` does is its own checks. -/
 def keepReasons (dir : String) : m (List (String × Option String × String)) := do
   let lines := splitlines ((← Lifecycle.run ["git", "worktree", "list", "--porcelain"]).getD "")
   let some first := lines.head? | return []
@@ -426,6 +461,8 @@ def keepReasons (dir : String) : m (List (String × Option String × String)) :=
   let used := (← (((Agents.live db).flatMap fun a => [a.wt.getD "", a.cwd.getD ""]).filter (· != "")).mapM real) ++
     Workspaces.usedOf db (← Workspaces.worktrees)
   let pcwd ← (← Machine.cwds).getD [] |>.mapM fun (_, l) => real l
+  let rows ← (← Store.view [Sels.all .workspace] (·.workspaces)).mapM fun r => return (← real r.path, r)
+  let live := (Agents.live db).map (·.name)
   let t ← Clock.now
   let mut out := []
   for (p, br) in wtLines lines.tail do
@@ -444,7 +481,8 @@ def keepReasons (dir : String) : m (List (String × Option String × String)) :=
         else if st.isNone then pure "status unreadable"
         else if strip (st.getD "") != "" then pure "dirty"
         else if t - last < SWEEP_IDLE then pure "touched recently"
-        else if (← Lifecycle.landed wt bs (some main)) then pure "landed" else pure "work not in the base"
+        else if (← Lifecycle.landed wt bs (some main)) then pure "landed"
+        else if ownerEnded main wt rows live then pure "owner ended" else pure "work not in the base"
     out := out ++ [(wt, br, why)]
   return out
 

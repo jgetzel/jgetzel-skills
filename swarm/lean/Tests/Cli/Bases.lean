@@ -111,7 +111,6 @@ def test_agent_on_main_task_still_ended_on_main (t : T) : IO Unit := do
 
 -- the sweep protects every base a task names, and main
 def test_sweep_removes_work_landed_on_a_task_base (t : T) : IO Unit := do
-  t.made t.wt
   discard <| t.git t.repo ["branch", "formal"]
   t.write "b" "new.txt" "wip"
   discard <| t.git t.wt ["add", "."]
@@ -119,11 +118,12 @@ def test_sweep_removes_work_landed_on_a_task_base (t : T) : IO Unit := do
   discard <| t.git t.repo ["branch", "-f", "formal", "w2"]  -- on formal only
   oldWt t t.wt
   t.fakes
-  commsTick t
-  unless ← exists_ t.wt do fail "no task names formal: not landed"
+  has (← t.sw "a" ["worktrees", "prune", "--dir", t.d]).stdout "keep (work not in the base)"  -- no task names formal
   t.sw_ "a" ["task", "add", "t", "--base", "formal"]
+  t.made t.wt
   commsTick t
   if ← exists_ t.wt then fail "formal is a base now"
+  eq (← t.git t.repo ["branch", "--list", "w2"]) "" "landed on formal: its branch is deleted"
 
 -- the conflict snapshot: work for different bases can't meet
 def test_conflict_only_between_agents_on_the_same_base (t : T) : IO Unit := do

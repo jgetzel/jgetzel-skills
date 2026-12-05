@@ -294,7 +294,8 @@ One db per machine, swarms as groups of agents, tasks per repo
   separate sweep, per repo, removes a worktree that a `workspace` row made or a Claude Code subagent's
   (`<main>/.claude/worktrees/agent-<id>`; never one made by hand or by a tool, [research/sw-sweep.md](research/sw-sweep.md)) and that is
   clean, unattached, has no process inside and is reachable from a protected ref, then deletes its branch (never a
-  base). `swarm spawn --task` makes and records a worktree in each repo of the task (none for a task of no repo);
+  base), or whose owner has ended, keeping its branch; a detached HEAD no ref reaches is archived under
+  `refs/archive/sweep/` first. `swarm spawn --task` makes and records a worktree in each repo of the task (none for a task of no repo);
   agents never check out a base. All proved in
   `swarm/model` (W1-W4, B1; Workspaces.lean). An agent kept only by an unclean
   worktree is told what holds it after 30 min idle. The communicator is a
