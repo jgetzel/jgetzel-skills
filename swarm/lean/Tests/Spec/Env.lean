@@ -66,7 +66,7 @@ def addWts (t : T) : IO (List String) := do
   for (w, i) in ws.zip [1, 2, 3] do discard <| git t t.repo ["worktree", "add", "-q", "-b", s!"e{i}", w, "main"]
   return ws
 
--- ---------- ancestor_reach, same_content_reach ----------
+-- ---------- ancestor_reach, merge_noop_reach ----------
 
 /-- `k` is an ancestor of `t` by the recorded parents (`par[k]`, 0 for none). -/
 def anc (par : Array Nat) (k t : Nat) : Bool := Id.run do
@@ -134,9 +134,39 @@ def ancestor_reach (t : T) : IO Unit := do
       else no := no + 1
   eq (yes > 0 && no > 0) true "ancestor_reach: the history has ancestors and not"
 
+/-- Line `i` of a ten-line file is `i`, or what `ed` gives it. -/
+def ten (ed : List (Nat × String)) : String :=
+  String.join ((List.range 10).map fun i => (ed.lookup (i + 1)).getD (toString (i + 1)) ++ "\n")
+
+/-- Commits `f`.txt with `text` on the branch checked out in `t.repo`. -/
+def commitF (t : T) (f text : String) : IO Unit := do
+  put s!"{t.repo}/{f}.txt" text
+  discard <| git t t.repo ["add", "-A"]; discard <| git t t.repo ["commit", "-q", "-m", f]
+
+/-- Branch `br` squash-landed on main. -/
+def squashLand (t : T) (br : String) : IO Unit := do
+  discard <| git t t.repo ["checkout", "-q", "main"]
+  discard <| git t t.repo ["merge", "-q", "--squash", br]
+  discard <| git t t.repo ["commit", "-q", "-m", s!"squash {br}"]
+
+/-- One of swarm/research/sw-sweep.md §2's shapes: on main, file `f`.txt is `ten []`; branch `f` makes `branch`'s
+commits, main squash-lands it, then `after` runs (on whatever it checks out). landedRef1 of the branch on main is
+`want`. -/
+def shape (t : T) (f : String) (branch : List (List (Nat × String))) (after : IO Unit) (want : Bool) : IO Unit := do
+  discard <| git t t.repo ["checkout", "-q", "main"]
+  commitF t f (ten [])
+  discard <| git t t.repo ["checkout", "-q", "-b", f]
+  for ed in branch do commitF t f (ten ed)
+  squashLand t f
+  after
+  discard <| git t t.repo ["checkout", "-q", "--detach", "main"]
+  eq (← app (Lifecycle.landedRef1 t.repo f "main")) want s!"merge_noop_reach: {f} landed is {want}"
+
 /-- What `Lifecycle.landedRef1` answers yes to, the branch holds the files of; some commits landed by a squash, some
-did not land. -/
-def same_content_reach (t : T) : IO Unit := do
+did not land. And on sw-sweep.md §2's shapes, it answers as the table says: a squash landing stays landed after main
+edits the same file elsewhere, also when the branch refined its own line; a revert or a new commit on the branch after
+the landing, or main's edit of the adjacent line, reads as unlanded. -/
+def merge_noop_reach (t : T) : IO Unit := do
   setup t
   let (sha, _, tip) ← history t
   let mut squash := 0
@@ -146,10 +176,29 @@ def same_content_reach (t : T) : IO Unit := do
     for k in [1:sha.size] do
       let ga := (← gx t t.repo ["merge-base", "--is-ancestor", sha[k]!, b]) == 0
       let landed ← app (Lifecycle.landedRef1 t.repo sha[k]! b)
-      if landed then eq (subset (← files t sha[k]!) bf) true s!"same_content_reach: landedRef1({k}, {b}) means {b} holds its files"
+      if landed then eq (subset (← files t sha[k]!) bf) true s!"merge_noop_reach: landedRef1({k}, {b}) means {b} holds its files"
       if landed && !ga then squash := squash + 1
       if !landed then neither := neither + 1
-  eq (squash > 0 && neither > 0) true "same_content_reach: the history has squash-landed and unlanded commits"
+  eq (squash > 0 && neither > 0) true "merge_noop_reach: the history has squash-landed and unlanded commits"
+  let onMain (f : String) (ed : List (Nat × String)) : IO Unit := do
+    discard <| git t t.repo ["checkout", "-q", "main"]; commitF t f (ten ed)
+  let onBr (f : String) (act : IO Unit) : IO Unit := do
+    discard <| git t t.repo ["checkout", "-q", f]; act
+  shape t "elsewhere" [[(5, "5a")]] (onMain "elsewhere" [(5, "5a"), (9, "9m")]) true
+  shape t "refine" [[(5, "5a")], [(5, "5b")]] (onMain "refine" [(5, "5b"), (9, "9m")]) true
+  shape t "debug" [[(2, "2\ndbg"), (5, "5a")], [(5, "5a")]] (onMain "debug" [(5, "5a"), (9, "9m")]) true
+  shape t "revert1" [[(5, "5a")], [(5, "5a"), (7, "7a")]]
+    (onBr "revert1" (discard <| git t t.repo ["revert", "--no-edit", "HEAD"])) false
+  shape t "revertall" [[(5, "5a")], [(5, "5a"), (7, "7a")]]
+    (onBr "revertall" (do discard <| git t t.repo ["revert", "--no-edit", "HEAD"]
+                          discard <| git t t.repo ["revert", "--no-edit", "HEAD~2"])) false
+  shape t "after" [[(5, "5a")]] (onBr "after" (commitF t "after" (ten [(3, "3a"), (5, "5a")]))) false
+  shape t "adjacent" [[(5, "5a")]] (onMain "adjacent" [(5, "5a"), (6, "6m")]) false
+  -- a commit with no parent: not landed by the merge arm, though main has its tree
+  discard <| git t t.repo ["checkout", "-q", "--orphan", "root"]
+  discard <| git t t.repo ["commit", "-q", "-m", "root"]
+  discard <| git t t.repo ["checkout", "-q", "--detach", "main"]
+  eq (← app (Lifecycle.landedRef1 t.repo "root" "main")) false "merge_noop_reach: a root commit is not landed"
 
 -- ---------- status_clean, listed_on, wt_remove, del_ref ----------
 
@@ -273,12 +322,10 @@ def git_reads_keep (t : T) : IO Unit := do
   setup t
   put s!"{t.wt}/w" "w\n"; discard <| git t t.wt ["add", "-A"]; discard <| git t t.wt ["commit", "-q", "-m", "w"]
   put s!"{t.wt}/untracked" "x\n"
-  let mb ← git t t.wt ["merge-base", "main", "HEAD"]
   let before ← durable t
   for argv in [["git", "worktree", "list", "--porcelain"], ["git", "-C", t.repo, "worktree", "list", "--porcelain"],
-      ["git", "--no-optional-locks", "-C", t.wt, "status", "--porcelain"], ["git", "-C", t.wt, "merge-base", "main", "HEAD"],
+      ["git", "--no-optional-locks", "-C", t.wt, "status", "--porcelain"],
       ["git", "-C", t.wt, "merge-base", "--is-ancestor", "HEAD", "main"],
-      ["git", "-C", t.wt, "diff", "--name-only", "-z", mb, "HEAD"], ["git", "-C", t.wt, "diff", "--quiet", "HEAD", "main", "--", "w"],
       ["git", "-C", t.wt, "rev-parse", "HEAD"], ["git", "-C", t.wt, "rev-parse", "--abbrev-ref", "HEAD"],
       ["git", "-C", t.repo, "for-each-ref", "--format=%(refname:short)", "refs/heads/"]] do
     discard <| t.exec argv { cwd := some t.repo }
@@ -571,7 +618,7 @@ def gh_state (_ : T) : IO Unit := do
 
 def tests : List Case := [
   ("ancestor_reach", ancestor_reach),
-  ("same_content_reach", same_content_reach),
+  ("merge_noop_reach", merge_noop_reach),
   ("status_clean", status_clean),
   ("listed_on", listed_on),
   ("wt_remove", wt_remove),

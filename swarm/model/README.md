@@ -983,7 +983,7 @@ through the Lua's own `landed_ref`, `delete_branch`, `machine.cwds`, `agents.hc_
 | Assumption | Tool | Says |
 |---|---|---|
 | `ancestor_reach` | `git merge-base --is-ancestor` | exit 0 is ancestry (checked against the parents the test recorded), and an ancestor's files are in the tip |
-| `same_content_reach` | landed_ref's `diff --quiet` | landed_ref saying landed means the base holds the commit's files |
+| `merge_noop_reach` | landed_ref's two `merge-tree --write-tree` | landed_ref saying landed means the base holds the commit's files |
 | `status_clean` | `git status --porcelain` | empty exactly when nothing is uncommitted, untracked and nested files included |
 | `listed_on` | `git worktree list` | lists exactly the worktrees there |
 | `wt_remove` | `git worktree remove` | removes a clean worktree and nothing else; refuses a dirty one and changes nothing |
