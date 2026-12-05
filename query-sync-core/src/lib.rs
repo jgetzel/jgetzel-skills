@@ -2,6 +2,10 @@
 //! preserve the caller's write-ID order. This crate chooses which writes to
 //! overlay and in which order; the caller owns query answers and patches.
 
+pub mod records;
+pub mod room;
+pub mod stream;
+
 /// A pending write: its id, and whether the server's said yes to it.
 #[derive(Clone, Copy)]
 pub struct Pend {

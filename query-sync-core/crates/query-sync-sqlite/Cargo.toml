@@ -1,0 +1,11 @@
+[package]
+name = "query-sync-sqlite"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "SQLite storage for query-sync-core's durable records and streams"
+repository = "https://github.com/jgetzel/jgetzel-skills"
+
+[dependencies]
+query-sync-core = { path = "../.." }
+rusqlite = { version = "0.32", features = ["bundled"] }

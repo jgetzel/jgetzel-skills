@@ -6,3 +6,6 @@ license = "MIT"
 description = "Pure write reconciliation and optimistic overlays for query sync"
 readme = "README.md"
 repository = "https://github.com/jgetzel/jgetzel-skills"
+
+[workspace]
+members = [".", "crates/*"]
