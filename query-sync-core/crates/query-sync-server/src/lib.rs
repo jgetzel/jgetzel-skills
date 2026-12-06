@@ -11,8 +11,9 @@ use query_sync_sqlite::Store;
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::ops::Deref;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::{TcpListener, TcpStream};
@@ -183,7 +184,20 @@ impl Scope {
     }
 }
 
-type Shared = Arc<AsyncMutex<Scope>>;
+struct Slot {
+    ticking: AtomicBool,
+    scope: AsyncMutex<Scope>,
+}
+
+impl Deref for Slot {
+    type Target = AsyncMutex<Scope>;
+
+    fn deref(&self) -> &AsyncMutex<Scope> {
+        &self.scope
+    }
+}
+
+type Shared = Arc<Slot>;
 
 pub struct Server {
     secret: Vec<u8>,
@@ -273,7 +287,12 @@ impl Server {
         let mut scopes = self.scopes.lock().unwrap();
         scopes
             .entry(scope.to_string())
-            .or_insert_with(|| Arc::new(AsyncMutex::new(Scope::new())))
+            .or_insert_with(|| {
+                Arc::new(Slot {
+                    ticking: AtomicBool::new(false),
+                    scope: AsyncMutex::new(Scope::new()),
+                })
+            })
             .clone()
     }
 
