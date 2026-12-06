@@ -560,6 +560,18 @@ test("a write on a closed, denied or revoked channel fails at once and sends not
   assert.deepEqual([socket.take("append").length, socket.take("push").length, socket.take("pull").length], [0, 1, 1]);
 });
 
+test("settled still resolves for a write applied before close", async () => {
+  const r = rig();
+  const recs = records(r.connection);
+  const socket = r.online();
+  const id = recs.push([["doc/x", 1]]);
+  socket.reply({ type: "watching", scope: "b" });
+  socket.reply(pulled(1));
+  socket.reply({ type: "pushed", scope: "b", id, outcome: applied(2) });
+  recs.close();
+  assert.deepEqual(await recs.settled(id), { applied: true });
+});
+
 test("a pulled that arrives after revoked is dropped", () => {
   const r = rig();
   const changes = [];
