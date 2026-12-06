@@ -130,6 +130,7 @@ struct Scope {
     room: Room<Value>,
     members: HashMap<u64, Member>,
     decisions: Decisions,
+    tail: Option<(u64, Utf8Bytes)>,
 }
 
 impl Scope {
@@ -138,6 +139,7 @@ impl Scope {
             room: Room::new(ROOM_TIMEOUT_MS),
             members: HashMap::new(),
             decisions: HashMap::new(),
+            tail: None,
         }
     }
 
@@ -227,6 +229,13 @@ fn denied(scope: String, reason: impl ToString) -> Message {
         scope,
         reason: reason.to_string(),
     }
+}
+
+fn closing(peer: &Peer, e: &Error) {
+    eprintln!(
+        "query-sync-server: closing connection {} after a store error: {e}",
+        peer.id
+    );
 }
 
 fn route(req: &Request) -> Option<(&String, Gate)> {
@@ -409,10 +418,12 @@ impl Server {
                     let m = s.pull(&p.user, scope.clone(), since, &queries, &pending)?;
                     s.reply_in(sc, &p.user, &scope, m, permit)
                 };
-                if !matches!(spawn_blocking(pulled).await, Ok(Ok(()))) {
-                    break;
+                match spawn_blocking(pulled).await {
+                    Ok(Ok(())) => continue,
+                    Ok(Err(e)) => closing(&peer, &e),
+                    Err(_) => {}
                 }
-                continue;
+                break;
             }
             let Some((scope, _)) = route(&req) else {
                 permit.send(encode(&denied(String::new(), "already welcomed")));
@@ -451,7 +462,11 @@ impl Server {
                         scopes.insert(name, sc);
                     }
                 }
-                _ => break,
+                Ok(Err(e)) => {
+                    closing(&peer, &e);
+                    break;
+                }
+                Err(_) => break,
             }
         }
         writer.abort();

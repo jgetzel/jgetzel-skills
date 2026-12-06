@@ -22,6 +22,7 @@ impl Server {
 }
 
 fn tick(scope: &str, sc: &mut Scope, now_ms: u64) {
+    crate::streams::resend(sc);
     let Scope { room, members, .. } = sc;
     room.expire(now_ms);
     let mut last: Option<(Message, Utf8Bytes)> = None;
