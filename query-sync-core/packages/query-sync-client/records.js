@@ -65,6 +65,7 @@ export class RecordsClient {
   }
 
   push(changes) {
+    if (this.ended) throw new Error(`records ${this.scope} closed`);
     const write = { id: this.newId(), changes };
     this.outbox.push(write);
     this.writes.set(write.id, write);
@@ -74,6 +75,7 @@ export class RecordsClient {
   }
 
   settled(id) {
+    if (this.ended) return Promise.reject(new Error(`records ${this.scope} closed`));
     if (this.outbox.some((w) => w.id === id)) {
       return new Promise((resolve, reject) => this.waiting.set(id, [...(this.waiting.get(id) ?? []), { resolve, reject }]));
     }
@@ -98,7 +100,7 @@ export class RecordsClient {
   }
 
   pump() {
-    if (!this.connection.up || this.pulling) return;
+    if (!this.connection.up || this.pulling || this.ended) return;
     const all = [...this.queries];
     const missing = all.filter((q) => !this.answers.has(q));
     const full = missing.length === all.length && all.length > 0;
@@ -138,6 +140,7 @@ export class RecordsClient {
   }
 
   end() {
+    this.ended = true;
     this.connection.unregister(this);
     for (const waiters of this.waiting.values()) {
       waiters.forEach(({ reject }) => reject(new Error(`records ${this.scope} closed`)));

@@ -545,6 +545,21 @@ test("a denied push is that write's refusal, a denied pull fails only that pull,
   assert.equal(socket.take("pull").length, 2);
 });
 
+test("a write on a closed, denied or revoked channel fails at once and sends nothing", async () => {
+  const r = rig();
+  const recs = records(r.connection);
+  const stream = new StreamClient(r.connection, { kernel, scope: "s", newId: counter() });
+  const socket = r.online();
+  const earlier = recs.push([["doc/x", 0]]);
+  socket.reply({ type: "revoked", scope: "s" });
+  recs.close();
+  await assert.rejects(stream.append("x"), /closed/);
+  assert.throws(() => recs.push([["doc/x", 1]]), /closed/);
+  await assert.rejects(recs.settled(earlier), /closed/);
+  recs.addQuery("more/");
+  assert.deepEqual([socket.take("append").length, socket.take("push").length, socket.take("pull").length], [0, 1, 1]);
+});
+
 test("a pulled that arrives after revoked is dropped", () => {
   const r = rig();
   const changes = [];

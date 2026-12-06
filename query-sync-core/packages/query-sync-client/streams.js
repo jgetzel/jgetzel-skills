@@ -29,6 +29,7 @@ export class StreamClient {
   }
 
   append(payload, op = this.newId()) {
+    if (this.ended) return Promise.reject(new Error(`stream ${this.scope} closed`));
     return new Promise((resolve, reject) => {
       this.ops.set(op, { payload, resolve, reject });
       this.sendAppend(op);
@@ -55,6 +56,7 @@ export class StreamClient {
   }
 
   end() {
+    this.ended = true;
     this.connection.unregister(this);
     for (const { reject } of this.ops.values()) reject(new Error(`stream ${this.scope} closed`));
     this.ops.clear();
