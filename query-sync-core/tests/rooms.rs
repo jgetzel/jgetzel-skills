@@ -263,3 +263,96 @@ fn randomized_viewers_converge_to_the_naive_model() {
         }
     }
 }
+
+#[test]
+fn viewers_with_the_same_pending_set_share_one_drain() {
+    let mut r = room();
+    let (a, _) = r.open();
+    let (b, _) = r.open();
+    r.join("x", "s1", 1, 0);
+    let (c, _) = r.open();
+    r.update("x", "s1", 1, 2, 0);
+    let (da, db, dc) = (r.drain_shared(a), r.drain_shared(b), r.drain_shared(c));
+    assert!(std::sync::Arc::ptr_eq(&da, &db));
+    assert_eq!(changed(&da), vec![("x", 2)]);
+    assert_eq!(*dc, *da);
+    r.update("x", "s1", 2, 3, 0);
+    let (da, dc) = (r.drain_shared(a), r.drain_shared(c));
+    assert!(std::sync::Arc::ptr_eq(&da, &dc));
+    assert_eq!(changed(&da), vec![("x", 3)]);
+}
+
+#[test]
+fn a_stalled_viewer_under_heavy_churn_still_gets_exactly_the_leaves_it_saw() {
+    let mut r = room();
+    for p in ["keep", "goes"] {
+        r.join(p, p, 0, 0);
+    }
+    let (stalled, _) = r.open();
+    let (fast, _) = r.open();
+    r.leave("goes", "goes");
+    for i in 0..3000 {
+        let p = format!("p{i}");
+        r.join(&p, &p, 0, 0);
+        if i % 3 > 0 {
+            r.leave(&p, &p);
+        }
+        r.drain(fast);
+        assert!(r.pending_len(stalled) <= 1 + i / 3 + 1);
+    }
+    let d = r.drain(stalled);
+    assert_eq!(d.left, vec!["goes"]);
+    assert_eq!(d.changed.len(), 1000);
+    assert_eq!(r.drain(stalled), nothing());
+}
+
+#[test]
+fn randomized_lagging_viewers_under_churn_converge_to_the_naive_model() {
+    for seed in 1..=30u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut room = Room::<u64>::new(u64::MAX);
+        let mut model: HashMap<String, u64> = HashMap::new();
+        let mut clients: Vec<(query_sync_core::rooms::Viewer, u64, HashMap<String, u64>)> = vec![];
+        for step in 0..4000u64 {
+            let p = format!("p{}", rng.below(40));
+            match rng.below(3) {
+                0 => {
+                    room.join(&p, &p, step, 0);
+                    model.insert(p, step);
+                }
+                1 => {
+                    if room.update(&p, &p, step, step, 0) {
+                        model.insert(p, step);
+                    }
+                }
+                _ => {
+                    room.leave(&p, &p);
+                    model.remove(&p);
+                }
+            }
+            match rng.below(40) {
+                0 => {
+                    let (r, snap) = room.open();
+                    let lag = [1, 4, 50, 2000][rng.below(4) as usize];
+                    clients.push((r, lag, snap.into_iter().collect()));
+                }
+                1 if clients.len() > 1 => {
+                    let (r, _, _) = clients.swap_remove(rng.below(clients.len() as u64) as usize);
+                    room.close(r);
+                }
+                _ => {}
+            }
+            for (r, lag, view) in clients.iter_mut() {
+                if rng.below(*lag) > 0 {
+                    continue;
+                }
+                let d = room.drain(*r);
+                for k in d.left {
+                    assert!(view.remove(&k).is_some(), "seed {seed}: left without known");
+                }
+                view.extend(d.changed);
+                assert_eq!(*view, model, "seed {seed}");
+            }
+        }
+    }
+}
