@@ -63,16 +63,16 @@ impl<P: Clone, S: Clone> Log<P, S> {
     ) -> Catchup<P, S> {
         let snapshot = self.snapshot.as_ref().filter(|s| after < s.seq).cloned();
         let after = snapshot.as_ref().map_or(after, |s| s.seq);
-        let mut tail = self.events.iter().filter(|e| e.seq > after).peekable();
-        let (mut events, mut used) = (Vec::new(), 0usize);
-        while let Some(e) = tail.next_if(|e| {
-            events.len() < limit
-                && (events.is_empty() || used.saturating_add(weigh(&e.payload)) <= bytes)
-        }) {
-            used = used.saturating_add(weigh(&e.payload));
+        let (mut events, mut used, mut more) = (Vec::new(), 0usize, false);
+        for e in self.events.iter().filter(|e| e.seq > after) {
+            let len = weigh(&e.payload);
+            if events.len() == limit || (!events.is_empty() && used.saturating_add(len) > bytes) {
+                more = true;
+                break;
+            }
+            used = used.saturating_add(len);
             events.push(e.clone());
         }
-        let more = tail.peek().is_some();
         Catchup {
             snapshot,
             events,
