@@ -1,5 +1,5 @@
 use crate::wire::{bytes, value, Message};
-use crate::{encode, Action, Error, Peer, Server, State};
+use crate::{encode, Action, Error, Peer, Scope, Server, State};
 use query_sync_core::records::{Outcome, Write};
 use serde_json::Value;
 use std::sync::Arc;
@@ -29,7 +29,7 @@ impl Server {
             }
         })?;
         if let Outcome::Applied { cursor } = o {
-            self.committed(st, &scope, cursor);
+            self.committed(st, &scope, &w, cursor);
         }
         Ok(Message::Pushed {
             scope,
@@ -38,20 +38,24 @@ impl Server {
         })
     }
 
-    fn committed(&self, st: &mut State, scope: &str, cursor: u64) {
+    fn committed(&self, st: &mut State, scope: &str, w: &Write, cursor: u64) {
         let State {
             records, scopes, ..
         } = st;
         let Some(sc) = scopes.get_mut(scope) else {
             return;
         };
-        let gone: Vec<(u64, bool)> = sc
-            .members
+        sc.decisions
+            .retain(|_, d| !w.changes.iter().any(|(k, _)| d.read.contains(k)));
+        let Scope {
+            members, decisions, ..
+        } = sc;
+        let gone: Vec<(u64, bool)> = members
             .values()
             .filter_map(|m| {
                 let checks: Result<Vec<bool>, Error> = m
-                    .actions()
-                    .map(|a| self.allowed(records, &m.peer.user, scope, a))
+                    .gates()
+                    .map(|g| self.allowed(records, decisions, &m.peer.user, scope, g))
                     .collect();
                 match checks {
                     Ok(c) if c.iter().all(|ok| *ok) => None,

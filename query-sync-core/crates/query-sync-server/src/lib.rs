@@ -9,7 +9,7 @@ use query_sync_core::records::Write;
 use query_sync_core::room::{Reader, Room};
 use query_sync_sqlite::{records::Store as Records, stream::Store as Streams};
 use serde_json::Value;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -84,20 +84,47 @@ struct Member {
 }
 
 impl Member {
-    fn actions(&self) -> impl Iterator<Item = Action<'static>> {
+    fn gates(&self) -> impl Iterator<Item = Gate> {
         [
-            self.watch.then_some(Action::Pull),
-            self.sub.map(|_| Action::Subscribe),
-            self.reader.map(|_| Action::Join),
+            self.watch.then_some(Gate::Pull),
+            self.sub.map(|_| Gate::Subscribe),
+            self.reader.map(|_| Gate::Join),
         ]
         .into_iter()
         .flatten()
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Gate {
+    Pull,
+    Append,
+    Subscribe,
+    Join,
+}
+
+impl Gate {
+    fn action(self) -> Action<'static> {
+        match self {
+            Gate::Pull => Action::Pull,
+            Gate::Append => Action::Append,
+            Gate::Subscribe => Action::Subscribe,
+            Gate::Join => Action::Join,
+        }
+    }
+}
+
+struct Decision {
+    allowed: bool,
+    read: Vec<String>,
+}
+
+type Decisions = HashMap<(String, Gate), Decision>;
+
 struct Scope {
     room: Room<Value>,
     members: HashMap<u64, Member>,
+    decisions: Decisions,
 }
 
 impl Scope {
@@ -105,6 +132,7 @@ impl Scope {
         Scope {
             room: Room::new(ROOM_TIMEOUT_MS),
             members: HashMap::new(),
+            decisions: HashMap::new(),
         }
     }
 
@@ -325,21 +353,29 @@ impl Server {
     fn allowed(
         &self,
         records: &Records,
+        decisions: &mut Decisions,
         user: &str,
         scope: &str,
-        action: Action,
+        gate: Gate,
     ) -> Result<bool, Error> {
+        if let Some(d) = decisions.get(&(user.to_string(), gate)) {
+            return Ok(d.allowed);
+        }
         let failed = Cell::new(None);
-        let ok = (self.policy)(user, scope, action, &|k| {
+        let read = RefCell::new(Vec::new());
+        let allowed = (self.policy)(user, scope, gate.action(), &|k| {
+            read.borrow_mut().push(k.to_string());
             records.get(scope, k).unwrap_or_else(|e| {
                 failed.set(Some(e));
                 None
             })
         });
-        match failed.into_inner() {
-            Some(e) => Err(e.into()),
-            None => Ok(ok),
+        if let Some(e) = failed.into_inner() {
+            return Err(e.into());
         }
+        let read = read.into_inner();
+        decisions.insert((user.to_string(), gate), Decision { allowed, read });
+        Ok(allowed)
     }
 
     fn handle(
@@ -356,13 +392,20 @@ impl Server {
             Request::Hello { .. } | Request::Update { .. } => None,
             Request::Push { scope, .. }
             | Request::Pull { scope, .. }
-            | Request::Watch { scope } => Some((scope, Action::Pull)),
-            Request::Append { scope, .. } => Some((scope, Action::Append)),
-            Request::Subscribe { scope, .. } => Some((scope, Action::Subscribe)),
-            Request::Join { scope, .. } => Some((scope, Action::Join)),
+            | Request::Watch { scope } => Some((scope, Gate::Pull)),
+            Request::Append { scope, .. } => Some((scope, Gate::Append)),
+            Request::Subscribe { scope, .. } => Some((scope, Gate::Subscribe)),
+            Request::Join { scope, .. } => Some((scope, Gate::Join)),
         };
-        if let Some((scope, action)) = gate {
-            if !self.allowed(&st.records, user, scope, action)? {
+        if let Some((scope, gate)) = gate {
+            let State {
+                records, scopes, ..
+            } = &mut *st;
+            let decisions = &mut scopes
+                .entry(scope.clone())
+                .or_insert_with(Scope::new)
+                .decisions;
+            if !self.allowed(records, decisions, user, scope, gate)? {
                 reply.send(encode(&denied(scope.clone(), "not allowed")));
                 return Ok(());
             }
