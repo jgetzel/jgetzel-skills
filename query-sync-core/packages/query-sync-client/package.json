@@ -5,5 +5,5 @@
   "type": "module",
   "main": "index.js",
   "types": "index.d.ts",
-  "files": ["index.js", "index.d.ts", "query_sync.wasm"]
+  "files": ["index.js", "connection.js", "records.js", "streams.js", "rooms.js", "index.d.ts", "query_sync.wasm"]
 }
