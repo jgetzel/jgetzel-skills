@@ -1,9 +1,11 @@
 use crate::wire::{bytes, value, Message};
-use crate::{denied, encode, Action, Error, Peer, Scope, Server};
+use crate::{denied, encode, Action, Error, Gate, Peer, Scope, Server, Shared};
 use query_sync_core::records::{Outcome, Write};
 use query_sync_sqlite::Get;
 use serde_json::Value;
 use std::sync::Arc;
+use tokio::sync::mpsc::OwnedPermit;
+use tokio_tungstenite::tungstenite::Utf8Bytes;
 
 impl Server {
     pub(crate) fn push(
@@ -109,6 +111,27 @@ impl Server {
                 .map(|(q, a)| (q, a.into_iter().map(|(k, v)| (k, value(&v))).collect()))
                 .collect(),
         })
+    }
+
+    pub(crate) fn reply_in(
+        &self,
+        sc: Option<Shared>,
+        user: &str,
+        scope: &str,
+        m: Message,
+        reply: OwnedPermit<Utf8Bytes>,
+    ) -> Result<(), Error> {
+        let Some(sc) = sc else {
+            reply.send(encode(&m));
+            return Ok(());
+        };
+        let mut sc = sc.blocking_lock();
+        let m = match self.allowed(&mut sc.decisions, user, scope, Gate::Pull)? {
+            true => m,
+            false => denied(scope.to_string(), "not allowed"),
+        };
+        reply.send(encode(&m));
+        Ok(())
     }
 }
 

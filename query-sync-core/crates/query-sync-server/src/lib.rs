@@ -386,13 +386,14 @@ impl Server {
                 pending,
             } = req
             {
-                let (s, p) = (self.clone(), peer.clone());
-                match spawn_blocking(move || s.pull(&p.user, scope, since, &queries, &pending))
-                    .await
-                {
-                    Ok(Ok(m)) => permit.send(encode(&m)),
-                    _ => break,
+                let (s, p, sc) = (self.clone(), peer.clone(), scopes.get(&scope).cloned());
+                let pulled = move || {
+                    let m = s.pull(&p.user, scope.clone(), since, &queries, &pending)?;
+                    s.reply_in(sc, &p.user, &scope, m, permit)
                 };
+                if !matches!(spawn_blocking(pulled).await, Ok(Ok(()))) {
+                    break;
+                }
                 continue;
             }
             let Some((scope, _)) = route(&req) else {

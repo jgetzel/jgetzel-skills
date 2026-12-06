@@ -1214,3 +1214,73 @@ async fn a_revoked_scope_frees_its_slot_under_max_scopes() {
         Message::Watching { scope: "s".into() }
     );
 }
+
+static PAUSE_BOBS_PULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn members_with_a_slow_pull(
+    user: &str,
+    scope: &str,
+    action: Action,
+    get: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> bool {
+    let allowed = members(user, scope, action, get);
+    if user == "bob"
+        && matches!(action, Action::Pull)
+        && PAUSE_BOBS_PULL.swap(false, std::sync::atomic::Ordering::SeqCst)
+    {
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    allowed
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_from_a_scope_reaches_a_user_after_revoked() {
+    let env = start_with(
+        "pull-after-revoke",
+        "s",
+        &["ann", "bob"],
+        members_with_a_slow_pull,
+    )
+    .await;
+    let mut ann = env.client("ann").await;
+    ann.ask(push("s", "secret", "doc/x", Some(json!("secret"))))
+        .await;
+    let mut bob = env.client("bob").await;
+    assert!(matches!(
+        bob.ask(watch("s")).await,
+        Message::Watching { .. }
+    ));
+
+    PAUSE_BOBS_PULL.store(true, std::sync::atomic::Ordering::SeqCst);
+    bob.send(pull("s", 0, &[])).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut app = env.client(APP).await;
+    app.ask(push("s", "revoke-bob", "members/bob", None)).await;
+
+    assert_eq!(bob.next().await, Message::Revoked { scope: "s".into() });
+    let after = bob.next().await;
+    assert!(
+        !matches!(after, Message::Pulled { .. }),
+        "after revoked: {after:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scope_a_user_was_revoked_from_does_not_count_toward_their_scope_limit() {
+    let env = start("revoked-slots", "z", &["bob"]).await;
+    let scopes = names("s", MAX_SCOPES);
+    for s in &scopes {
+        admit(&env, s, &["bob".into()]).await;
+    }
+    let mut bob = env.client("bob").await;
+    for s in &scopes {
+        assert!(matches!(bob.ask(watch(s)).await, Message::Watching { .. }));
+    }
+    let mut app = env.client(APP).await;
+    for s in &scopes {
+        app.ask(push(s, "revoke-bob", "members/bob", None)).await;
+        assert_eq!(bob.next().await, Message::Revoked { scope: s.clone() });
+    }
+    let z = bob.ask(watch("z")).await;
+    assert!(matches!(z, Message::Watching { .. }), "{z:?}");
+}
