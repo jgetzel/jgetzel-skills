@@ -6,7 +6,7 @@ pub mod wire;
 
 use futures_util::{SinkExt, StreamExt};
 use query_sync_core::records::Write;
-use query_sync_core::room::{Reader, Room};
+use query_sync_core::rooms::{Room, Viewer};
 use query_sync_sqlite::Store;
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
@@ -23,17 +23,20 @@ use tokio_tungstenite::tungstenite::protocol::{
     frame::coding::CloseCode, CloseFrame, WebSocketConfig,
 };
 use tokio_tungstenite::tungstenite::{Message as Frame, Utf8Bytes};
-use wire::{Message, Request};
+use wire::{Kind, Message, Request};
 
-pub use token::{mint, verify};
+pub use token::mint;
+use token::verify;
 
 pub const APP: &str = "@app";
 pub const QUEUE: usize = 64;
-pub const TICK_MS: u64 = 20;
-pub const PING_MS: u64 = 10_000;
+const TICK_MS: u64 = 20;
+const PING_MS: u64 = 10_000;
 pub const ROOM_TIMEOUT_MS: u64 = 30_000;
-pub const READ_BUFFER: usize = 4 * 1024;
+const RECORDS_RETRY_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+const READ_BUFFER: usize = 4 * 1024;
 pub const MAX_MESSAGE: usize = 1 << 20;
+pub const MAX_SCOPES: usize = 256;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Action<'a> {
@@ -81,7 +84,7 @@ struct Member {
     peer: Arc<Peer>,
     watch: bool,
     sub: Option<u64>,
-    reader: Option<Reader>,
+    viewer: Option<Viewer>,
 }
 
 impl Member {
@@ -89,7 +92,7 @@ impl Member {
         [
             self.watch.then_some(Gate::Pull),
             self.sub.map(|_| Gate::Subscribe),
-            self.reader.map(|_| Gate::Join),
+            self.viewer.map(|_| Gate::Join),
         ]
         .into_iter()
         .flatten()
@@ -142,17 +145,38 @@ impl Scope {
             peer: peer.clone(),
             watch: false,
             sub: None,
-            reader: None,
+            viewer: None,
         })
     }
 
     fn end(&mut self, c: u64) -> Option<Arc<Peer>> {
         let m = self.members.remove(&c)?;
-        if let Some(r) = m.reader {
+        if let Some(r) = m.viewer {
             self.room.close(r);
             self.room.leave(&m.peer.user, &c.to_string());
         }
         Some(m.peer)
+    }
+
+    fn close(&mut self, c: u64, kind: Kind) -> bool {
+        let Some(m) = self.members.get_mut(&c) else {
+            return false;
+        };
+        match kind {
+            Kind::Records => m.watch = false,
+            Kind::Streams => m.sub = None,
+            Kind::Rooms => {
+                if let Some(r) = m.viewer.take() {
+                    self.room.close(r);
+                    self.room.leave(&m.peer.user, &c.to_string());
+                }
+            }
+        }
+        if m.watch || m.sub.is_some() || m.viewer.is_some() {
+            return true;
+        }
+        self.members.remove(&c);
+        false
     }
 
     fn idle(&self) -> bool {
@@ -192,16 +216,15 @@ fn denied(scope: String, reason: impl ToString) -> Message {
     }
 }
 
-fn scope_of(req: &Request) -> Option<&String> {
+fn route(req: &Request) -> Option<(&String, Gate)> {
     match req {
-        Request::Hello { .. } => None,
-        Request::Push { scope, .. }
-        | Request::Pull { scope, .. }
-        | Request::Watch { scope }
-        | Request::Append { scope, .. }
-        | Request::Subscribe { scope, .. }
-        | Request::Join { scope, .. }
-        | Request::Update { scope, .. } => Some(scope),
+        Request::Hello { .. } | Request::Update { .. } | Request::Close { .. } => None,
+        Request::Push { scope, .. } | Request::Pull { scope, .. } | Request::Watch { scope } => {
+            Some((scope, Gate::Pull))
+        }
+        Request::Append { scope, .. } => Some((scope, Gate::Append)),
+        Request::Subscribe { scope, .. } => Some((scope, Gate::Subscribe)),
+        Request::Join { scope, .. } => Some((scope, Gate::Join)),
     }
 }
 
@@ -223,6 +246,16 @@ impl Server {
             loop {
                 t.tick().await;
                 s.tick(now_ms()).await;
+            }
+        });
+        let s = self.clone();
+        tokio::spawn(async move {
+            let mut t = tokio::time::interval(Duration::from_secs(60));
+            loop {
+                t.tick().await;
+                let s = s.clone();
+                let before = now_ms().saturating_sub(RECORDS_RETRY_MS);
+                let _ = spawn_blocking(move || s.store.forget(before)).await;
             }
         });
         loop {
@@ -335,24 +368,72 @@ impl Server {
             let Ok(permit) = tx.clone().reserve_owned().await else {
                 break;
             };
-            let Some(scope) = scope_of(&req) else {
+            if let Request::Close { scope, kind } = req {
+                let remains = match scopes.get(&scope) {
+                    Some(sc) => sc.lock().await.close(peer.id, kind),
+                    None => false,
+                };
+                if !remains {
+                    scopes.remove(&scope);
+                }
+                permit.send(encode(&Message::Closed { scope, kind }));
+                continue;
+            }
+            if let Request::Pull {
+                scope,
+                since,
+                queries,
+                pending,
+            } = req
+            {
+                let (s, p, sc) = (self.clone(), peer.clone(), scopes.get(&scope).cloned());
+                let pulled = move || {
+                    let m = s.pull(&p.user, scope.clone(), since, &queries, &pending)?;
+                    s.reply_in(sc, &p.user, &scope, m, permit)
+                };
+                if !matches!(spawn_blocking(pulled).await, Ok(Ok(()))) {
+                    break;
+                }
+                continue;
+            }
+            let Some((scope, _)) = route(&req) else {
                 permit.send(encode(&denied(String::new(), "already welcomed")));
                 continue;
             };
-            let sc = match scopes.get(scope) {
-                Some(sc) => sc.clone(),
-                None => {
-                    let sc = self.scope(scope);
-                    scopes.insert(scope.clone(), sc.clone());
-                    sc
+            let joins = matches!(
+                req,
+                Request::Watch { .. } | Request::Subscribe { .. } | Request::Join { .. }
+            );
+            if joins && !scopes.contains_key(scope) && scopes.len() >= MAX_SCOPES {
+                let mut gone = Vec::new();
+                for (name, sc) in &scopes {
+                    if !sc.lock().await.members.contains_key(&peer.id) {
+                        gone.push(name.clone());
+                    }
                 }
+                for name in gone {
+                    scopes.remove(&name);
+                }
+                if scopes.len() >= MAX_SCOPES {
+                    permit.send(encode(&denied(scope.clone(), "too many scopes")));
+                    continue;
+                }
+            }
+            let (sc, new) = match scopes.get(scope) {
+                Some(sc) => (sc.clone(), None),
+                None if !joins => (self.scope(scope), None),
+                None => (self.scope(scope), Some(scope.clone())),
             };
-            let (s, p) = (self.clone(), peer.clone());
-            if !matches!(
-                spawn_blocking(move || s.handle(&p, &mut sc.blocking_lock(), req, permit)).await,
-                Ok(Ok(()))
-            ) {
-                break;
+            let (s, p, shared) = (self.clone(), peer.clone(), sc.clone());
+            match spawn_blocking(move || s.handle(&p, &mut shared.blocking_lock(), req, permit))
+                .await
+            {
+                Ok(Ok(allowed)) => {
+                    if let Some(name) = new.filter(|_| allowed) {
+                        scopes.insert(name, sc);
+                    }
+                }
+                _ => break,
             }
         }
         writer.abort();
@@ -363,7 +444,6 @@ impl Server {
 
     fn allowed(
         &self,
-        store: &Store,
         decisions: &mut Decisions,
         user: &str,
         scope: &str,
@@ -376,7 +456,7 @@ impl Server {
         let read = RefCell::new(Vec::new());
         let allowed = (self.policy)(user, scope, gate.action(), &|k| {
             read.borrow_mut().push(k.to_string());
-            store.get(scope, k).unwrap_or_else(|e| {
+            self.store.get(scope, k).unwrap_or_else(|e| {
                 failed.set(Some(e));
                 None
             })
@@ -395,47 +475,31 @@ impl Server {
         sc: &mut Scope,
         req: Request,
         reply: OwnedPermit<Utf8Bytes>,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         let user = &peer.user[..];
         let now = now_ms();
-        let gate = match &req {
-            Request::Hello { .. } | Request::Update { .. } => None,
-            Request::Push { scope, .. }
-            | Request::Pull { scope, .. }
-            | Request::Watch { scope } => Some((scope, Gate::Pull)),
-            Request::Append { scope, .. } => Some((scope, Gate::Append)),
-            Request::Subscribe { scope, .. } => Some((scope, Gate::Subscribe)),
-            Request::Join { scope, .. } => Some((scope, Gate::Join)),
-        };
-        if let Some((scope, gate)) = gate {
-            if !self.allowed(&self.store, &mut sc.decisions, user, scope, gate)? {
+        if let Some((scope, gate)) = route(&req) {
+            if !self.allowed(&mut sc.decisions, user, scope, gate)? {
                 reply.send(encode(&denied(scope.clone(), "not allowed")));
-                return Ok(());
+                return Ok(false);
             }
         }
         let msg = match req {
-            Request::Hello { .. } => denied(String::new(), "already welcomed"),
             Request::Push { scope, id, changes } => self.push(sc, user, scope, id, changes)?,
-            Request::Pull {
-                scope,
-                since,
-                queries,
-                pending,
-            } => records::pull(&self.store, scope, since, &queries, &pending)?,
             Request::Watch { scope } => records::watch(sc, peer, scope),
             Request::Append { scope, op, payload } => {
-                streams::append(&self.store, sc, scope, op, payload, now)?
+                streams::append(&self.store, sc, user, scope, op, payload, now)?
             }
             Request::Subscribe { scope, after } => {
                 streams::subscribe(&self.store, sc, peer, scope, after)?
             }
             Request::Join { scope, value } => rooms::join(sc, peer, scope, value, now),
-            Request::Update { counter, value, .. } => {
-                rooms::update(sc, peer, counter, value, now);
-                return Ok(());
-            }
+            Request::Hello { .. }
+            | Request::Pull { .. }
+            | Request::Close { .. }
+            | Request::Update { .. } => unreachable!(),
         };
         reply.send(encode(&msg));
-        Ok(())
+        Ok(true)
     }
 }

@@ -1,8 +1,8 @@
 mod records;
-mod stream;
+mod streams;
 
 use query_sync_core::records::{Outcome, Pull, Write};
-use query_sync_core::stream::{Catchup, Event};
+use query_sync_core::streams::{Catchup, Event};
 use rusqlite::{Connection, Result, TransactionBehavior};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -12,7 +12,8 @@ const SCHEMA: &str = "
 PRAGMA journal_mode = WAL;
 CREATE TABLE IF NOT EXISTS record_scopes (
     scope TEXT PRIMARY KEY,
-    cursor INTEGER NOT NULL
+    cursor INTEGER NOT NULL,
+    floor INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS records (
     scope TEXT NOT NULL,
@@ -21,12 +22,15 @@ CREATE TABLE IF NOT EXISTS records (
     value BLOB,
     PRIMARY KEY (scope, key)
 );
-CREATE TABLE IF NOT EXISTS record_writes (
+DROP TABLE IF EXISTS record_writes;
+CREATE TABLE IF NOT EXISTS record_dedup (
     scope TEXT NOT NULL,
+    user TEXT NOT NULL,
     id TEXT NOT NULL,
     cursor INTEGER,
     refused TEXT,
-    PRIMARY KEY (scope, id)
+    at_ms INTEGER NOT NULL,
+    PRIMARY KEY (scope, user, id)
 );
 CREATE TABLE IF NOT EXISTS stream_scopes (
     scope TEXT PRIMARY KEY,
@@ -41,16 +45,21 @@ CREATE TABLE IF NOT EXISTS stream_events (
     payload BLOB NOT NULL,
     PRIMARY KEY (scope, seq)
 ) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS stream_ops (
+DROP TABLE IF EXISTS stream_ops;
+CREATE TABLE IF NOT EXISTS stream_dedup (
     scope TEXT NOT NULL,
+    user TEXT NOT NULL,
     op TEXT NOT NULL,
     seq INTEGER NOT NULL,
     at_ms INTEGER NOT NULL,
-    PRIMARY KEY (scope, op)
+    PRIMARY KEY (scope, user, op)
 ) WITHOUT ROWID;
 ";
 
-pub type Check<'a> = &'a dyn Fn(&str) -> Option<Vec<u8>>;
+const FORGET_CHUNK: usize = 1000;
+const FORGET_PAUSE: Duration = Duration::from_millis(1);
+
+pub type Get<'a> = &'a dyn Fn(&str) -> Option<Vec<u8>>;
 
 pub struct Store {
     path: PathBuf,
@@ -63,6 +72,16 @@ impl Store {
         let path = path.as_ref().to_path_buf();
         let writer = connect(&path)?;
         writer.execute_batch(SCHEMA)?;
+        let floored: bool = writer.query_row(
+            "SELECT count(*) FROM pragma_table_info('record_scopes') WHERE name = 'floor'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !floored {
+            writer.execute_batch(
+                "ALTER TABLE record_scopes ADD COLUMN floor INTEGER NOT NULL DEFAULT 0",
+            )?;
+        }
         Ok(Store {
             path,
             writer: Mutex::new(writer),
@@ -73,10 +92,24 @@ impl Store {
     pub fn write(
         &self,
         scope: &str,
+        user: &str,
         w: &Write,
-        check: impl FnOnce(&Write, Check) -> std::result::Result<(), String>,
+        now_ms: u64,
+        check: impl FnOnce(&Write, Get) -> std::result::Result<(), String>,
     ) -> Result<Outcome> {
-        self.writing(|tx| records::write(tx, scope, w, check))
+        self.writing(|tx| records::write(tx, scope, user, w, now_ms, check))
+    }
+
+    pub fn forget(&self, before_ms: u64) -> Result<()> {
+        while self.writing(|tx| records::forget_writes(tx, before_ms, FORGET_CHUNK))?
+            == FORGET_CHUNK
+        {
+            std::thread::sleep(FORGET_PAUSE);
+        }
+        while self.writing(|tx| records::forget_deletes(tx, FORGET_CHUNK))? == FORGET_CHUNK {
+            std::thread::sleep(FORGET_PAUSE);
+        }
+        Ok(())
     }
 
     pub fn get(&self, scope: &str, key: &str) -> Result<Option<Vec<u8>>> {
@@ -86,19 +119,44 @@ impl Store {
     pub fn pull(
         &self,
         scope: &str,
+        user: &str,
         since: u64,
         queries: &[String],
         pending: &[String],
     ) -> Result<Pull> {
-        self.reading(|tx| records::pull(tx, scope, since, queries, pending, || {}))
+        self.reading(|tx| records::pull(tx, scope, user, since, queries, pending, || {}))
     }
 
-    pub fn append(&self, scope: &str, op: &str, payload: &[u8], now_ms: u64) -> Result<u64> {
-        self.writing(|tx| stream::append(tx, scope, op, payload, now_ms))
+    pub fn pull_if(
+        &self,
+        scope: &str,
+        user: &str,
+        since: u64,
+        queries: &[String],
+        pending: &[String],
+        allowed: impl FnOnce(Get) -> bool,
+    ) -> Result<Option<Pull>> {
+        self.reading(|tx| {
+            if !records::reading(tx, scope, allowed)? {
+                return Ok(None);
+            }
+            records::pull(tx, scope, user, since, queries, pending, || {}).map(Some)
+        })
     }
 
-    pub fn read(&self, scope: &str, after: u64) -> Result<Catchup<Vec<u8>, Vec<u8>>> {
-        self.reading(|tx| stream::read(tx, scope, after))
+    pub fn append(
+        &self,
+        scope: &str,
+        user: &str,
+        op: &str,
+        payload: &[u8],
+        now_ms: u64,
+    ) -> Result<u64> {
+        self.writing(|tx| streams::append(tx, scope, user, op, payload, now_ms))
+    }
+
+    pub fn read(&self, scope: &str, after: u64, limit: usize) -> Result<Catchup<Vec<u8>, Vec<u8>>> {
+        self.reading(|tx| streams::read(tx, scope, after, limit))
     }
 
     pub fn compact(
@@ -108,7 +166,7 @@ impl Store {
         forget_before_ms: u64,
         fold: impl FnOnce(Option<Vec<u8>>, &[Event<Vec<u8>>]) -> Vec<u8>,
     ) -> Result<()> {
-        self.writing(|tx| stream::compact(tx, scope, upto, forget_before_ms, fold))
+        self.writing(|tx| streams::compact(tx, scope, upto, forget_before_ms, fold))
     }
 
     fn writing<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {

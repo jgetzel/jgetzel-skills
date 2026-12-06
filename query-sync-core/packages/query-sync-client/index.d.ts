@@ -84,6 +84,7 @@ export class RecordsClient {
   addQuery(query: string): void;
   view(query: string): { rows: [string, Json][]; writes: Write[] };
   state(): RecordsState;
+  close(): void;
 }
 
 export interface StreamEvent {
@@ -107,6 +108,7 @@ export class StreamClient {
   );
   readonly last: bigint;
   append(payload: Json, op?: string): Promise<number>;
+  close(): void;
 }
 
 export class RoomClient {
@@ -121,4 +123,5 @@ export class RoomClient {
   );
   readonly participants: Map<string, Json>;
   update(value: Json): void;
+  close(): void;
 }

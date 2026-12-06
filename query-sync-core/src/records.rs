@@ -22,8 +22,8 @@ pub struct Pull {
     pub answers: Vec<(String, Answer)>,
 }
 
-pub fn answer_all(since: u64, cursor: u64) -> bool {
-    since == 0 || since > cursor
+pub fn answer_all(since: u64, cursor: u64, floor: u64) -> bool {
+    since == 0 || since > cursor || since < floor
 }
 
 #[derive(Default)]
@@ -86,7 +86,7 @@ impl Records {
                 Some((id.clone(), o.clone()))
             })
             .collect();
-        let all = answer_all(since, self.cursor) || since < self.floor;
+        let all = answer_all(since, self.cursor, self.floor);
         let answers = queries
             .iter()
             .filter(|p| all || self.under(p).any(|(_, (c, _))| *c > since))

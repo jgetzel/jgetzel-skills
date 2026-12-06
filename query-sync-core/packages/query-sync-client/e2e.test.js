@@ -145,3 +145,49 @@ test("removing a member ends their room and stream while the others continue", a
   assert.equal(B.events.length, 6);
   assert.equal(B.room.participants.get("A").x, 2);
 });
+
+test("a long stream catch-up reaches a new reader complete, in order and once while appends continue", async () => {
+  const scope = "long";
+  const admin = new RecordsClient(people.app.connection, { kernel, scope });
+  admin.push([["members/A", true], ["members/B", true]]);
+  await until(() => admin.state().outbox.length === 0, "admission to the long stream");
+  const writer = new StreamClient(people.B.connection, { kernel, scope });
+  const before = 2100;
+  const during = 200;
+  await Promise.all(Array.from({ length: before }, (_, i) => writer.append(i)));
+  const seen = [];
+  new StreamClient(attach("A"), { kernel, scope, onEvent: (event) => seen.push(event.seq) });
+  await Promise.all(Array.from({ length: during }, (_, i) => writer.append(before + i)));
+  await until(() => seen.length >= before + during, "the whole stream");
+  assert.deepEqual(
+    seen,
+    Array.from({ length: before + during }, (_, i) => i + 1),
+  );
+});
+
+test("closing a room and a stream ends them for the server without disconnecting, and a reconnect does not reopen them", async () => {
+  const scope = "zone";
+  const admin = new RecordsClient(people.app.connection, { kernel, scope });
+  admin.push([["members/A", true], ["members/B", true]]);
+  await until(() => admin.state().outbox.length === 0, "admission to the zone");
+  const a = attach("A");
+  const aEvents = [];
+  const aRoom = new RoomClient(a, { scope, value: { x: 1 } });
+  const aStream = new StreamClient(a, { kernel, scope, onEvent: (event) => aEvents.push(event.payload) });
+  const bRoom = new RoomClient(people.B.connection, { scope, value: { x: 2 } });
+  const bStream = new StreamClient(people.B.connection, { kernel, scope });
+  await until(() => bRoom.participants.has("A") && aRoom.participants.has("B"), "both in the zone room");
+  await bStream.append("before");
+  await until(() => aEvents.length === 1, "A to receive the first event");
+
+  aRoom.close();
+  aStream.close();
+  await until(() => !bRoom.participants.has("A"), "B to see A leave");
+  await bStream.append("after");
+  a.ws.close();
+  await until(() => a.up, "A to reconnect");
+  await sleep(300);
+  assert.equal(bRoom.participants.has("A"), false);
+  assert.deepEqual(aEvents, ["before"]);
+  assert.equal(a.channels.size, 0);
+});

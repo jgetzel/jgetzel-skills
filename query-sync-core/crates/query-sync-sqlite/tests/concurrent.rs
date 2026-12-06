@@ -1,13 +1,16 @@
 mod common;
+#[path = "../../../tests/writes/mod.rs"]
+mod writes;
 
 use common::{Rng, TempDb};
 use query_sync_core::records::{Outcome, Pull, Write};
-use query_sync_core::stream::Catchup;
+use query_sync_core::streams::Catchup;
 use query_sync_sqlite::Store;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
+use writes::accept;
 
 const SCOPES: [&str; 3] = ["s0", "s1", "s2"];
 const WRITERS: usize = 4;
@@ -18,10 +21,6 @@ fn put(id: &str) -> Write {
         id: id.into(),
         changes: vec![(format!("w/{id}"), Some(id.as_bytes().to_vec()))],
     }
-}
-
-fn accept(_: &Write, _: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<(), String> {
-    Ok(())
 }
 
 fn cursor(o: Outcome) -> u64 {
@@ -44,15 +43,20 @@ fn writer(store: &Store, t: usize) -> Written {
     for i in 0..STEPS {
         let id = format!("{t}-{i}");
         let rs = i % SCOPES.len();
-        let c = cursor(store.write(SCOPES[rs], &put(&id), accept).unwrap());
+        let c = cursor(store.write(SCOPES[rs], "u", &put(&id), 0, accept).unwrap());
         let es = (i + 1) % SCOPES.len();
-        let seq = store.append(SCOPES[es], &id, id.as_bytes(), 0).unwrap();
+        let seq = store
+            .append(SCOPES[es], "u", &id, id.as_bytes(), 0)
+            .unwrap();
         if i % 10 == 9 {
             let (_, old, oc) = &w.records[i - 3];
-            let again = store.write(SCOPES[rs], &put(old), accept).unwrap();
+            let again = store.write(SCOPES[rs], "u", &put(old), 0, accept).unwrap();
             assert_eq!(again, Outcome::Applied { cursor: *oc });
             let (_, old, os) = &w.events[i - 3];
-            assert_eq!(store.append(SCOPES[es], old, b"retry", 0).unwrap(), *os);
+            assert_eq!(
+                store.append(SCOPES[es], "u", old, b"retry", 0).unwrap(),
+                *os
+            );
         }
         w.records.push((rs, id.clone(), c));
         w.events.push((es, id, seq));
@@ -78,10 +82,12 @@ fn reader(store: &Store, seed: u64, done: &AtomicUsize) -> Seen {
                     format!("{t}-{i}")
                 })
                 .collect();
-            let p = store.pull(SCOPES[s], 0, &["w/".into()], &pending).unwrap();
+            let p = store
+                .pull(SCOPES[s], "u", 0, &["w/".into()], &pending)
+                .unwrap();
             pulls.push((s, pending, p));
         } else {
-            reads.push((s, store.read(SCOPES[s], 0).unwrap()));
+            reads.push((s, store.read(SCOPES[s], 0, usize::MAX).unwrap()));
         }
     }
     (pulls, reads)
@@ -188,12 +194,12 @@ fn concurrent_writes_appends_pulls_and_reads_lose_nothing_and_every_pull_is_one_
 fn a_read_does_not_wait_for_an_open_write() {
     let db = TempDb::new("concurrent-open-write");
     let store = Arc::new(Store::open(db.path()).unwrap());
-    store.write("s", &put("a"), accept).unwrap();
+    store.write("s", "u", &put("a"), 0, accept).unwrap();
     let outcome = store
-        .write("s", &put("b"), |_, _| {
+        .write("s", "u", &put("b"), 0, |_, _| {
             let (tx, rx) = mpsc::channel();
             let s = store.clone();
-            std::thread::spawn(move || tx.send(s.pull("s", 0, &["w/".into()], &[]).unwrap()));
+            std::thread::spawn(move || tx.send(s.pull("s", "u", 0, &["w/".into()], &[]).unwrap()));
             let p = rx
                 .recv_timeout(Duration::from_secs(5))
                 .expect("the read waited for the write");

@@ -1,4 +1,4 @@
-use query_sync_core::{records, stream};
+use query_sync_core::{records, streams};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -40,6 +40,18 @@ pub enum Request {
         counter: u64,
         value: Value,
     },
+    Close {
+        scope: String,
+        kind: Kind,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Records,
+    Streams,
+    Rooms,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -95,6 +107,8 @@ pub enum Message {
         scope: String,
         snapshot: Option<Snapshot>,
         events: Vec<Event>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        more: bool,
     },
     Event {
         scope: String,
@@ -112,6 +126,10 @@ pub enum Message {
     },
     Revoked {
         scope: String,
+    },
+    Closed {
+        scope: String,
+        kind: Kind,
     },
     Denied {
         scope: String,
@@ -136,8 +154,8 @@ impl From<records::Outcome> for Outcome {
     }
 }
 
-impl From<stream::Event<Vec<u8>>> for Event {
-    fn from(e: stream::Event<Vec<u8>>) -> Event {
+impl From<streams::Event<Vec<u8>>> for Event {
+    fn from(e: streams::Event<Vec<u8>>) -> Event {
         Event {
             seq: e.seq,
             op: e.op,
@@ -146,8 +164,8 @@ impl From<stream::Event<Vec<u8>>> for Event {
     }
 }
 
-impl From<stream::Snapshot<Vec<u8>>> for Snapshot {
-    fn from(s: stream::Snapshot<Vec<u8>>) -> Snapshot {
+impl From<streams::Snapshot<Vec<u8>>> for Snapshot {
+    fn from(s: streams::Snapshot<Vec<u8>>) -> Snapshot {
         Snapshot {
             seq: s.seq,
             state: value(&s.state),
@@ -228,6 +246,16 @@ mod tests {
             },
             r#"{"type":"update","scope":"board","counter":4,"value":[3,4]}"#,
         );
+        for (kind, name) in [
+            (Kind::Records, "records"),
+            (Kind::Streams, "streams"),
+            (Kind::Rooms, "rooms"),
+        ] {
+            pins(
+                Request::Close { scope: s(), kind },
+                &format!(r#"{{"type":"close","scope":"board","kind":"{name}"}}"#),
+            );
+        }
     }
 
     #[test]
@@ -293,6 +321,7 @@ mod tests {
                     op: "o0".into(),
                     payload: json!(1),
                 }],
+                more: false,
             },
             r#"{"type":"catchup","scope":"board","snapshot":{"seq":6,"state":{"n":6}},"events":[{"seq":7,"op":"o0","payload":1}]}"#,
         );
@@ -301,8 +330,22 @@ mod tests {
                 scope: s(),
                 snapshot: None,
                 events: vec![],
+                more: false,
             },
             r#"{"type":"catchup","scope":"board","snapshot":null,"events":[]}"#,
+        );
+        pins(
+            Message::Catchup {
+                scope: s(),
+                snapshot: None,
+                events: vec![Event {
+                    seq: 1,
+                    op: "o0".into(),
+                    payload: json!(1),
+                }],
+                more: true,
+            },
+            r#"{"type":"catchup","scope":"board","snapshot":null,"events":[{"seq":1,"op":"o0","payload":1}],"more":true}"#,
         );
         pins(
             Message::Event {
@@ -333,6 +376,13 @@ mod tests {
         pins(
             Message::Revoked { scope: s() },
             r#"{"type":"revoked","scope":"board"}"#,
+        );
+        pins(
+            Message::Closed {
+                scope: s(),
+                kind: Kind::Rooms,
+            },
+            r#"{"type":"closed","scope":"board","kind":"rooms"}"#,
         );
         pins(
             Message::Denied {

@@ -1,7 +1,7 @@
 use crate::child::Child;
 use crate::ws::{append, ask, client, clients, hammer, one_and_many, op_at};
 use crate::{names, Args};
-use query_sync_server::wire::{Message, Request};
+use query_sync_server::wire::{Event, Message, Request};
 use std::time::Instant;
 
 pub async fn streams(a: &Args) {
@@ -22,13 +22,23 @@ pub async fn streams(a: &Args) {
     .await;
     let mut reader = client(url, &users[0]).await;
     let start = Instant::now();
-    let subscribe = Request::Subscribe {
-        scope: "big".into(),
-        after: 0,
-    };
-    let Message::Catchup { events, .. } = ask(&mut reader, &subscribe).await else {
-        panic!("no catchup")
-    };
+    let mut events = Vec::new();
+    loop {
+        let subscribe = Request::Subscribe {
+            scope: "big".into(),
+            after: events.last().map_or(0, |e: &Event| e.seq),
+        };
+        let Message::Catchup {
+            events: page, more, ..
+        } = ask(&mut reader, &subscribe).await
+        else {
+            panic!("no catchup")
+        };
+        events.extend(page);
+        if !more {
+            break;
+        }
+    }
     let catchup = start.elapsed();
     println!(
         "c={c} s={s} appends={} e={} append_one_per_s={one:.0} append_many_per_s={many:.0} fill_per_s={fill:.0} catchup_ms={:.1} catchup_events={}",

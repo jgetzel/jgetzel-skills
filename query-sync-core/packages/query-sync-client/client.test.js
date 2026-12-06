@@ -259,6 +259,30 @@ test("a stream subscribes from the reader's last sequence", () => {
   assert.deepEqual(online().take("subscribe"), [{ type: "subscribe", scope: "s", after: 7 }]);
 });
 
+test("a long catch-up arrives complete, in order, without gap or duplicate, a page at a time", () => {
+  const { online, events, stream } = streamRig();
+  const socket = online();
+  const page = (from, to, more) => ({
+    type: "catchup",
+    scope: "s",
+    snapshot: null,
+    events: Array.from({ length: to - from + 1 }, (_, i) => ({ seq: from + i, op: "o", payload: 0 })),
+    ...(more ? { more: true } : {}),
+  });
+  socket.reply(page(1, 3, true));
+  socket.reply(ev(9));
+  socket.reply(page(4, 6, true));
+  socket.reply(page(7, 8, false));
+  socket.reply(ev(8));
+  socket.reply(ev(9));
+  assert.deepEqual(
+    socket.take("subscribe").map((m) => m.after),
+    [0, 3, 6],
+  );
+  assert.deepEqual(events, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  assert.equal(stream.last, 9n);
+});
+
 test("catchup applies the snapshot then the events through the reader", () => {
   const { online, events, snapshots, stream } = streamRig();
   const socket = online();
@@ -392,6 +416,99 @@ test("revoked and denied are surfaced and stop the rejoin", async () => {
   const socket = second.online();
   socket.reply({ type: "denied", scope: "r", reason: "not a member" });
   assert.deepEqual(second.ended, [{ type: "denied", reason: "not a member" }]);
+});
+
+test("close sends one close per channel, unregisters it and nothing is re-established after a reconnect", async () => {
+  const r = rig();
+  const recs = records(r.connection);
+  const stream = new StreamClient(r.connection, { kernel, scope: "s" });
+  const room = new RoomClient(r.connection, { scope: "r", value: [0] });
+  const first = r.online();
+  recs.close();
+  stream.close();
+  room.close();
+  assert.deepEqual(first.take("close"), [
+    { type: "close", scope: "b", kind: "records" },
+    { type: "close", scope: "s", kind: "streams" },
+    { type: "close", scope: "r", kind: "rooms" },
+  ]);
+  assert.equal(r.connection.channels.size, 0);
+  room.update([1]);
+  assert.deepEqual(first.take("update"), []);
+  first.close();
+  await sleep();
+  const second = r.sockets[1];
+  second.open();
+  assert.deepEqual(second.types(), ["hello"]);
+});
+
+test("a close while offline sends nothing and the channel stays closed", async () => {
+  const { stream, sockets, online } = streamRig();
+  stream.close();
+  const socket = online();
+  assert.deepEqual(socket.types(), ["hello"]);
+  assert.equal(sockets.length, 1);
+});
+
+test("closed is a reply: the next reply still reaches its own channel", () => {
+  const r = rig();
+  const denied = [];
+  records(r.connection, { onDenied: (m) => denied.push(m.type) });
+  const stream = new StreamClient(r.connection, { kernel, scope: "s" });
+  const socket = r.online();
+  assert.deepEqual(socket.types(), ["hello", "watch", "pull", "subscribe"]);
+  stream.close();
+  socket.reply({ type: "watching", scope: "b" });
+  socket.reply({ type: "pulled", scope: "b", cursor: 0, acks: [], answers: [["", []]] });
+  socket.reply({ type: "catchup", scope: "s", snapshot: null, events: [] });
+  socket.reply({ type: "closed", scope: "s", kind: "streams" });
+  assert.deepEqual(r.connection.expected, []);
+  assert.deepEqual(denied, []);
+});
+
+test("closing rejects pending appends and settled waiters instead of leaving them hanging", async () => {
+  const r = rig();
+  const recs = records(r.connection);
+  const stream = new StreamClient(r.connection, { kernel, scope: "s", newId: counter() });
+  r.online();
+  const appended = stream.append(1);
+  const settled = recs.settled(recs.push([["doc/x", 1]]));
+  stream.close();
+  recs.close();
+  await assert.rejects(appended, /closed/);
+  await assert.rejects(settled, /closed/);
+});
+
+test("after revoked or denied a channel drops itself and is not re-established", async () => {
+  const r = rig();
+  const seen = [];
+  records(r.connection, { onDenied: (m) => seen.push(`records:${m.type}`) });
+  new StreamClient(r.connection, { kernel, scope: "s", onDenied: (m) => seen.push(`streams:${m.type}`) });
+  new RoomClient(r.connection, { scope: "b", value: [0], onEnded: (m) => seen.push(`rooms:${m.type}`) });
+  const first = r.online();
+  first.reply({ type: "revoked", scope: "b" });
+  first.reply({ type: "denied", scope: "s", reason: "not allowed" });
+  assert.deepEqual(seen.sort(), ["records:revoked", "rooms:revoked", "streams:denied"]);
+  assert.equal(r.connection.channels.size, 0);
+  first.close();
+  await sleep();
+  r.sockets[1].open();
+  assert.deepEqual(r.sockets[1].types(), ["hello"]);
+});
+
+test("a pulled that arrives after revoked is dropped", () => {
+  const r = rig();
+  const changes = [];
+  const recs = records(r.connection, { onChange: (s) => changes.push(s) });
+  const first = r.online();
+  assert.deepEqual(first.types(), ["hello", "watch", "pull"]);
+  first.reply({ type: "watching", scope: "b" });
+  first.reply({ type: "revoked", scope: "b" });
+  first.reply(pulled(2, [], [["", [["doc/x", "secret"]]]]));
+  first.reply({ type: "denied", scope: "b", reason: "not allowed" });
+  assert.deepEqual(recs.view("").rows, []);
+  assert.equal(changes.length, 0);
+  assert.equal(r.connection.expected.length, 0);
 });
 
 test("the package ships every module the client imports", async () => {

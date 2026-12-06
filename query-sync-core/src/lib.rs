@@ -1,6 +1,6 @@
 pub mod records;
-pub mod room;
-pub mod stream;
+pub mod rooms;
+pub mod streams;
 
 #[derive(Clone, Copy)]
 pub struct Pend {
