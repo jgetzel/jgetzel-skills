@@ -35,6 +35,7 @@ struct Participant {
     slow: bool,
     base: Instant,
     go: Arc<Barrier>,
+    done: Arc<Barrier>,
 }
 
 async fn participant(p: Participant) -> Seen {
@@ -95,6 +96,7 @@ async fn participant(p: Participant) -> Seen {
             break;
         }
     }
+    p.done.wait().await;
     drop(sender.await.unwrap());
     seen
 }
@@ -195,6 +197,7 @@ pub async fn rooms(a: &Args, default_rooms: u64, default_n: u64) {
     let sends = secs * hz;
     let loaders: usize = loads.iter().filter(|l| l.0 > 0).map(|l| l.3.len()).sum();
     let go = Arc::new(Barrier::new(joins.len() + loaders + 1));
+    let done = Arc::new(Barrier::new(joins.len()));
     let base = Instant::now();
     let sampler = tokio::spawn(sample_mem(server.pid(), secs, go.clone()));
     let loading: Vec<_> = loads
@@ -236,6 +239,7 @@ pub async fn rooms(a: &Args, default_rooms: u64, default_n: u64) {
                 slow: is_slow,
                 base,
                 go: go.clone(),
+                done: done.clone(),
             }));
             (is_slow, task)
         })
