@@ -1,5 +1,5 @@
 use crate::wire::{bytes, value, Message};
-use crate::{denied, encode, Action, Peer, Server, State};
+use crate::{encode, Action, Error, Peer, Server, State};
 use query_sync_core::records::{Outcome, Write};
 use serde_json::Value;
 use std::sync::Arc;
@@ -12,7 +12,7 @@ impl Server {
         scope: String,
         id: String,
         changes: Vec<(String, Option<Value>)>,
-    ) -> Message {
+    ) -> Result<Message, Error> {
         let w = Write {
             id,
             changes: changes
@@ -21,26 +21,21 @@ impl Server {
                 .collect(),
         };
         let policy = self.policy;
-        let written = st.records.write(&scope, &w, |w, get| {
+        let o = st.records.write(&scope, &w, |w, get| {
             if policy(user, &scope, Action::Push(w), get) {
                 Ok(())
             } else {
                 Err("not allowed".into())
             }
-        });
-        match written {
-            Err(e) => denied(scope, e),
-            Ok(o) => {
-                if let Outcome::Applied { cursor } = o {
-                    self.committed(st, &scope, cursor);
-                }
-                Message::Pushed {
-                    scope,
-                    id: w.id,
-                    outcome: o.into(),
-                }
-            }
+        })?;
+        if let Outcome::Applied { cursor } = o {
+            self.committed(st, &scope, cursor);
         }
+        Ok(Message::Pushed {
+            scope,
+            id: w.id,
+            outcome: o.into(),
+        })
     }
 
     fn committed(&self, st: &mut State, scope: &str, cursor: u64) {
@@ -50,21 +45,30 @@ impl Server {
         let Some(sc) = scopes.get_mut(scope) else {
             return;
         };
-        let gone: Vec<u64> = sc
+        let gone: Vec<(u64, bool)> = sc
             .members
             .values()
-            .filter(|m| {
-                !m.actions()
-                    .all(|a| self.allowed(records, &m.peer.user, scope, a))
+            .filter_map(|m| {
+                let checks: Result<Vec<bool>, Error> = m
+                    .actions()
+                    .map(|a| self.allowed(records, &m.peer.user, scope, a))
+                    .collect();
+                match checks {
+                    Ok(c) if c.iter().all(|ok| *ok) => None,
+                    Ok(_) => Some((m.peer.id, true)),
+                    Err(_) => Some((m.peer.id, false)),
+                }
             })
-            .map(|m| m.peer.id)
             .collect();
         let revoked = encode(&Message::Revoked {
             scope: scope.to_string(),
         });
-        for c in gone {
-            if let Some(peer) = sc.end(c) {
+        for (c, checked) in gone {
+            let Some(peer) = sc.end(c) else { continue };
+            if checked {
                 peer.send_or_kill(revoked.clone());
+            } else {
+                peer.writer.abort();
             }
         }
         let hint = encode(&Message::Hint {
@@ -83,20 +87,18 @@ pub(crate) fn pull(
     since: u64,
     queries: &[String],
     pending: &[String],
-) -> Message {
-    match st.records.pull(&scope, since, queries, pending) {
-        Err(e) => denied(scope, e),
-        Ok(p) => Message::Pulled {
-            scope,
-            cursor: p.cursor,
-            acks: p.acks.into_iter().map(|(i, o)| (i, o.into())).collect(),
-            answers: p
-                .answers
-                .into_iter()
-                .map(|(q, a)| (q, a.into_iter().map(|(k, v)| (k, value(&v))).collect()))
-                .collect(),
-        },
-    }
+) -> Result<Message, Error> {
+    let p = st.records.pull(&scope, since, queries, pending)?;
+    Ok(Message::Pulled {
+        scope,
+        cursor: p.cursor,
+        acks: p.acks.into_iter().map(|(i, o)| (i, o.into())).collect(),
+        answers: p
+            .answers
+            .into_iter()
+            .map(|(q, a)| (q, a.into_iter().map(|(k, v)| (k, value(&v))).collect()))
+            .collect(),
+    })
 }
 
 pub(crate) fn watch(st: &mut State, peer: &Arc<Peer>, scope: String) -> Message {
