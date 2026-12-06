@@ -608,7 +608,7 @@ async fn a_store_error_closes_the_connection_instead_of_answering_denied() {
     ann.send(append("s", "o1")).await;
     closed(&mut ann).await;
 
-    db.execute_batch("DROP TABLE record_writes").unwrap();
+    db.execute_batch("DROP TABLE record_dedup").unwrap();
     let mut ann = env.client("ann").await;
     ann.send(push("s", "w1", "doc/x", Some(json!(1)))).await;
     closed(&mut ann).await;

@@ -21,13 +21,15 @@ impl Server {
                 .collect(),
         };
         let policy = self.policy;
-        let o = self.store.write(&scope, &w, |w, get| {
-            if policy(user, &scope, Action::Push(w), get) {
-                Ok(())
-            } else {
-                Err("not allowed".into())
-            }
-        })?;
+        let o = self
+            .store
+            .write(&scope, user, &w, crate::now_ms(), |w, get| {
+                if policy(user, &scope, Action::Push(w), get) {
+                    Ok(())
+                } else {
+                    Err("not allowed".into())
+                }
+            })?;
         if let Outcome::Applied { cursor } = o {
             self.committed(sc, &scope, &w, cursor);
         }
@@ -81,12 +83,13 @@ impl Server {
 
 pub(crate) fn pull(
     store: &Store,
+    user: &str,
     scope: String,
     since: u64,
     queries: &[String],
     pending: &[String],
 ) -> Result<Message, Error> {
-    let p = store.pull(&scope, since, queries, pending)?;
+    let p = store.pull(&scope, user, since, queries, pending)?;
     Ok(Message::Pulled {
         scope,
         cursor: p.cursor,

@@ -259,7 +259,7 @@ fn records_and_streams_share_one_file_and_reads_do_not_block_writes() {
         id: "w".into(),
         changes: vec![("k".into(), Some(b"v".to_vec()))],
     };
-    records.write("board", &w, |_, _| Ok(())).unwrap();
+    records.write("board", "u", &w, 0, |_, _| Ok(())).unwrap();
     reader.execute_batch("COMMIT").unwrap();
     drop((events, records));
 
@@ -269,7 +269,7 @@ fn records_and_streams_share_one_file_and_reads_do_not_block_writes() {
         payloads(&events.read("board", 0).unwrap()),
         vec![b"1".to_vec()]
     );
-    let pull = records.pull("board", 0, &["k".into()], &[]).unwrap();
+    let pull = records.pull("board", "u", 0, &["k".into()], &[]).unwrap();
     assert_eq!(
         pull.answers,
         vec![("k".into(), vec![("k".into(), b"v".to_vec())])]
