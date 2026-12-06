@@ -75,14 +75,14 @@ export class RecordsClient {
 
   settled(id) {
     if (this.outbox.some((w) => w.id === id)) {
-      return new Promise((resolve) => this.waiting.set(id, [...(this.waiting.get(id) ?? []), resolve]));
+      return new Promise((resolve, reject) => this.waiting.set(id, [...(this.waiting.get(id) ?? []), { resolve, reject }]));
     }
     if (this.applied.some((w) => w.id === id)) return Promise.resolve({ applied: true });
     return Promise.reject(new Error(`unknown write ${id}`));
   }
 
   settle(id, outcome) {
-    this.waiting.get(id)?.forEach((resolve) => resolve(outcome));
+    this.waiting.get(id)?.forEach(({ resolve }) => resolve(outcome));
     this.waiting.delete(id);
   }
 
@@ -132,6 +132,19 @@ export class RecordsClient {
     this.sent.clear();
   }
 
+  close() {
+    this.end();
+    this.connection.send({ type: "close", scope: this.scope, kind: this.kind });
+  }
+
+  end() {
+    this.connection.unregister(this);
+    for (const waiters of this.waiting.values()) {
+      waiters.forEach(({ reject }) => reject(new Error(`records ${this.scope} closed`)));
+    }
+    this.waiting.clear();
+  }
+
   ack(acks) {
     const live = acks.filter(([id]) => this.outbox.some((w) => w.id === id));
     const refused = live.filter(([, outcome]) => outcome.refused);
@@ -164,10 +177,9 @@ export class RecordsClient {
       this.pump();
     } else if (msg.type === "pulled") {
       this.pulled(msg);
-    } else if (msg.type === "denied") {
+    } else if (msg.type === "denied" || msg.type === "revoked") {
       this.pulling = null;
-      this.onDenied(msg);
-    } else if (msg.type === "revoked") {
+      this.end();
       this.onDenied(msg);
     }
   }
