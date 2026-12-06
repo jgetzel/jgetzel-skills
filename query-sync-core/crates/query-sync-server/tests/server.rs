@@ -804,8 +804,12 @@ async fn a_subscriber_that_joins_during_a_burst_of_appends_sees_no_gap_and_no_du
                     .await;
                 while let Some(m) = c.recv().await {
                     match m {
-                        Message::Catchup { events, .. } => {
-                            seen.extend(events.iter().map(|e| e.seq))
+                        Message::Catchup { events, more, .. } => {
+                            seen.extend(events.iter().map(|e| e.seq));
+                            if more {
+                                c.send(subscribe("feed", seen.last().copied().unwrap_or(0)))
+                                    .await;
+                            }
                         }
                         m => seen.push(seq(&m)),
                     }
