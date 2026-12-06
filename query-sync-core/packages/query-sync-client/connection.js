@@ -70,6 +70,7 @@ export class Connection {
       return;
     }
     const head = this.expected.shift();
+    if (msg.type === "closed") return;
     if (msg.type === "welcome") {
       this.attempt = 0;
       this.user = msg.user;
