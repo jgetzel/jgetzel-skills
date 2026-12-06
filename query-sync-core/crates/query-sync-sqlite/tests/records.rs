@@ -1,28 +1,16 @@
 mod common;
+#[path = "../../../tests/writes/mod.rs"]
+mod writes;
 
 use common::{Rng, TempDb};
 use query_sync_core::records::{Outcome, Records, Write};
 use query_sync_core::{lays, receive, Pend};
 use query_sync_sqlite::Store;
 use std::collections::HashMap;
-
-fn put(id: &str, key: &str, v: &str) -> Write {
-    Write {
-        id: id.into(),
-        changes: vec![(key.into(), Some(v.as_bytes().to_vec()))],
-    }
-}
-
-fn accept(_: &Write, _: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<(), String> {
-    Ok(())
-}
+use writes::{accept, put, strs};
 
 fn refuse(_: &Write, _: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<(), String> {
     Err("locked".into())
-}
-
-fn strs(v: &[&str]) -> Vec<String> {
-    v.iter().map(|s| s.to_string()).collect()
 }
 
 fn one(key: &str, v: &str) -> Vec<(String, Vec<u8>)> {
