@@ -3,7 +3,9 @@ mod temp_db;
 
 use futures_util::{SinkExt, StreamExt};
 use query_sync_server::wire::{Message, Outcome, Request};
-use query_sync_server::{members, mint, now_ms, Server, APP, MAX_MESSAGE, QUEUE, ROOM_TIMEOUT_MS};
+use query_sync_server::{
+    members, mint, now_ms, Action, Policy, Server, APP, MAX_MESSAGE, QUEUE, ROOM_TIMEOUT_MS,
+};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,8 +25,12 @@ struct Env {
 }
 
 async fn start(name: &str, scope: &str, users: &[&str]) -> Env {
+    start_with(name, scope, users, members).await
+}
+
+async fn start_with(name: &str, scope: &str, users: &[&str], policy: Policy) -> Env {
     let db = TempDb::new(&format!("server-{name}"));
-    let server = Server::new(db.path(), SECRET.to_vec(), members).unwrap();
+    let server = Server::new(db.path(), SECRET.to_vec(), policy).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}", listener.local_addr().unwrap());
     tokio::spawn(server.clone().run(listener));
@@ -601,6 +607,51 @@ async fn a_store_error_closes_the_connection_instead_of_answering_denied() {
 
     db.execute_batch("DROP TABLE records").unwrap();
     let mut ann = env.client("ann").await;
-    ann.send(watch("s")).await;
+    ann.send(join("s", json!(0))).await;
     closed(&mut ann).await;
+}
+
+fn unless_banned(
+    user: &str,
+    scope: &str,
+    action: Action,
+    get: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> bool {
+    members(user, scope, action, get) && get(&format!("banned/{user}")).is_none()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn revocation_follows_any_key_the_policy_read() {
+    let env = start_with("any-key", "s", &["ann", "bob"], unless_banned).await;
+    let mut bob = env.client("bob").await;
+    bob.ask(watch("s")).await;
+    bob.ask(subscribe("s", 0)).await;
+    bob.ask(join("s", json!(0))).await;
+    let mut ann = env.client("ann").await;
+
+    let c = cursor(&ann.ask(push("s", "w1", "doc/x", Some(json!(1)))).await);
+    assert_eq!(
+        bob.until(|m| !matches!(m, Message::Room { .. })).await,
+        Message::Hint {
+            scope: "s".into(),
+            cursor: c
+        }
+    );
+
+    ann.ask(push("s", "ban", "banned/bob", Some(json!(true))))
+        .await;
+    assert_eq!(
+        bob.until(|m| !matches!(m, Message::Room { .. })).await,
+        Message::Revoked { scope: "s".into() }
+    );
+    assert!(matches!(
+        bob.ask(pull("s", 0, &[])).await,
+        Message::Denied { .. }
+    ));
+
+    ann.ask(push("s", "unban", "banned/bob", None)).await;
+    assert!(matches!(
+        bob.ask(pull("s", 0, &[])).await,
+        Message::Pulled { .. }
+    ));
 }
