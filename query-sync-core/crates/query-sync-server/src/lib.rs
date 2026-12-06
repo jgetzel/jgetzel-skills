@@ -23,7 +23,7 @@ use tokio_tungstenite::tungstenite::protocol::{
     frame::coding::CloseCode, CloseFrame, WebSocketConfig,
 };
 use tokio_tungstenite::tungstenite::{Message as Frame, Utf8Bytes};
-use wire::{Message, Request};
+use wire::{Kind, Message, Request};
 
 pub use token::{mint, verify};
 
@@ -157,6 +157,27 @@ impl Scope {
         Some(m.peer)
     }
 
+    fn close(&mut self, c: u64, kind: Kind) -> bool {
+        let Some(m) = self.members.get_mut(&c) else {
+            return false;
+        };
+        match kind {
+            Kind::Records => m.watch = false,
+            Kind::Streams => m.sub = None,
+            Kind::Rooms => {
+                if let Some(r) = m.reader.take() {
+                    self.room.close(r);
+                    self.room.leave(&m.peer.user, &c.to_string());
+                }
+            }
+        }
+        if m.watch || m.sub.is_some() || m.reader.is_some() {
+            return true;
+        }
+        self.members.remove(&c);
+        false
+    }
+
     fn idle(&self) -> bool {
         self.members.is_empty() && self.room.is_empty()
     }
@@ -197,7 +218,7 @@ fn denied(scope: String, reason: impl ToString) -> Message {
 fn route(req: &Request) -> Option<(&String, Option<Gate>)> {
     match req {
         Request::Hello { .. } => None,
-        Request::Update { scope, .. } => Some((scope, None)),
+        Request::Update { scope, .. } | Request::Close { scope, .. } => Some((scope, None)),
         Request::Push { scope, .. } | Request::Pull { scope, .. } | Request::Watch { scope } => {
             Some((scope, Some(Gate::Pull)))
         }
@@ -347,6 +368,17 @@ impl Server {
             let Ok(permit) = tx.clone().reserve_owned().await else {
                 break;
             };
+            if let Request::Close { scope, kind } = req {
+                let remains = match scopes.get(&scope) {
+                    Some(sc) => sc.lock().await.close(peer.id, kind),
+                    None => false,
+                };
+                if !remains {
+                    scopes.remove(&scope);
+                }
+                permit.send(encode(&Message::Closed { scope, kind }));
+                continue;
+            }
             if let Request::Pull {
                 scope,
                 since,
@@ -371,13 +403,24 @@ impl Server {
                 req,
                 Request::Watch { .. } | Request::Subscribe { .. } | Request::Join { .. }
             );
-            let (sc, new) = match scopes.get(scope) {
-                Some(sc) => (sc.clone(), None),
-                None if !joins => (self.scope(scope), None),
-                None if scopes.len() >= MAX_SCOPES => {
+            if joins && !scopes.contains_key(scope) && scopes.len() >= MAX_SCOPES {
+                let mut gone = Vec::new();
+                for (name, sc) in &scopes {
+                    if !sc.lock().await.members.contains_key(&peer.id) {
+                        gone.push(name.clone());
+                    }
+                }
+                for name in gone {
+                    scopes.remove(&name);
+                }
+                if scopes.len() >= MAX_SCOPES {
                     permit.send(encode(&denied(scope.clone(), "too many scopes")));
                     continue;
                 }
+            }
+            let (sc, new) = match scopes.get(scope) {
+                Some(sc) => (sc.clone(), None),
+                None if !joins => (self.scope(scope), None),
                 None => (self.scope(scope), Some(scope.clone())),
             };
             let (s, p, shared) = (self.clone(), peer.clone(), sc.clone());
@@ -443,7 +486,7 @@ impl Server {
         let msg = match req {
             Request::Hello { .. } => denied(String::new(), "already welcomed"),
             Request::Push { scope, id, changes } => self.push(sc, user, scope, id, changes)?,
-            Request::Pull { .. } => unreachable!(),
+            Request::Pull { .. } | Request::Close { .. } => unreachable!(),
             Request::Watch { scope } => records::watch(sc, peer, scope),
             Request::Append { scope, op, payload } => {
                 streams::append(&self.store, sc, user, scope, op, payload, now)?

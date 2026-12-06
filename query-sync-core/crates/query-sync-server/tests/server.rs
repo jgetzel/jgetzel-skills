@@ -2,7 +2,7 @@
 mod temp_db;
 
 use futures_util::{SinkExt, StreamExt};
-use query_sync_server::wire::{Message, Outcome, Request};
+use query_sync_server::wire::{Kind, Message, Outcome, Request};
 use query_sync_server::{
     members, mint, now_ms, Action, Policy, Server, APP, MAX_MESSAGE, MAX_SCOPES, QUEUE,
     ROOM_TIMEOUT_MS,
@@ -1109,4 +1109,108 @@ async fn a_pull_racing_its_revocation_returns_nothing_committed_after_it() {
             }
         }
     }
+}
+
+fn close(scope: &str, kind: Kind) -> Request {
+    Request::Close {
+        scope: scope.into(),
+        kind,
+    }
+}
+
+fn closed_reply(scope: &str, kind: Kind) -> Message {
+    Message::Closed {
+        scope: scope.into(),
+        kind,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_one_channel_ends_only_that_membership_and_the_room_sees_a_leave() {
+    let env = start("close", "hall", &["ann", "bob"]).await;
+    let mut ann = env.client("ann").await;
+    ann.ask(join("hall", json!(0))).await;
+    let mut bob = env.client("bob").await;
+    bob.ask(watch("hall")).await;
+    bob.ask(subscribe("hall", 0)).await;
+    bob.ask(join("hall", json!(0))).await;
+    ann.until(
+        |m| matches!(m, Message::Room { changed, .. } if changed.iter().any(|(p, _)| p == "bob")),
+    )
+    .await;
+
+    assert_eq!(
+        bob.ask(close("hall", Kind::Rooms)).await,
+        closed_reply("hall", Kind::Rooms)
+    );
+    ann.left_soon("bob").await;
+    let c = cursor(&ann.ask(push("hall", "w1", "doc/x", Some(json!(1)))).await);
+    assert_eq!(
+        bob.until(|m| !matches!(m, Message::Room { .. })).await,
+        Message::Hint {
+            scope: "hall".into(),
+            cursor: c
+        }
+    );
+
+    assert_eq!(
+        bob.ask(close("hall", Kind::Records)).await,
+        closed_reply("hall", Kind::Records)
+    );
+    ann.ask(push("hall", "w2", "doc/x", Some(json!(2)))).await;
+    let s = seq(&ann.ask(append("hall", "o1")).await);
+    match bob.until(|m| !matches!(m, Message::Room { .. })).await {
+        Message::Event { event, .. } => assert_eq!(event.seq, s),
+        m => panic!("expected only the event, got {m:?}"),
+    }
+
+    assert_eq!(
+        bob.ask(close("hall", Kind::Streams)).await,
+        closed_reply("hall", Kind::Streams)
+    );
+    ann.ask(append("hall", "o2")).await;
+    ann.ask(push("hall", "w3", "doc/x", Some(json!(3)))).await;
+    bob.send(close("never", Kind::Streams)).await;
+    assert_eq!(bob.next().await, closed_reply("never", Kind::Streams));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_every_channel_in_a_scope_frees_its_slot_under_max_scopes() {
+    let env = start("close-slot", "s", &[]).await;
+    let mut app = env.client(APP).await;
+    for i in 0..MAX_SCOPES {
+        app.ask(watch(&format!("y{i}"))).await;
+    }
+    app.ask(subscribe("y0", 0)).await;
+    assert_eq!(reason(&app.ask(watch("new")).await), "too many scopes");
+    app.ask(close("y0", Kind::Records)).await;
+    assert_eq!(reason(&app.ask(watch("new")).await), "too many scopes");
+    app.ask(close("y0", Kind::Streams)).await;
+    assert_eq!(
+        app.ask(watch("new")).await,
+        Message::Watching {
+            scope: "new".into()
+        }
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revoked_scope_frees_its_slot_under_max_scopes() {
+    let env = start("revoke-slot", "s", &["bob"]).await;
+    let mut app = env.client(APP).await;
+    let names = names("y", MAX_SCOPES);
+    for scope in &names {
+        admit(&env, scope, &["bob".into()]).await;
+    }
+    let mut bob = env.client("bob").await;
+    for scope in &names {
+        bob.ask(watch(scope)).await;
+    }
+    assert_eq!(reason(&bob.ask(watch("s")).await), "too many scopes");
+    app.ask(push("y0", "revoke-bob", "members/bob", None)).await;
+    bob.until(|m| matches!(m, Message::Revoked { .. })).await;
+    assert_eq!(
+        bob.ask(watch("s")).await,
+        Message::Watching { scope: "s".into() }
+    );
 }
