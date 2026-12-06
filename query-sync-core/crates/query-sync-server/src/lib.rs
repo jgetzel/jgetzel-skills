@@ -446,7 +446,7 @@ impl Server {
             Request::Pull { .. } => unreachable!(),
             Request::Watch { scope } => records::watch(sc, peer, scope),
             Request::Append { scope, op, payload } => {
-                streams::append(&self.store, sc, scope, op, payload, now)?
+                streams::append(&self.store, sc, user, scope, op, payload, now)?
             }
             Request::Subscribe { scope, after } => {
                 streams::subscribe(&self.store, sc, peer, scope, after)?
