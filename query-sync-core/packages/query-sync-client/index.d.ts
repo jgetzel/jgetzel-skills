@@ -11,7 +11,7 @@ export interface StreamReader {
   load(seq: bigint): void;
 }
 
-export function includeAcked(answers: number[][], acked: number[]): number[][];
+export function includeAcked<T>(answers: T[][], acked: T[]): T[][];
 
 export interface Kernel {
   receive(done: number[], pending: number[], applied: number[]): { pending: number[]; applied: number[] };
