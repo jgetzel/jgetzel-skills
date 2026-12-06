@@ -140,3 +140,43 @@ pub(crate) fn watch(sc: &mut Scope, peer: &Arc<Peer>, scope: String) -> Message 
     sc.member(peer).watch = true;
     Message::Watching { scope }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::QUEUE;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::mpsc;
+
+    static CHECKING: AtomicBool = AtomicBool::new(false);
+
+    fn signals(_: &str, _: &str, _: Action, _: Get) -> bool {
+        CHECKING.store(true, Ordering::Release);
+        true
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pull_reply_is_queued_before_its_scope_lock_is_free_again() {
+        let server = Server::new(Path::new(":memory:"), Vec::new(), signals).unwrap();
+        let sc = server.scope("hall");
+        let (tx, mut rx) = mpsc::channel(QUEUE);
+        let permit = tx.reserve_owned().await.unwrap();
+        let (s, shared) = (server.clone(), sc.clone());
+        let m = Message::Watching {
+            scope: "hall".into(),
+        };
+        let reply =
+            tokio::task::spawn_blocking(move || s.reply_in(Some(shared), "ann", "hall", m, permit));
+        while !CHECKING.load(Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+        let locked = sc.scope.lock().await;
+        assert!(
+            rx.try_recv().is_ok(),
+            "a revocation taking the lock now would reach the client before this reply"
+        );
+        drop(locked);
+        reply.await.unwrap().unwrap();
+    }
+}
