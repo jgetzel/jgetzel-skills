@@ -45,13 +45,18 @@ fn writer(store: &Store, t: usize) -> Written {
         let rs = i % SCOPES.len();
         let c = cursor(store.write(SCOPES[rs], "u", &put(&id), 0, accept).unwrap());
         let es = (i + 1) % SCOPES.len();
-        let seq = store.append(SCOPES[es], &id, id.as_bytes(), 0).unwrap();
+        let seq = store
+            .append(SCOPES[es], "u", &id, id.as_bytes(), 0)
+            .unwrap();
         if i % 10 == 9 {
             let (_, old, oc) = &w.records[i - 3];
             let again = store.write(SCOPES[rs], "u", &put(old), 0, accept).unwrap();
             assert_eq!(again, Outcome::Applied { cursor: *oc });
             let (_, old, os) = &w.events[i - 3];
-            assert_eq!(store.append(SCOPES[es], old, b"retry", 0).unwrap(), *os);
+            assert_eq!(
+                store.append(SCOPES[es], "u", old, b"retry", 0).unwrap(),
+                *os
+            );
         }
         w.records.push((rs, id.clone(), c));
         w.events.push((es, id, seq));

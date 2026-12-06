@@ -45,12 +45,14 @@ CREATE TABLE IF NOT EXISTS stream_events (
     payload BLOB NOT NULL,
     PRIMARY KEY (scope, seq)
 ) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS stream_ops (
+DROP TABLE IF EXISTS stream_ops;
+CREATE TABLE IF NOT EXISTS stream_dedup (
     scope TEXT NOT NULL,
+    user TEXT NOT NULL,
     op TEXT NOT NULL,
     seq INTEGER NOT NULL,
     at_ms INTEGER NOT NULL,
-    PRIMARY KEY (scope, op)
+    PRIMARY KEY (scope, user, op)
 ) WITHOUT ROWID;
 ";
 
@@ -142,8 +144,15 @@ impl Store {
         })
     }
 
-    pub fn append(&self, scope: &str, op: &str, payload: &[u8], now_ms: u64) -> Result<u64> {
-        self.writing(|tx| streams::append(tx, scope, op, payload, now_ms))
+    pub fn append(
+        &self,
+        scope: &str,
+        user: &str,
+        op: &str,
+        payload: &[u8],
+        now_ms: u64,
+    ) -> Result<u64> {
+        self.writing(|tx| streams::append(tx, scope, user, op, payload, now_ms))
     }
 
     pub fn read(&self, scope: &str, after: u64, limit: usize) -> Result<Catchup<Vec<u8>, Vec<u8>>> {

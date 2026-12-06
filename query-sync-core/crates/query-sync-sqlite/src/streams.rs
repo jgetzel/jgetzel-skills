@@ -6,13 +6,14 @@ use crate::sql;
 pub(crate) fn append(
     tx: &Connection,
     scope: &str,
+    user: &str,
     op: &str,
     payload: &[u8],
     now_ms: u64,
 ) -> Result<u64> {
     let known: Option<u64> = tx
-        .prepare_cached("SELECT seq FROM stream_ops WHERE scope = ?1 AND op = ?2")?
-        .query_row(params![scope, op], |r| r.get(0))
+        .prepare_cached("SELECT seq FROM stream_dedup WHERE scope = ?1 AND user = ?2 AND op = ?3")?
+        .query_row(params![scope, user, op], |r| r.get(0))
         .optional()?;
     if let Some(seq) = known {
         return Ok(seq);
@@ -27,8 +28,10 @@ pub(crate) fn append(
         "INSERT INTO stream_events (scope, seq, op, payload) VALUES (?1, ?2, ?3, ?4)",
     )?
     .execute(params![scope, seq, op, payload])?;
-    tx.prepare_cached("INSERT INTO stream_ops (scope, op, seq, at_ms) VALUES (?1, ?2, ?3, ?4)")?
-        .execute(params![scope, op, seq, sql(now_ms)])?;
+    tx.prepare_cached(
+        "INSERT INTO stream_dedup (scope, user, op, seq, at_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?
+    .execute(params![scope, user, op, seq, sql(now_ms)])?;
     Ok(seq)
 }
 
@@ -83,7 +86,7 @@ pub(crate) fn compact(
         tx.prepare_cached("DELETE FROM stream_events WHERE scope = ?1 AND seq <= ?2")?
             .execute(params![scope, upto])?;
     }
-    tx.prepare_cached("DELETE FROM stream_ops WHERE scope = ?1 AND seq <= ?2 AND at_ms < ?3")?
+    tx.prepare_cached("DELETE FROM stream_dedup WHERE scope = ?1 AND seq <= ?2 AND at_ms < ?3")?
         .execute(params![scope, upto.max(from), sql(forget_before_ms)])?;
     Ok(())
 }

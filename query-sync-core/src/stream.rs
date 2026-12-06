@@ -25,7 +25,7 @@ pub struct Log<P, S> {
     head: u64,
     snapshot: Option<Snapshot<S>>,
     events: Vec<Event<P>>,
-    ops: HashMap<String, (u64, u64)>,
+    ops: HashMap<(String, String), (u64, u64)>,
 }
 
 impl<P, S> Default for Log<P, S> {
@@ -40,12 +40,13 @@ impl<P, S> Default for Log<P, S> {
 }
 
 impl<P: Clone, S: Clone> Log<P, S> {
-    pub fn append(&mut self, op: &str, payload: P, now_ms: u64) -> u64 {
-        if let Some(&(seq, _)) = self.ops.get(op) {
+    pub fn append(&mut self, user: &str, op: &str, payload: P, now_ms: u64) -> u64 {
+        let id = (user.to_string(), op.to_string());
+        if let Some(&(seq, _)) = self.ops.get(&id) {
             return seq;
         }
         self.head += 1;
-        self.ops.insert(op.to_string(), (self.head, now_ms));
+        self.ops.insert(id, (self.head, now_ms));
         self.events.push(Event {
             seq: self.head,
             op: op.to_string(),
