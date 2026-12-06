@@ -5,7 +5,7 @@ export interface Pend {
 
 export type Offer = "apply" | "ignore" | "gap";
 
-export declare class StreamReader {
+export interface StreamReader {
   last: bigint;
   offer(seq: bigint): Offer;
   load(seq: bigint): void;
@@ -22,7 +22,7 @@ export interface Kernel {
   lays(inc: number[], applied: number[], pending: Pend[]): number[];
   cursorOf(stored: number, had: number | null): number;
   newer(a: number | null, o: number | null): boolean;
-  StreamReader: typeof StreamReader;
+  StreamReader: new () => StreamReader;
 }
 
 export function load(
@@ -95,7 +95,7 @@ export class StreamClient {
     options: {
       kernel: Kernel;
       scope: string;
-      last?: number;
+      last?: number | bigint;
       newId?: () => string;
       onEvent?: (event: StreamEvent) => void;
       onSnapshot?: (snapshot: { seq: number; state: Json }) => void;

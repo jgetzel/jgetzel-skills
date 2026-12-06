@@ -350,3 +350,10 @@ test("revoked and denied are surfaced and stop the rejoin", async () => {
   socket.reply({ type: "denied", scope: "r", reason: "not a member" });
   assert.deepEqual(second.ended, [{ type: "denied", reason: "not a member" }]);
 });
+
+test("the package ships every module the client imports", async () => {
+  const { readdir } = await import("node:fs/promises");
+  const { files } = JSON.parse(await readFile(new URL("./package.json", import.meta.url), "utf8"));
+  const modules = (await readdir(new URL(".", import.meta.url))).filter((f) => f.endsWith(".js") && !f.endsWith(".test.js"));
+  assert.deepEqual(modules.filter((f) => !files.includes(f)), []);
+});
