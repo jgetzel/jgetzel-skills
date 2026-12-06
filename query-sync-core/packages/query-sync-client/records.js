@@ -65,6 +65,7 @@ export class RecordsClient {
   }
 
   push(changes) {
+    if (this.ended) throw new Error(`records ${this.scope} closed`);
     const write = { id: this.newId(), changes };
     this.outbox.push(write);
     this.writes.set(write.id, write);
@@ -74,6 +75,7 @@ export class RecordsClient {
   }
 
   settled(id) {
+    if (this.ended) return Promise.reject(new Error(`records ${this.scope} closed`));
     if (this.outbox.some((w) => w.id === id)) {
       return new Promise((resolve, reject) => this.waiting.set(id, [...(this.waiting.get(id) ?? []), { resolve, reject }]));
     }
@@ -98,7 +100,7 @@ export class RecordsClient {
   }
 
   pump() {
-    if (!this.connection.up || this.pulling) return;
+    if (!this.connection.up || this.pulling || this.ended) return;
     const all = [...this.queries];
     const missing = all.filter((q) => !this.answers.has(q));
     const full = missing.length === all.length && all.length > 0;
@@ -138,6 +140,7 @@ export class RecordsClient {
   }
 
   end() {
+    this.ended = true;
     this.connection.unregister(this);
     for (const waiters of this.waiting.values()) {
       waiters.forEach(({ reject }) => reject(new Error(`records ${this.scope} closed`)));
@@ -148,13 +151,7 @@ export class RecordsClient {
   ack(acks) {
     const live = acks.filter(([id]) => this.outbox.some((w) => w.id === id));
     const refused = live.filter(([, outcome]) => outcome.refused);
-    for (const [id, outcome] of refused) {
-      const write = this.writes.get(id);
-      this.outbox = this.outbox.filter((w) => w.id !== id);
-      this.writes.delete(id);
-      this.onRefused({ id, changes: write.changes, reason: outcome.refused.reason });
-      this.settle(id, { refused: { reason: outcome.refused.reason } });
-    }
+    for (const [id, outcome] of refused) this.refuse(id, outcome.refused.reason);
     const done = live.filter(([, outcome]) => outcome.applied).map(([id]) => this.num(id));
     const next = this.kernel.receive(
       done,
@@ -166,7 +163,15 @@ export class RecordsClient {
     this.applied = this.toIds(next.applied).map((id) => this.writes.get(id));
   }
 
-  handle(msg) {
+  refuse(id, reason) {
+    const write = this.writes.get(id);
+    this.outbox = this.outbox.filter((w) => w.id !== id);
+    this.writes.delete(id);
+    this.onRefused({ id, changes: write.changes, reason });
+    this.settle(id, { refused: { reason } });
+  }
+
+  handle(msg, request) {
     if (msg.type === "pushed") {
       this.ack([[msg.id, msg.outcome]]);
       if (msg.outcome.applied) this.hinted = Math.max(this.hinted, msg.outcome.applied.cursor);
@@ -177,6 +182,11 @@ export class RecordsClient {
       this.pump();
     } else if (msg.type === "pulled") {
       this.pulled(msg);
+    } else if (msg.type === "denied" && request?.type === "push") {
+      if (this.outbox.some((w) => w.id === request.id)) this.refuse(request.id, msg.reason);
+      this.onChange(this.state());
+    } else if (msg.type === "denied" && request?.type === "pull") {
+      this.pulling = null;
     } else if (msg.type === "denied" || msg.type === "revoked") {
       this.pulling = null;
       this.end();

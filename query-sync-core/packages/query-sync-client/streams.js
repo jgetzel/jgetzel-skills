@@ -29,6 +29,7 @@ export class StreamClient {
   }
 
   append(payload, op = this.newId()) {
+    if (this.ended) return Promise.reject(new Error(`stream ${this.scope} closed`));
     return new Promise((resolve, reject) => {
       this.ops.set(op, { payload, resolve, reject });
       this.sendAppend(op);
@@ -55,6 +56,7 @@ export class StreamClient {
   }
 
   end() {
+    this.ended = true;
     this.connection.unregister(this);
     for (const { reject } of this.ops.values()) reject(new Error(`stream ${this.scope} closed`));
     this.ops.clear();
@@ -67,7 +69,7 @@ export class StreamClient {
     return offer !== "gap";
   }
 
-  handle(msg) {
+  handle(msg, request) {
     if (msg.type === "appended") {
       this.ops.get(msg.op)?.resolve(msg.seq);
       this.ops.delete(msg.op);
@@ -81,6 +83,9 @@ export class StreamClient {
       if (whole && msg.more && this.waiting === 0) this.subscribe();
     } else if (msg.type === "event") {
       if (this.waiting === 0) this.apply(msg);
+    } else if (msg.type === "denied" && request?.type === "append") {
+      this.ops.get(request.op)?.reject(new Error(`append ${request.op} denied: ${msg.reason}`));
+      this.ops.delete(request.op);
     } else {
       this.waiting = 0;
       this.end();

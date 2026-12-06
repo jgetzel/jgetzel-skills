@@ -1346,3 +1346,44 @@ async fn nothing_from_a_scope_reaches_a_user_after_revoked() {
         "after revoked: {after:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_mid_catch_up_keeps_its_slot_under_max_scopes() {
+    let env = start("paging-slot", "s", &[]).await;
+    let mut app = env.client(APP).await;
+    for i in 0..1001 {
+        app.ask(append("st", &format!("o{i}"))).await;
+    }
+    for i in 0..MAX_SCOPES - 1 {
+        assert!(matches!(
+            app.ask(watch(&format!("y{i}"))).await,
+            Message::Watching { .. }
+        ));
+    }
+    let Message::Catchup { more: true, .. } = app.ask(subscribe("st", 0)).await else {
+        panic!("a first page with more");
+    };
+    let joined = app.ask(join("zz", json!(0))).await;
+    let next = app.ask(subscribe("st", 1000)).await;
+    assert!(
+        matches!(next, Message::Catchup { .. }),
+        "{next:?} after {joined:?}"
+    );
+    assert_eq!(reason(&joined), "too many scopes");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revocation_between_catch_up_pages_ends_the_catch_up_with_revoked() {
+    let env = start("paging-revoked", "s", &["bob"]).await;
+    let mut app = env.client(APP).await;
+    for i in 0..1001 {
+        app.ask(append("s", &format!("o{i}"))).await;
+    }
+    let mut bob = env.client("bob").await;
+    let Message::Catchup { more: true, .. } = bob.ask(subscribe("s", 0)).await else {
+        panic!("a first page with more");
+    };
+    app.ask(push("s", "out-bob", "members/bob", None)).await;
+    assert_eq!(bob.next().await, Message::Revoked { scope: "s".into() });
+    assert_eq!(reason(&bob.ask(subscribe("s", 1000)).await), "not allowed");
+}

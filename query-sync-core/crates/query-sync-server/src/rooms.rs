@@ -1,7 +1,7 @@
 use crate::wire::Message;
 use crate::{encode, Peer, Scope, Server};
 use serde_json::Value;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio_tungstenite::tungstenite::Utf8Bytes;
 
@@ -10,14 +10,22 @@ impl Server {
         for (scope, sc) in self.shared() {
             if !sc.ticking.swap(true, Ordering::AcqRel) {
                 tokio::spawn(async move {
+                    let _ticking = Ticking(&sc.ticking);
                     tick(&scope, &mut *sc.lock().await, now_ms);
-                    sc.ticking.store(false, Ordering::Release);
                 });
             }
         }
         let mut scopes = self.scopes.lock().unwrap();
         scopes
             .retain(|_, sc| Arc::strong_count(sc) > 1 || sc.try_lock().is_ok_and(|sc| !sc.idle()));
+    }
+}
+
+struct Ticking<'a>(&'a AtomicBool);
+
+impl Drop for Ticking<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -124,6 +132,31 @@ mod tests {
             .await
             .expect("the tick drains the scope once it is free")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_tick_task_that_panics_or_is_cancelled_clears_its_flag() {
+        let (_server, sc, _rx) = hall().await;
+        sc.ticking.store(true, Ordering::Release);
+        let s = sc.clone();
+        let _ = tokio::spawn(async move {
+            let _ticking = Ticking(&s.ticking);
+            panic!("a tick that panics");
+        })
+        .await;
+        assert!(!sc.ticking.load(Ordering::Acquire));
+        sc.ticking.store(true, Ordering::Release);
+        let busy = sc.lock().await;
+        let s = sc.clone();
+        let pending = tokio::spawn(async move {
+            let _ticking = Ticking(&s.ticking);
+            let _ = s.lock().await;
+        });
+        tokio::task::yield_now().await;
+        pending.abort();
+        let _ = pending.await;
+        assert!(!sc.ticking.load(Ordering::Acquire));
+        drop(busy);
     }
 
     #[tokio::test]
