@@ -61,3 +61,47 @@ pub(crate) fn update(sc: &mut Scope, peer: &Peer, counter: u64, value: Value, no
             .update(&peer.user, &peer.id.to_string(), counter, value, now);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::QUEUE;
+    use serde_json::json;
+    use tokio::sync::mpsc::{self, Receiver};
+
+    fn peer(id: u64, user: &str) -> (Arc<Peer>, Receiver<Utf8Bytes>) {
+        let (tx, rx) = mpsc::channel(QUEUE);
+        let writer = tokio::spawn(async {}).abort_handle();
+        let user = user.into();
+        (
+            Arc::new(Peer {
+                id,
+                user,
+                tx,
+                writer,
+            }),
+            rx,
+        )
+    }
+
+    fn room(rx: &mut Receiver<Utf8Bytes>) -> Message {
+        serde_json::from_str(&rx.try_recv().unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn viewers_at_different_points_in_one_tick_each_get_their_own_drain() {
+        let mut sc = Scope::default();
+        let ((ann, mut a), (bob, mut b)) = (peer(0, "ann"), peer(1, "bob"));
+        join(&mut sc, &ann, "hall".into(), json!(0), 0);
+        join(&mut sc, &bob, "hall".into(), json!(0), 0);
+        update(&mut sc, &ann, 1, json!(1), 0);
+        tick("hall", &mut sc, 0);
+        let changed = |c: &[(&str, i32)]| Message::Room {
+            scope: "hall".into(),
+            changed: c.iter().map(|(p, v)| (p.to_string(), json!(v))).collect(),
+            left: vec![],
+        };
+        assert_eq!(room(&mut a), changed(&[("ann", 1), ("bob", 0)]));
+        assert_eq!(room(&mut b), changed(&[("ann", 1)]));
+    }
+}
