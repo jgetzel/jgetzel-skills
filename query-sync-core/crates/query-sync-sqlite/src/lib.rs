@@ -124,7 +124,7 @@ impl Store {
         queries: &[String],
         pending: &[String],
     ) -> Result<Pull> {
-        self.reading(|tx| records::pull(tx, scope, user, since, queries, pending, || {}))
+        self.reading(|tx| records::pull(tx, scope, user, since, queries, pending))
     }
 
     pub fn pull_if(
@@ -140,7 +140,7 @@ impl Store {
             if !records::reading(tx, scope, allowed)? {
                 return Ok(None);
             }
-            records::pull(tx, scope, user, since, queries, pending, || {}).map(Some)
+            records::pull(tx, scope, user, since, queries, pending).map(Some)
         })
     }
 

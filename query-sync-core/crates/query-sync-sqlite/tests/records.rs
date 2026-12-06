@@ -295,8 +295,10 @@ fn a_gated_pull_decides_and_reads_from_one_snapshot() {
     let member = |get: &dyn Fn(&str) -> Option<Vec<u8>>| get("members/bob").is_some();
     let q = strs(&["doc/"]);
     let p = s
-        .pull_if("space", "bob", 0, &q, &[], |get| {
+        .pull_if("space", "bob", 0, &q, &strs(&["w"]), |get| {
             let allowed = member(get);
+            s.write("space", "bob", &put("w", "doc/mine", "m"), 0, accept)
+                .unwrap();
             s.write("space", "@app", &del("r", "members/bob"), 0, accept)
                 .unwrap();
             s.write("space", "@app", &put("x", "doc/secret", "s"), 0, accept)
@@ -306,6 +308,7 @@ fn a_gated_pull_decides_and_reads_from_one_snapshot() {
         .unwrap()
         .unwrap();
     assert_eq!(p.cursor, 1);
+    assert!(p.acks.is_empty());
     assert_eq!(p.answers, vec![("doc/".into(), vec![])]);
     assert_eq!(s.pull_if("space", "bob", 0, &q, &[], member).unwrap(), None);
 }
