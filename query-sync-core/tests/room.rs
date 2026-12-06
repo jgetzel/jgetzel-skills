@@ -8,6 +8,13 @@ fn room() -> Room<u64> {
     Room::new(1000)
 }
 
+fn nothing() -> Drain<u64> {
+    Drain {
+        changed: vec![],
+        left: vec![],
+    }
+}
+
 fn changed(d: &Drain<u64>) -> Vec<(&str, u64)> {
     d.changed.iter().map(|(k, v)| (k.as_str(), *v)).collect()
 }
@@ -111,13 +118,7 @@ fn slow_reader_gets_coalesced_state_with_bounded_pending() {
         vec![("a", 10_000), ("b", 10_000), ("c", 10_000)]
     );
     assert!(d.left.is_empty());
-    assert_eq!(
-        r.drain(slow),
-        Drain {
-            changed: vec![],
-            left: vec![]
-        }
-    );
+    assert_eq!(r.drain(slow), nothing());
 }
 
 #[test]
@@ -143,13 +144,7 @@ fn join_gets_current_state_not_a_backlog() {
     r.join("b", "s2", 7, 2);
     let (rd, snap) = r.open();
     assert_eq!(snap, vec![("a".to_string(), 50), ("b".to_string(), 7)]);
-    assert_eq!(
-        r.drain(rd),
-        Drain {
-            changed: vec![],
-            left: vec![]
-        }
-    );
+    assert_eq!(r.drain(rd), nothing());
 }
 
 #[test]
@@ -178,13 +173,7 @@ fn join_and_leave_between_drains_is_never_reported_to_a_reader_that_never_saw_it
     let (rd, _) = r.open();
     r.join("a", "s1", 1, 0);
     r.leave("a", "s1");
-    assert_eq!(
-        r.drain(rd),
-        Drain {
-            changed: vec![],
-            left: vec![]
-        }
-    );
+    assert_eq!(r.drain(rd), nothing());
 }
 
 type Model = HashMap<String, (String, u64, u64, u64)>;
