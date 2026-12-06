@@ -8,12 +8,13 @@ const PAGE: usize = 1000;
 pub(crate) fn append(
     store: &Store,
     sc: &mut Scope,
+    user: &str,
     scope: String,
     op: String,
     payload: Value,
     now: u64,
 ) -> Result<Message, Error> {
-    let seq = store.append(&scope, &op, &bytes(&payload), now)?;
+    let seq = store.append(&scope, user, &op, &bytes(&payload), now)?;
     let event = Message::Event {
         scope: scope.clone(),
         event: Event {
