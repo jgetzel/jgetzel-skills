@@ -1,4 +1,4 @@
-use crate::wire::{bytes, Event, Message};
+use crate::wire::{bytes, Event, Kind, Message};
 use crate::{encode, Error, Peer, Scope, Store};
 use serde_json::Value;
 use std::sync::Arc;
@@ -38,9 +38,7 @@ pub(crate) fn subscribe(
 ) -> Result<Message, Error> {
     let c = store.read(&scope, after, PAGE, PAGE_BYTES)?;
     if c.more {
-        if let Some(m) = sc.members.get_mut(&peer.id) {
-            m.sub = None;
-        }
+        sc.close(peer.id, Kind::Streams);
     } else {
         let last = c
             .events
