@@ -423,6 +423,92 @@ async fn rooms(a: &Args) {
     );
 }
 
+async fn clients(url: &str, users: &[String]) -> Vec<Ws> {
+    let mut out = Vec::new();
+    for u in users {
+        out.push(client(url, u).await);
+    }
+    out
+}
+
+async fn hammer<F>(wss: Vec<Ws>, per: u64, req: F) -> f64
+where
+    F: Fn(usize, u64) -> Request + Send + Sync + 'static,
+{
+    let total = wss.len() as u64 * per;
+    let req = Arc::new(req);
+    let start = Instant::now();
+    let tasks: Vec<_> = wss
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut ws)| {
+            let req = req.clone();
+            tokio::spawn(async move {
+                for k in 0..per {
+                    ask(&mut ws, &req(i, k)).await;
+                }
+            })
+        })
+        .collect();
+    for t in tasks {
+        t.await.unwrap();
+    }
+    total as f64 / start.elapsed().as_secs_f64()
+}
+
+fn append_at(scope: String, i: usize, k: u64) -> Request {
+    append(scope, format!("{i}-{k}"))
+}
+
+async fn streams(a: &Args) {
+    let (c, s, appends, e) = (
+        a.get("c", 10),
+        a.get("s", 10),
+        a.get("appends", 10_000),
+        a.get("e", 100_000),
+    );
+    let server = Child::start();
+    let url = &server.url;
+    let users = names("a", c);
+    for scope in ["one", "big"]
+        .map(String::from)
+        .into_iter()
+        .chain(names("many", s))
+    {
+        seed(url, &scope, &users).await;
+    }
+    let per = appends / c;
+    let one = hammer(clients(url, &users).await, per, |i, k| {
+        append_at("one".into(), i, k)
+    })
+    .await;
+    let many = hammer(clients(url, &users).await, per, move |i, k| {
+        append_at(format!("many{}", i as u64 % s), i, k)
+    })
+    .await;
+    let fill = hammer(clients(url, &users).await, e / c, |i, k| {
+        append_at("big".into(), i, k)
+    })
+    .await;
+    let mut reader = client(url, &users[0]).await;
+    let start = Instant::now();
+    let subscribe = Request::Subscribe {
+        scope: "big".into(),
+        after: 0,
+    };
+    let Message::Catchup { events, .. } = ask(&mut reader, &subscribe).await else {
+        panic!("no catchup")
+    };
+    let catchup = start.elapsed();
+    println!(
+        "c={c} s={s} appends={} e={} append_one_per_s={one:.0} append_many_per_s={many:.0} fill_per_s={fill:.0} catchup_ms={:.1} catchup_events={}",
+        per * c,
+        e / c * c,
+        catchup.as_secs_f64() * 1000.0,
+        events.len(),
+    );
+}
+
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -432,6 +518,7 @@ async fn main() {
     match (cmd.as_str(), rest) {
         ("serve", [db]) => serve(db).await,
         ("rooms", _) => rooms(&Args::parse(rest)).await,
+        ("streams", _) => streams(&Args::parse(rest)).await,
         _ => usage(),
     }
 }
