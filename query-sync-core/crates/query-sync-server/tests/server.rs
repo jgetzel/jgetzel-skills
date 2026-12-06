@@ -934,35 +934,50 @@ fn reason(m: &Message) -> &str {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_connection_is_limited_to_max_scopes_and_denied_requests_do_not_count() {
+async fn a_connection_is_limited_to_max_scopes_memberships_and_nothing_else_counts() {
     let env = start("max-scopes", "s", &[]).await;
     let mut eve = env.client("eve").await;
     for i in 0..MAX_SCOPES + 50 {
         assert_eq!(
-            reason(&eve.ask(pull(&format!("x{i}"), 0, &[])).await),
+            reason(&eve.ask(join(&format!("x{i}"), json!(0))).await),
             "not allowed"
         );
     }
     let mut app = env.client(APP).await;
+    for i in 0..MAX_SCOPES + 50 {
+        assert!(matches!(
+            app.ask(push(&format!("p{i}"), "w", "doc/x", Some(json!(i))))
+                .await,
+            Message::Pushed {
+                outcome: Outcome::Applied { .. },
+                ..
+            }
+        ));
+    }
     app.ask(push("s", "admit-eve", "members/eve", Some(json!(true))))
         .await;
     assert!(matches!(
-        eve.ask(pull("s", 0, &[])).await,
-        Message::Pulled { .. }
+        eve.ask(join("s", json!(0))).await,
+        Message::Joined { .. }
     ));
 
-    for i in 1..MAX_SCOPES {
+    for i in 0..MAX_SCOPES {
         assert!(matches!(
-            app.ask(pull(&format!("y{i}"), 0, &[])).await,
-            Message::Pulled { .. }
+            app.ask(watch(&format!("y{i}"))).await,
+            Message::Watching { .. }
         ));
     }
     assert_eq!(
-        reason(&app.ask(pull("one-too-many", 0, &[])).await),
+        reason(&app.ask(watch("one-too-many")).await),
         "too many scopes"
     );
     assert!(matches!(
-        app.ask(pull("s", 0, &[])).await,
-        Message::Pulled { .. }
+        app.ask(push("one-too-many", "w", "doc/x", Some(json!(1))))
+            .await,
+        Message::Pushed { .. }
+    ));
+    assert!(matches!(
+        app.ask(watch("y0")).await,
+        Message::Watching { .. }
     ));
 }

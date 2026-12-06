@@ -340,8 +340,13 @@ impl Server {
                 permit.send(encode(&denied(String::new(), "already welcomed")));
                 continue;
             };
+            let joins = matches!(
+                req,
+                Request::Watch { .. } | Request::Subscribe { .. } | Request::Join { .. }
+            );
             let (sc, new) = match scopes.get(scope) {
                 Some(sc) => (sc.clone(), None),
+                None if !joins => (self.scope(scope), None),
                 None if scopes.len() >= MAX_SCOPES => {
                     permit.send(encode(&denied(scope.clone(), "too many scopes")));
                     continue;
