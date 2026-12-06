@@ -1,4 +1,4 @@
-use query_sync_core::stream::{Catchup, Event, Snapshot};
+use query_sync_core::streams::{Catchup, Event, Snapshot};
 use rusqlite::{params, Connection, OptionalExtension, Result};
 
 use crate::sql;

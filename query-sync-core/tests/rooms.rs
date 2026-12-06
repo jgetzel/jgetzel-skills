@@ -1,6 +1,6 @@
 mod rng;
 
-use query_sync_core::room::{Drain, Room};
+use query_sync_core::rooms::{Drain, Room};
 use rng::Rng;
 use std::collections::HashMap;
 
@@ -99,7 +99,7 @@ fn rejected_update_does_not_refresh_the_timeout() {
 }
 
 #[test]
-fn slow_reader_gets_coalesced_state_with_bounded_pending() {
+fn slow_viewer_gets_coalesced_state_with_bounded_pending() {
     let mut r = room();
     let (slow, _) = r.open();
     for p in ["a", "b", "c"] {
@@ -122,7 +122,7 @@ fn slow_reader_gets_coalesced_state_with_bounded_pending() {
 }
 
 #[test]
-fn never_draining_reader_is_bounded_under_churn() {
+fn never_draining_viewer_is_bounded_under_churn() {
     let mut r = room();
     r.join("keep", "k", 0, 0);
     let (slow, _) = r.open();
@@ -168,7 +168,7 @@ fn leave_then_rejoin_between_drains_ends_in_the_right_state() {
 }
 
 #[test]
-fn join_and_leave_between_drains_is_never_reported_to_a_reader_that_never_saw_it() {
+fn join_and_leave_between_drains_is_never_reported_to_a_viewer_that_never_saw_it() {
     let mut r = room();
     let (rd, _) = r.open();
     r.join("a", "s1", 1, 0);
@@ -179,12 +179,12 @@ fn join_and_leave_between_drains_is_never_reported_to_a_reader_that_never_saw_it
 type Model = HashMap<String, (String, u64, u64, u64)>;
 
 #[test]
-fn randomized_readers_converge_to_the_naive_model() {
+fn randomized_viewers_converge_to_the_naive_model() {
     for seed in 1..=200u64 {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let mut room = Room::<u64>::new(50);
         let mut model = Model::new();
-        let mut clients: Vec<(query_sync_core::room::Reader, HashMap<String, u64>)> = vec![];
+        let mut clients: Vec<(query_sync_core::rooms::Viewer, HashMap<String, u64>)> = vec![];
         let (mut now, mut sessions) = (0u64, 0u64);
         for _ in 0..400 {
             now += rng.below(20);

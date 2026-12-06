@@ -18,7 +18,7 @@ pub fn mint(secret: &[u8], user: &str, exp_s: u64) -> String {
     format!("{claims}.{sig}")
 }
 
-pub fn verify(secret: &[u8], token: &str, now_s: u64) -> Option<String> {
+pub(crate) fn verify(secret: &[u8], token: &str, now_s: u64) -> Option<String> {
     let (claims, sig) = token.rsplit_once('.')?;
     let (user, exp) = claims.rsplit_once('.')?;
     let sig = (0..sig.len())

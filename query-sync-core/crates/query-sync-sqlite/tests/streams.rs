@@ -3,7 +3,7 @@ mod common;
 use std::collections::HashMap;
 
 use common::{Rng, TempDb};
-use query_sync_core::stream::{Catchup, Event, Log, Offer, Reader};
+use query_sync_core::streams::{Catchup, Event, Log, Offer, Reader};
 use query_sync_sqlite::Store;
 
 const ALL: usize = usize::MAX;
