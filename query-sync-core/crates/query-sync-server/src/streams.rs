@@ -3,6 +3,8 @@ use crate::{encode, Error, Peer, Scope, Store};
 use serde_json::Value;
 use std::sync::Arc;
 
+const PAGE: usize = 1000;
+
 pub(crate) fn append(
     store: &Store,
     sc: &mut Scope,
@@ -31,18 +33,25 @@ pub(crate) fn subscribe(
     scope: String,
     after: u64,
 ) -> Result<Message, Error> {
-    let c = store.read(&scope, after)?;
-    let last = c
-        .events
-        .last()
-        .map(|e| e.seq)
-        .or(c.snapshot.as_ref().map(|s| s.seq))
-        .unwrap_or(after);
-    sc.member(peer).sub = Some(last);
+    let c = store.read(&scope, after, PAGE)?;
+    if c.more {
+        if let Some(m) = sc.members.get_mut(&peer.id) {
+            m.sub = None;
+        }
+    } else {
+        let last = c
+            .events
+            .last()
+            .map(|e| e.seq)
+            .or(c.snapshot.as_ref().map(|s| s.seq))
+            .unwrap_or(after);
+        sc.member(peer).sub = Some(last);
+    }
     Ok(Message::Catchup {
         scope,
         snapshot: c.snapshot.map(Into::into),
         events: c.events.into_iter().map(Into::into).collect(),
+        more: c.more,
     })
 }
 

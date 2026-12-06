@@ -6,6 +6,8 @@ use common::{Rng, TempDb};
 use query_sync_core::stream::{Catchup, Event, Log, Offer, Reader};
 use query_sync_sqlite::Store;
 
+const ALL: usize = usize::MAX;
+
 fn fold(prev: Option<Vec<u8>>, events: &[Event<Vec<u8>>]) -> Vec<u8> {
     let mut s = prev.unwrap_or_default();
     for e in events {
@@ -38,7 +40,7 @@ fn retry_after_lost_ack_does_not_append_twice() {
     assert_eq!(s.append("board", "b", b"y", 0).unwrap(), 2);
     assert_eq!(s.append("board", "a", b"other", 9).unwrap(), 1);
     assert_eq!(
-        payloads(&s.read("board", 0).unwrap()),
+        payloads(&s.read("board", 0, ALL).unwrap()),
         vec![b"x".to_vec(), b"y".to_vec()]
     );
 }
@@ -52,11 +54,11 @@ fn restart_preserves_acknowledged_events() {
         s.append("board", &i.to_string(), &[i], 1_000).unwrap();
     }
     s.compact("board", 2, 0, fold).unwrap();
-    let before = s.read("board", 0).unwrap();
+    let before = s.read("board", 0, ALL).unwrap();
     drop(s);
 
     let s = Store::open(path).unwrap();
-    assert_eq!(s.read("board", 0).unwrap(), before);
+    assert_eq!(s.read("board", 0, ALL).unwrap(), before);
     assert_eq!(s.append("board", "1", &[1], 2_000).unwrap(), 2);
     assert_eq!(s.append("board", "new", &[9], 2_000).unwrap(), 6);
 }
@@ -69,12 +71,12 @@ fn two_scopes_sequence_independently() {
     assert_eq!(s.append("b", "op", b"2", 0).unwrap(), 1);
     assert_eq!(s.append("a", "op2", b"3", 0).unwrap(), 2);
     s.compact("a", 2, u64::MAX, fold).unwrap();
-    assert_eq!(payloads(&s.read("b", 0).unwrap()), vec![b"2".to_vec()]);
-    assert!(s.read("b", 0).unwrap().snapshot.is_none());
+    assert_eq!(payloads(&s.read("b", 0, ALL).unwrap()), vec![b"2".to_vec()]);
+    assert!(s.read("b", 0, ALL).unwrap().snapshot.is_none());
     assert_eq!(s.append("b", "op2", b"4", 0).unwrap(), 2);
     assert_eq!(s.append("b", "op", b"2", 0).unwrap(), 1);
     assert_eq!(
-        s.read("a", 0).unwrap().snapshot.unwrap().state,
+        s.read("a", 0, ALL).unwrap().snapshot.unwrap().state,
         b"13".to_vec()
     );
 }
@@ -104,25 +106,41 @@ fn concurrent_appends_to_one_scope_are_serialized() {
 }
 
 #[test]
-fn snapshot_plus_tail_yields_the_same_state_as_replay() {
+fn snapshot_plus_paged_tail_yields_the_same_state_as_replay() {
     let mut rng = Rng(7);
     let db = TempDb::new("snapshot");
     let s = Store::open(db.path()).unwrap();
-    for round in 0..50 {
+    let append = |rng: &mut Rng, scope: &str, all: &mut Vec<Vec<u8>>| {
+        let p = vec![rng.next() as u8];
+        s.append(scope, &all.len().to_string(), &p, 0).unwrap();
+        all.push(p);
+        if rng.below(4) == 0 {
+            s.compact(scope, rng.below(all.len() as u64 + 1), 0, fold)
+                .unwrap();
+        }
+    };
+    for round in 0..80 {
         let scope = round.to_string();
         let mut all: Vec<Vec<u8>> = Vec::new();
-        for i in 0..rng.below(20) {
-            let p = vec![rng.next() as u8];
-            s.append(&scope, &i.to_string(), &p, 0).unwrap();
-            all.push(p);
-            if rng.below(4) == 0 {
-                s.compact(&scope, rng.below(i + 2), 0, fold).unwrap();
-            }
+        for _ in 0..rng.below(20) {
+            append(&mut rng, &scope, &mut all);
         }
         let after = rng.below(all.len() as u64 + 1);
         let mut reader = Reader { last: after };
         let mut state = all[..after as usize].concat();
-        apply(&mut reader, &mut state, s.read(&scope, after).unwrap());
+        let limit = 1 + rng.below(5) as usize;
+        loop {
+            let page = s.read(&scope, reader.last, limit).unwrap();
+            assert!(page.events.len() <= limit);
+            let more = page.more;
+            apply(&mut reader, &mut state, page);
+            if !more {
+                break;
+            }
+            if rng.below(2) == 0 {
+                append(&mut rng, &scope, &mut all);
+            }
+        }
         assert_eq!(state, all.concat());
         assert_eq!(reader.last, all.len() as u64);
     }
@@ -135,10 +153,10 @@ fn deduplication_survives_compaction_within_the_retry_window() {
     s.append("board", "a", b"1", 1_000).unwrap();
     s.append("board", "b", b"2", 2_000).unwrap();
     s.compact("board", 2, 1_000, fold).unwrap();
-    assert!(s.read("board", 0).unwrap().events.is_empty());
+    assert!(s.read("board", 0, ALL).unwrap().events.is_empty());
     assert_eq!(s.append("board", "a", b"1", 3_000).unwrap(), 1);
     assert_eq!(s.append("board", "b", b"2", 3_000).unwrap(), 2);
-    assert!(s.read("board", 2).unwrap().events.is_empty());
+    assert!(s.read("board", 2, ALL).unwrap().events.is_empty());
 
     s.compact("board", 2, 1_500, fold).unwrap();
     assert_eq!(s.append("board", "b", b"2", 3_000).unwrap(), 2);
@@ -162,7 +180,7 @@ fn reconnect_misses_nothing() {
         let mut state = all.clone();
         let total = away + 1 + rng.below(20);
         let mut live: Vec<Event<Vec<u8>>> = Vec::new();
-        let mut pending = Some(s.read(&scope, reader.last).unwrap());
+        let mut pending = Some(s.read(&scope, reader.last, ALL).unwrap());
         let mut n = away;
         while n < total || !live.is_empty() || pending.is_some() {
             match rng.below(4) {
@@ -171,7 +189,7 @@ fn reconnect_misses_nothing() {
                     all.push(n as u8);
                     n += 1;
                     if rng.below(3) != 0 {
-                        let e = s.read(&scope, seq - 1).unwrap().events.remove(0);
+                        let e = s.read(&scope, seq - 1, ALL).unwrap().events.remove(0);
                         live.push(e.clone());
                         if rng.below(4) == 0 {
                             live.push(e);
@@ -187,7 +205,7 @@ fn reconnect_misses_nothing() {
                         Offer::Apply => state.extend_from_slice(&e.payload),
                         Offer::Ignore => {}
                         Offer::Gap if pending.is_none() => {
-                            pending = Some(s.read(&scope, reader.last).unwrap())
+                            pending = Some(s.read(&scope, reader.last, ALL).unwrap())
                         }
                         Offer::Gap => {}
                     }
@@ -196,7 +214,7 @@ fn reconnect_misses_nothing() {
                 _ => {}
             }
         }
-        let c = s.read(&scope, reader.last).unwrap();
+        let c = s.read(&scope, reader.last, ALL).unwrap();
         apply(&mut reader, &mut state, c);
         assert_eq!(state, all);
         assert_eq!(reader.last, total);
@@ -225,8 +243,11 @@ fn store_matches_model_under_random_operations() {
                 );
             }
             6 | 7 => {
-                let after = rng.below(60);
-                assert_eq!(store.read(&scope, after).unwrap(), model.read(after));
+                let (after, limit) = (rng.below(60), 1 + rng.below(8) as usize);
+                assert_eq!(
+                    store.read(&scope, after, limit).unwrap(),
+                    model.read(after, limit)
+                );
             }
             8 => {
                 let upto = rng.below(60);
@@ -241,7 +262,7 @@ fn store_matches_model_under_random_operations() {
         }
     }
     for (scope, model) in &models {
-        assert_eq!(&store.read(scope, 0).unwrap(), &model.read(0));
+        assert_eq!(&store.read(scope, 0, ALL).unwrap(), &model.read(0, ALL));
     }
 }
 
@@ -266,7 +287,7 @@ fn records_and_streams_share_one_file_and_reads_do_not_block_writes() {
     let records = Store::open(db.path()).unwrap();
     let events = Store::open(db.path()).unwrap();
     assert_eq!(
-        payloads(&events.read("board", 0).unwrap()),
+        payloads(&events.read("board", 0, ALL).unwrap()),
         vec![b"1".to_vec()]
     );
     let pull = records.pull("board", "u", 0, &["k".into()], &[]).unwrap();

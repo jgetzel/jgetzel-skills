@@ -259,6 +259,30 @@ test("a stream subscribes from the reader's last sequence", () => {
   assert.deepEqual(online().take("subscribe"), [{ type: "subscribe", scope: "s", after: 7 }]);
 });
 
+test("a long catch-up arrives complete, in order, without gap or duplicate, a page at a time", () => {
+  const { online, events, stream } = streamRig();
+  const socket = online();
+  const page = (from, to, more) => ({
+    type: "catchup",
+    scope: "s",
+    snapshot: null,
+    events: Array.from({ length: to - from + 1 }, (_, i) => ({ seq: from + i, op: "o", payload: 0 })),
+    ...(more ? { more: true } : {}),
+  });
+  socket.reply(page(1, 3, true));
+  socket.reply(ev(9));
+  socket.reply(page(4, 6, true));
+  socket.reply(page(7, 8, false));
+  socket.reply(ev(8));
+  socket.reply(ev(9));
+  assert.deepEqual(
+    socket.take("subscribe").map((m) => m.after),
+    [0, 3, 6],
+  );
+  assert.deepEqual(events, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  assert.equal(stream.last, 9n);
+});
+
 test("catchup applies the snapshot then the events through the reader", () => {
   const { online, events, snapshots, stream } = streamRig();
   const socket = online();

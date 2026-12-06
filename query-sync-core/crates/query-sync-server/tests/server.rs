@@ -889,6 +889,64 @@ async fn a_revoked_member_receives_nothing_committed_after_the_revocation_under_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_long_catch_up_arrives_complete_in_order_without_gap_or_duplicate_while_appends_continue()
+{
+    const BEFORE: usize = 2_500;
+    const DURING: usize = 300;
+    const READERS: usize = 4;
+    let env = Arc::new(start("paged", "s0", &[]).await);
+    let users: Vec<String> = names("w", 1)
+        .into_iter()
+        .chain(names("r", READERS))
+        .collect();
+    admit(&env, "feed", &users).await;
+    let mut w = env.client("w0").await;
+    for i in 0..BEFORE {
+        w.ask(append("feed", &format!("a{i}"))).await;
+    }
+    let total = (BEFORE + DURING) as u64;
+
+    let writer = tokio::spawn(async move {
+        for i in 0..DURING {
+            w.ask(append("feed", &format!("b{i}"))).await;
+        }
+    });
+    let mut readers = Vec::new();
+    for (i, r) in names("r", READERS).into_iter().enumerate() {
+        let env = env.clone();
+        readers.push(tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(5 * i as u64)).await;
+            let mut c = env.client(&r).await;
+            let (mut seen, mut pages) = (Vec::<u64>::new(), 0);
+            loop {
+                c.send(subscribe("feed", seen.last().copied().unwrap_or(0)))
+                    .await;
+                match c.next().await {
+                    Message::Catchup { events, more, .. } => {
+                        pages += 1;
+                        seen.extend(events.iter().map(|e| e.seq));
+                        if !more {
+                            break;
+                        }
+                    }
+                    m => panic!("{m:?} arrived between pages"),
+                }
+            }
+            while seen.last().copied().unwrap_or(0) < total {
+                seen.push(seq(&c.next().await));
+            }
+            (r, pages, seen)
+        }));
+    }
+    writer.await.unwrap();
+    for r in readers {
+        let (r, pages, seen) = r.await.unwrap();
+        assert!(pages >= 3, "{r} read {pages} pages");
+        assert_eq!(seen, (1..=total).collect::<Vec<_>>(), "{r}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_scope_stuck_behind_a_slow_write_does_not_delay_room_delivery_in_another_scope() {
     let env = start("stuck", "a", &["ann", "bob", "carl"]).await;
     admit(&env, "b", &["bob".into(), "carl".into()]).await;
