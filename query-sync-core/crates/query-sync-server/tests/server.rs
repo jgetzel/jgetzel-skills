@@ -440,6 +440,35 @@ async fn a_join_gets_current_room_state() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_stale_room_update_cannot_overwrite_a_newer_one() {
+    let env = start("stale", "hall", &["ann", "bob"]).await;
+    let mut ann = env.client("ann").await;
+    ann.ask(join("hall", json!(0))).await;
+    let mut bob = env.client("bob").await;
+    bob.ask(join("hall", json!(0))).await;
+    let mut seen = Vec::new();
+    for (counter, value) in [(2, 2), (1, 1), (3, 3)] {
+        let update = Request::Update {
+            scope: "hall".into(),
+            counter,
+            value: json!(value),
+        };
+        bob.send(update).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    while seen.last() != Some(&json!(3)) {
+        let (changed, _) = room_of(&ann.until(|m| matches!(m, Message::Room { .. })).await);
+        seen.extend(
+            changed
+                .into_iter()
+                .filter(|(p, _)| p == "bob")
+                .map(|(_, v)| v),
+        );
+    }
+    assert!(!seen.contains(&json!(1)), "{seen:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_disconnect_is_seen_by_the_others_as_a_leave() {
     let env = start("leave", "hall", &["ann", "bob"]).await;
     let mut ann = env.client("ann").await;

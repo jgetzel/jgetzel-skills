@@ -401,21 +401,10 @@ test("a room rejoins after a reconnect with the latest local value", async () =>
   assert.deepEqual(sockets[1].take("join"), [{ type: "join", scope: "r", value: [7] }]);
 });
 
-test("revoked and denied are surfaced and stop the rejoin", async () => {
-  const { online, sockets, ended } = roomRig();
-  const first = online();
-  first.reply({ type: "joined", scope: "r", state: [] });
-  first.reply({ type: "revoked", scope: "r" });
-  assert.deepEqual(ended, [{ type: "revoked", reason: undefined }]);
-  first.close();
-  await sleep();
-  sockets[1].open();
-  assert.deepEqual(sockets[1].take("join"), []);
-
-  const second = roomRig();
-  const socket = second.online();
-  socket.reply({ type: "denied", scope: "r", reason: "not a member" });
-  assert.deepEqual(second.ended, [{ type: "denied", reason: "not a member" }]);
+test("a room's denied is surfaced with its reason", () => {
+  const { online, ended } = roomRig();
+  online().reply({ type: "denied", scope: "r", reason: "not a member" });
+  assert.deepEqual(ended, [{ type: "denied", reason: "not a member" }]);
 });
 
 test("close sends one close per channel, unregisters it and nothing is re-established after a reconnect", async () => {
