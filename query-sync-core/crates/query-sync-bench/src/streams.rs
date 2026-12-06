@@ -1,7 +1,7 @@
-use crate::child::Child;
+use crate::child::{footprint_kb, Child};
 use crate::ws::{append, ask, client, clients, hammer, one_and_many, op_at};
 use crate::{names, Args};
-use query_sync_server::wire::{Event, Message, Request};
+use query_sync_server::wire::{Message, Request};
 use std::time::Instant;
 
 pub async fn streams(a: &Args) {
@@ -22,11 +22,11 @@ pub async fn streams(a: &Args) {
     .await;
     let mut reader = client(url, &users[0]).await;
     let start = Instant::now();
-    let mut events = Vec::new();
+    let (mut after, mut events) = (0, 0);
     loop {
         let subscribe = Request::Subscribe {
             scope: "big".into(),
-            after: events.last().map_or(0, |e: &Event| e.seq),
+            after,
         };
         let Message::Catchup {
             events: page, more, ..
@@ -34,17 +34,19 @@ pub async fn streams(a: &Args) {
         else {
             panic!("no catchup")
         };
-        events.extend(page);
+        after = page.last().map_or(after, |e| e.seq);
+        events += page.len();
         if !more {
             break;
         }
     }
     let catchup = start.elapsed();
     println!(
-        "c={c} s={s} appends={} e={} append_one_per_s={one:.0} append_many_per_s={many:.0} fill_per_s={fill:.0} catchup_ms={:.1} catchup_events={}",
+        "c={c} s={s} appends={} e={} append_one_per_s={one:.0} append_many_per_s={many:.0} fill_per_s={fill:.0} catchup_ms={:.1} catchup_events={events} server_peak_mb={:.1} bench_peak_mb={:.1}",
         per * c,
         e / c * c,
         catchup.as_secs_f64() * 1000.0,
-        events.len(),
+        server.peak_kb() as f64 / 1024.0,
+        footprint_kb(std::process::id(), "phys_footprint_peak:").unwrap_or(0) as f64 / 1024.0,
     );
 }
