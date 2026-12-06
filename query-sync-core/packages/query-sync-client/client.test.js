@@ -35,6 +35,7 @@ function rig(options = {}) {
     token: "tok",
     socket: () => sockets.push(new FakeSocket()) && sockets.at(-1),
     backoff: options.backoff ?? (() => 0),
+    ...options.connection,
   });
   const online = () => {
     connection.open();
@@ -193,6 +194,48 @@ test("a refused write leaves the outbox and is reported", () => {
   assert.deepEqual(refused, [{ id: "w1", changes: [["k", 1]], reason: "no" }]);
   assert.deepEqual(client.state().outbox, []);
   assert.deepEqual(client.view("").writes, []);
+});
+
+test("settled resolves when a retry after a reconnect finds the write already applied", async () => {
+  const { connection, sockets, online } = rig();
+  const client = records(connection);
+  const first = online();
+  const done = client.settled(client.push([["k", 1]]));
+  first.close();
+  await sleep();
+  sockets[1].open();
+  sockets[1].reply({ type: "welcome", user: "ann" });
+  sockets[1].reply({ type: "pushed", scope: "b", id: "w1", outcome: applied(2) });
+  assert.deepEqual(await done, { applied: true });
+});
+
+test("settled resolves with the refusal and rejects for an unknown write", async () => {
+  const { connection, online } = rig();
+  const client = records(connection);
+  const socket = online();
+  const done = client.settled(client.push([["k", 1]]));
+  socket.reply({ type: "watching", scope: "b" });
+  socket.reply({ type: "pushed", scope: "b", id: "w1", outcome: { refused: { reason: "no" } } });
+  assert.deepEqual(await done, { refused: { reason: "no" } });
+  await assert.rejects(client.settled("nope"));
+});
+
+test("onStatus reports up and down, once per change", async () => {
+  const seen = [];
+  const { connection, sockets } = rig({ connection: { onStatus: (up) => seen.push(up) } });
+  connection.open();
+  sockets[0].close();
+  assert.deepEqual(seen, []);
+  await sleep();
+  sockets[1].open();
+  sockets[1].close();
+  assert.deepEqual(seen, [true, false]);
+});
+
+test("maxBackoff caps the default reconnect delay", () => {
+  const { connection } = rig({ connection: { backoff: undefined, maxBackoff: 1000 } });
+  assert.deepEqual([0, 1, 2, 3, 10].map((n) => connection.backoff(n)), [250, 500, 1000, 1000, 1000]);
+  assert.equal(new Connection({ url: "u", token: "t" }).backoff(20), 30000);
 });
 
 const streamRig = (last = 0) => {

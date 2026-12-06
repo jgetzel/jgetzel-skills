@@ -25,6 +25,7 @@ export class RecordsClient {
     this.outbox = state.outbox ?? [];
     for (const write of [...this.applied, ...this.outbox]) this.writes.set(write.id, write);
     this.sent = new Set();
+    this.waiting = new Map();
     this.pulling = null;
     this.stale = false;
     this.hinted = 0;
@@ -70,6 +71,19 @@ export class RecordsClient {
     this.sendPush(write);
     this.onChange(this.state());
     return write.id;
+  }
+
+  settled(id) {
+    if (this.outbox.some((w) => w.id === id)) {
+      return new Promise((resolve) => this.waiting.set(id, [...(this.waiting.get(id) ?? []), resolve]));
+    }
+    if (this.applied.some((w) => w.id === id)) return Promise.resolve({ applied: true });
+    return Promise.reject(new Error(`unknown write ${id}`));
+  }
+
+  settle(id, outcome) {
+    this.waiting.get(id)?.forEach((resolve) => resolve(outcome));
+    this.waiting.delete(id);
   }
 
   addQuery(query) {
@@ -126,6 +140,7 @@ export class RecordsClient {
       this.outbox = this.outbox.filter((w) => w.id !== id);
       this.writes.delete(id);
       this.onRefused({ id, changes: write.changes, reason: outcome.refused.reason });
+      this.settle(id, { refused: { reason: outcome.refused.reason } });
     }
     const done = live.filter(([, outcome]) => outcome.applied).map(([id]) => this.num(id));
     const next = this.kernel.receive(
@@ -133,6 +148,7 @@ export class RecordsClient {
       this.toNums(this.outbox.map((w) => w.id)),
       this.toNums(this.applied.map((w) => w.id)),
     );
+    live.filter(([, outcome]) => outcome.applied).forEach(([id]) => this.settle(id, { applied: true }));
     this.outbox = this.toIds(next.pending).map((id) => this.writes.get(id));
     this.applied = this.toIds(next.applied).map((id) => this.writes.get(id));
   }
