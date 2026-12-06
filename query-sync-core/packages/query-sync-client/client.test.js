@@ -321,6 +321,34 @@ test("a gap resubscribes from last instead of applying", () => {
   assert.deepEqual(events, [1, 2, 3]);
 });
 
+test("a stream the server skipped ahead resubscribes from its last seq and other replies stay matched", () => {
+  const r = rig();
+  const seen = [];
+  const ended = [];
+  records(r.connection, { onDenied: (m) => ended.push(`records:${m.type}`) });
+  new StreamClient(r.connection, {
+    kernel,
+    scope: "b",
+    onEvent: (e) => seen.push(e.seq),
+    onDenied: (m) => ended.push(`streams:${m.type}`),
+  });
+  const event = (seq) => ({ type: "event", scope: "b", seq, op: `o${seq}`, payload: seq });
+  const socket = r.online();
+  assert.deepEqual(socket.types(), ["hello", "watch", "pull", "subscribe"]);
+  socket.reply({ type: "watching", scope: "b" });
+  socket.reply(pulled(1));
+  socket.reply({ type: "catchup", scope: "b", snapshot: null, events: [] });
+  socket.reply(event(1));
+  socket.reply(event(2));
+  socket.reply({ type: "hint", scope: "b", cursor: 2 });
+  socket.reply(event(5));
+  assert.deepEqual(socket.take("subscribe").at(-1), { type: "subscribe", scope: "b", after: 2 });
+  socket.reply({ type: "denied", scope: "b", reason: "not allowed" });
+  socket.reply({ type: "catchup", scope: "b", snapshot: null, events: [3, 4, 5].map((seq) => ({ seq, op: `o${seq}`, payload: seq })) });
+  assert.deepEqual(seen, [1, 2, 3, 4, 5]);
+  assert.deepEqual(ended, ["records:denied"]);
+});
+
 test("after a reconnect the stream resubscribes from last so nothing is missed or applied twice", async () => {
   const { online, sockets, events } = streamRig();
   const first = online();
