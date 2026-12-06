@@ -126,7 +126,7 @@ impl Server {
             reply.send(encode(&m));
             return Ok(());
         };
-        let mut sc = sc.blocking_lock();
+        let mut sc = sc.scope.blocking_lock();
         let m = match self.allowed(&mut sc.decisions, user, scope, Gate::Pull)? {
             true => m,
             false => denied(scope.to_string(), "not allowed"),

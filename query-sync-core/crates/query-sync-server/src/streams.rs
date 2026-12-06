@@ -1,5 +1,5 @@
 use crate::wire::{bytes, Event, Message};
-use crate::{encode, Error, Peer, Scope, Store};
+use crate::{encode, Error, Peer, Scope, Store, Sub};
 use serde_json::Value;
 use std::sync::Arc;
 
@@ -39,15 +39,9 @@ pub(crate) fn subscribe(
     after: u64,
 ) -> Result<Message, Error> {
     let c = store.read(&scope, after, PAGE, PAGE_BYTES)?;
-    let m = sc.member(peer);
-    m.paging = c.more;
-    m.sub = (!c.more).then(|| {
-        c.events
-            .last()
-            .map(|e| e.seq)
-            .or(c.snapshot.as_ref().map(|s| s.seq))
-            .unwrap_or(after)
-    });
+    let last = c.events.last().map(|e| e.seq);
+    let last = last.or(c.snapshot.as_ref().map(|s| s.seq)).unwrap_or(after);
+    sc.member(peer).sub = Some(if c.more { Sub::Paging } else { Sub::Live(last) });
     Ok(Message::Catchup {
         scope,
         snapshot: c.snapshot.map(Into::into),
@@ -60,8 +54,10 @@ pub(crate) fn resend(sc: &mut Scope) {
     let Scope { members, tail, .. } = sc;
     let Some((seq, event)) = tail else { return };
     for m in members.values_mut() {
-        if m.sub.is_some_and(|last| last < *seq) && m.peer.tx.try_send(event.clone()).is_ok() {
-            m.sub = Some(*seq);
+        if matches!(m.sub, Some(Sub::Live(last)) if last < *seq)
+            && m.peer.tx.try_send(event.clone()).is_ok()
+        {
+            m.sub = Some(Sub::Live(*seq));
         }
     }
 }
@@ -84,9 +80,9 @@ mod tests {
             tx,
             writer: tokio::spawn(async {}).abort_handle(),
         });
-        let mut sc = Scope::new();
+        let mut sc = Scope::default();
         let s = || "s".to_string();
-        sc.member(&peer).sub = Some(0);
+        sc.member(&peer).sub = Some(Sub::Live(0));
         for op in ["o1", "o2", "o3", "o1"] {
             append(&server.store, &mut sc, "ann", s(), op.into(), json!(op), 0).unwrap();
         }
