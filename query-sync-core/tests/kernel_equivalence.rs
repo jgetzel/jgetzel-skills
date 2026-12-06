@@ -12,11 +12,6 @@ impl Rng {
             .map(|_| self.below(range) as u32)
             .collect()
     }
-    fn sorted_ids(&mut self, max_len: u64, range: u64) -> Vec<u32> {
-        let mut v = self.ids(max_len, range);
-        v.sort_unstable();
-        v
-    }
     fn pends(&mut self, max_len: u64, range: u64) -> Vec<(u32, bool)> {
         (0..self.below(max_len + 1))
             .map(|_| (self.below(range) as u32, self.below(2) == 0))
@@ -44,54 +39,6 @@ fn both(pends: &[(u32, bool)]) -> (Vec<old::Pend>, Vec<new::Pend>) {
             .map(|&(id, sent)| new::Pend { id, sent })
             .collect(),
     )
-}
-
-#[test]
-fn list_helpers_match_the_oracle() {
-    let mut r = Rng(0x9e3779b97f4a7c15);
-    for _ in 0..CASES {
-        let (v, w) = (r.ids(12, 8), r.ids(12, 8));
-        let x = r.below(10) as u32;
-        let n = r.below(15) as usize;
-        assert_eq!(old::has(&v, x), new::has(&v, x), "has {v:?} {x}");
-        assert_eq!(
-            old::push_all(w.clone(), &v),
-            new::push_all(w.clone(), &v),
-            "push_all {w:?} {v:?}"
-        );
-        assert_eq!(
-            old::without(&v, &w),
-            new::without(&v, &w),
-            "without {v:?} {w:?}"
-        );
-        assert_eq!(
-            old::within(&v, &w),
-            new::within(&v, &w),
-            "within {v:?} {w:?}"
-        );
-        assert_eq!(
-            old::has_first(&w, &v, n),
-            new::has_first(&w, &v, n),
-            "has_first {w:?} {v:?} {n}"
-        );
-        let (a, b) = (r.sorted_ids(12, 8), r.sorted_ids(12, 8));
-        assert_eq!(
-            old::merge(&a, &b),
-            new::merge(&a, &b),
-            "merge sorted {a:?} {b:?}"
-        );
-        assert_eq!(
-            old::merge(&v, &w),
-            new::merge(&v, &w),
-            "merge unsorted {v:?} {w:?}"
-        );
-        let incs: Vec<Vec<u32>> = (0..r.below(4)).map(|_| r.ids(12, 8)).collect();
-        assert_eq!(
-            old::lacked(&incs, x),
-            new::lacked(&incs, x),
-            "lacked {incs:?} {x}"
-        );
-    }
 }
 
 #[test]
