@@ -40,6 +40,7 @@ pub(crate) fn read(
     scope: &str,
     after: u64,
     limit: usize,
+    bytes: usize,
 ) -> Result<Catchup<Vec<u8>, Vec<u8>>> {
     let snapshot = tx
         .prepare_cached(
@@ -53,9 +54,8 @@ pub(crate) fn read(
         })
         .optional()?;
     let after = snapshot.as_ref().map_or(after, |s| s.seq);
-    let mut events = events_between(tx, scope, after, u64::MAX, (limit as u64).saturating_add(1))?;
-    let more = events.len() > limit;
-    events.truncate(limit);
+    let (upto, more) = page_end(tx, scope, after, limit, bytes)?;
+    let events = events_between(tx, scope, after, upto, u64::MAX)?;
     Ok(Catchup {
         snapshot,
         events,
@@ -89,6 +89,28 @@ pub(crate) fn compact(
     tx.prepare_cached("DELETE FROM stream_dedup WHERE scope = ?1 AND seq <= ?2 AND at_ms < ?3")?
         .execute(params![scope, upto.max(from), sql(forget_before_ms)])?;
     Ok(())
+}
+
+fn page_end(
+    tx: &Connection,
+    scope: &str,
+    after: u64,
+    limit: usize,
+    bytes: usize,
+) -> Result<(u64, bool)> {
+    let mut st = tx.prepare_cached(
+        "SELECT seq, length(payload) FROM stream_events WHERE scope = ?1 AND seq > ?2 ORDER BY seq",
+    )?;
+    let mut rows = st.query(params![scope, sql(after)])?;
+    let (mut upto, mut n, mut used) = (after, 0, 0usize);
+    while let Some(r) = rows.next()? {
+        let (seq, len): (u64, usize) = (r.get(0)?, r.get(1)?);
+        if n == limit || (n > 0 && used.saturating_add(len) > bytes) {
+            return Ok((upto, true));
+        }
+        (upto, n, used) = (seq, n + 1, used.saturating_add(len));
+    }
+    Ok((upto, false))
 }
 
 fn events_between(

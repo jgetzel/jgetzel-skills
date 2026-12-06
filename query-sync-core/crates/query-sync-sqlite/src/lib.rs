@@ -155,8 +155,14 @@ impl Store {
         self.writing(|tx| streams::append(tx, scope, user, op, payload, now_ms))
     }
 
-    pub fn read(&self, scope: &str, after: u64, limit: usize) -> Result<Catchup<Vec<u8>, Vec<u8>>> {
-        self.reading(|tx| streams::read(tx, scope, after, limit))
+    pub fn read(
+        &self,
+        scope: &str,
+        after: u64,
+        limit: usize,
+        bytes: usize,
+    ) -> Result<Catchup<Vec<u8>, Vec<u8>>> {
+        self.reading(|tx| streams::read(tx, scope, after, limit, bytes))
     }
 
     pub fn compact(
