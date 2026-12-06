@@ -18,7 +18,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::{self, OwnedPermit, Sender};
 use tokio::task::{spawn_blocking, AbortHandle};
 use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
-use tokio_tungstenite::tungstenite::Message as Frame;
+use tokio_tungstenite::tungstenite::{Message as Frame, Utf8Bytes};
 use wire::{Message, Request};
 
 pub use token::{mint, verify};
@@ -59,12 +59,12 @@ pub fn now_ms() -> u64 {
 struct Peer {
     id: u64,
     user: String,
-    tx: Sender<Message>,
+    tx: Sender<Utf8Bytes>,
     writer: AbortHandle,
 }
 
 impl Peer {
-    fn send_or_kill(&self, m: Message) {
+    fn send_or_kill(&self, m: Utf8Bytes) {
         if self.tx.try_send(m).is_err() {
             self.writer.abort();
         }
@@ -149,6 +149,12 @@ pub struct Server {
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
+fn encode(m: &Message) -> Utf8Bytes {
+    serde_json::to_string(m)
+        .expect("a Message serializes")
+        .into()
+}
+
 fn denied(scope: String, reason: impl ToString) -> Message {
     Message::Denied {
         scope,
@@ -221,13 +227,13 @@ impl Server {
             return;
         };
         let (tx, mut rx) = mpsc::channel(QUEUE);
-        let _ = tx.try_send(Message::Welcome { user: user.clone() });
+        let _ = tx.try_send(encode(&Message::Welcome { user: user.clone() }));
         let mut writer = tokio::spawn(async move {
             let mut ping = tokio::time::interval(Duration::from_millis(PING_MS));
             loop {
                 let frame = tokio::select! {
                     m = rx.recv() => match m {
-                        Some(m) => Frame::Text(serde_json::to_string(&m).expect("a Message serializes").into()),
+                        Some(t) => Frame::Text(t),
                         None => break,
                     },
                     _ = ping.tick() => Frame::Ping(Default::default()),
@@ -301,7 +307,7 @@ impl Server {
         })
     }
 
-    fn handle(&self, peer: &Arc<Peer>, req: Request, reply: OwnedPermit<Message>) {
+    fn handle(&self, peer: &Arc<Peer>, req: Request, reply: OwnedPermit<Utf8Bytes>) {
         let user = &peer.user[..];
         let mut st = self.state.lock().unwrap();
         let st = &mut *st;
@@ -317,7 +323,7 @@ impl Server {
         };
         if let Some((scope, action)) = gate {
             if !self.allowed(&st.records, user, scope, action) {
-                reply.send(denied(scope.clone(), "not allowed"));
+                reply.send(encode(&denied(scope.clone(), "not allowed")));
                 return;
             }
         }
@@ -340,6 +346,6 @@ impl Server {
                 value,
             } => return rooms::update(st, peer, &scope, counter, value, now),
         };
-        reply.send(msg);
+        reply.send(encode(&msg));
     }
 }

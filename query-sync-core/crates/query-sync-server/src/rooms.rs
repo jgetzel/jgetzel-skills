@@ -1,8 +1,9 @@
 use crate::wire::Message;
-use crate::{Peer, Scope, Server, State};
+use crate::{encode, Peer, Scope, Server, State};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::sync::Arc;
+use tokio_tungstenite::tungstenite::Utf8Bytes;
 
 impl Server {
     pub fn tick(&self, now_ms: u64) {
@@ -10,18 +11,32 @@ impl Server {
         for (scope, sc) in st.scopes.iter_mut() {
             let Scope { room, members } = sc;
             room.expire(now_ms);
+            let mut last: Option<(Message, Utf8Bytes)> = None;
             for m in members.values() {
                 let Some(r) = m.reader else { continue };
                 let Ok(permit) = m.peer.tx.try_reserve() else {
                     continue;
                 };
                 let d = room.drain(r);
-                if !d.changed.is_empty() || !d.left.is_empty() {
-                    permit.send(Message::Room {
-                        scope: scope.clone(),
-                        changed: d.changed,
-                        left: d.left,
-                    });
+                if d.changed.is_empty() && d.left.is_empty() {
+                    continue;
+                }
+                match &last {
+                    Some((Message::Room { changed, left, .. }, t))
+                        if *changed == d.changed && *left == d.left =>
+                    {
+                        permit.send(t.clone())
+                    }
+                    _ => {
+                        let msg = Message::Room {
+                            scope: scope.clone(),
+                            changed: d.changed,
+                            left: d.left,
+                        };
+                        let t = encode(&msg);
+                        permit.send(t.clone());
+                        last = Some((msg, t));
+                    }
                 }
             }
         }

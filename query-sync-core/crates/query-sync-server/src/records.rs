@@ -1,5 +1,5 @@
 use crate::wire::{bytes, value, Message};
-use crate::{denied, Action, Peer, Server, State};
+use crate::{denied, encode, Action, Peer, Server, State};
 use query_sync_core::records::{Outcome, Write};
 use serde_json::Value;
 use std::sync::Arc;
@@ -59,18 +59,20 @@ impl Server {
             })
             .map(|m| m.peer.id)
             .collect();
+        let revoked = encode(&Message::Revoked {
+            scope: scope.to_string(),
+        });
         for c in gone {
             if let Some(peer) = sc.end(c) {
-                peer.send_or_kill(Message::Revoked {
-                    scope: scope.to_string(),
-                });
+                peer.send_or_kill(revoked.clone());
             }
         }
+        let hint = encode(&Message::Hint {
+            scope: scope.to_string(),
+            cursor,
+        });
         for m in sc.members.values().filter(|m| m.watch) {
-            let _ = m.peer.tx.try_send(Message::Hint {
-                scope: scope.to_string(),
-                cursor,
-            });
+            let _ = m.peer.tx.try_send(hint.clone());
         }
     }
 }
