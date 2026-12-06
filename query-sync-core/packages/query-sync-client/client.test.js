@@ -574,6 +574,20 @@ test("settled still resolves for a write applied before close", async () => {
   assert.deepEqual(await recs.settled(id), { applied: true });
 });
 
+test("the closed for a channel does not end a new channel opened on the same scope", () => {
+  const r = rig();
+  const ended = [];
+  const socket = r.online();
+  new StreamClient(r.connection, { kernel, scope: "s" }).close();
+  new RoomClient(r.connection, { scope: "s", value: 0 }).close();
+  new StreamClient(r.connection, { kernel, scope: "s", onDenied: (m) => ended.push(m.type) });
+  new RoomClient(r.connection, { scope: "s", value: 1, onEnded: (m) => ended.push(m.type) });
+  for (const reply of ["catchup", "closed", "joined", "closed"]) {
+    socket.reply({ type: reply, scope: "s", kind: "streams", events: [], more: false, state: [] });
+  }
+  assert.deepEqual([ended, r.connection.channels.size], [[], 2]);
+});
+
 test("a pulled that arrives after revoked is dropped", () => {
   const r = rig();
   const changes = [];
