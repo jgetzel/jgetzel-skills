@@ -10,13 +10,14 @@ use query_sync_core::room::{Reader, Room};
 use query_sync_sqlite::Store;
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::{self, OwnedPermit, Sender};
+use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::{spawn_blocking, AbortHandle};
 use tokio_tungstenite::tungstenite::protocol::{
     frame::coding::CloseCode, CloseFrame, WebSocketConfig,
@@ -159,23 +160,13 @@ impl Scope {
     }
 }
 
-struct State {
-    store: Store,
-    scopes: HashMap<String, Scope>,
-}
-
-impl State {
-    fn scope(&mut self, scope: &str) -> &mut Scope {
-        self.scopes
-            .entry(scope.to_string())
-            .or_insert_with(Scope::new)
-    }
-}
+type Shared = Arc<AsyncMutex<Scope>>;
 
 pub struct Server {
     secret: Vec<u8>,
     policy: Policy,
-    state: Mutex<State>,
+    store: Store,
+    scopes: Mutex<HashMap<String, Shared>>,
     next: AtomicU64,
 }
 
@@ -201,15 +192,26 @@ fn denied(scope: String, reason: impl ToString) -> Message {
     }
 }
 
+fn scope_of(req: &Request) -> Option<&String> {
+    match req {
+        Request::Hello { .. } => None,
+        Request::Push { scope, .. }
+        | Request::Pull { scope, .. }
+        | Request::Watch { scope }
+        | Request::Append { scope, .. }
+        | Request::Subscribe { scope, .. }
+        | Request::Join { scope, .. }
+        | Request::Update { scope, .. } => Some(scope),
+    }
+}
+
 impl Server {
     pub fn new(db: &Path, secret: Vec<u8>, policy: Policy) -> Result<Arc<Server>, Error> {
         Ok(Arc::new(Server {
             secret,
             policy,
-            state: Mutex::new(State {
-                store: Store::open(db)?,
-                scopes: HashMap::new(),
-            }),
+            store: Store::open(db)?,
+            scopes: Mutex::new(HashMap::new()),
             next: AtomicU64::new(0),
         }))
     }
@@ -220,8 +222,7 @@ impl Server {
             let mut t = tokio::time::interval(Duration::from_millis(TICK_MS));
             loop {
                 t.tick().await;
-                let s = s.clone();
-                let _ = spawn_blocking(move || s.tick(now_ms())).await;
+                s.tick(now_ms()).await;
             }
         });
         loop {
@@ -231,13 +232,26 @@ impl Server {
         }
     }
 
-    pub fn backlog(&self) -> usize {
-        let st = self.state.lock().unwrap();
-        let peers: HashMap<u64, &Peer> = st
-            .scopes
-            .values()
-            .flat_map(|sc| sc.members.values().map(|m| (m.peer.id, &*m.peer)))
-            .collect();
+    fn shared(&self) -> Vec<(String, Shared)> {
+        let scopes = self.scopes.lock().unwrap();
+        scopes.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    }
+
+    fn scope(&self, scope: &str) -> Shared {
+        let mut scopes = self.scopes.lock().unwrap();
+        scopes
+            .entry(scope.to_string())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(Scope::new())))
+            .clone()
+    }
+
+    pub async fn backlog(&self) -> usize {
+        let mut peers = HashMap::new();
+        for (_, sc) in self.shared() {
+            for m in sc.lock().await.members.values() {
+                peers.insert(m.peer.id, m.peer.clone());
+            }
+        }
         peers
             .values()
             .map(|p| p.tx.max_capacity() - p.tx.capacity())
@@ -288,7 +302,7 @@ impl Server {
             tx: tx.clone(),
             writer: writer.abort_handle(),
         });
-        let mut scopes = HashSet::new();
+        let mut scopes: HashMap<String, Shared> = HashMap::new();
         loop {
             let frame = tokio::select! {
                 f = stream.next() => f,
@@ -301,15 +315,18 @@ impl Server {
                         counter,
                         value,
                     }) => {
-                        let mut st = self.state.lock().unwrap();
-                        rooms::update(&mut st, &peer, &scope, counter, value, now_ms());
+                        if let Some(sc) = scopes.get(&scope) {
+                            rooms::update(&mut *sc.lock().await, &peer, counter, value, now_ms());
+                        }
                         continue;
                     }
                     Ok(req) => req,
                     Err(_) => break,
                 },
                 Some(Ok(Frame::Pong(_))) => {
-                    self.heartbeat(&peer, &scopes, now_ms());
+                    for sc in scopes.values() {
+                        rooms::heartbeat(&mut *sc.lock().await, &peer, now_ms());
+                    }
                     continue;
                 }
                 Some(Ok(Frame::Close(_))) | None | Some(Err(_)) => break,
@@ -318,39 +335,35 @@ impl Server {
             let Ok(permit) = tx.clone().reserve_owned().await else {
                 break;
             };
-            if let Request::Watch { scope }
-            | Request::Subscribe { scope, .. }
-            | Request::Join { scope, .. } = &req
-            {
-                if !scopes.contains(scope) {
-                    scopes.insert(scope.clone());
+            let Some(scope) = scope_of(&req) else {
+                permit.send(encode(&denied(String::new(), "already welcomed")));
+                continue;
+            };
+            let sc = match scopes.get(scope) {
+                Some(sc) => sc.clone(),
+                None => {
+                    let sc = self.scope(scope);
+                    scopes.insert(scope.clone(), sc.clone());
+                    sc
                 }
-            }
+            };
             let (s, p) = (self.clone(), peer.clone());
             if !matches!(
-                spawn_blocking(move || s.handle(&p, req, permit)).await,
+                spawn_blocking(move || s.handle(&p, &mut sc.blocking_lock(), req, permit)).await,
                 Ok(Ok(()))
             ) {
                 break;
             }
         }
         writer.abort();
-        let s = self.clone();
-        let _ = spawn_blocking(move || s.disconnect(peer.id, &scopes)).await;
-    }
-
-    fn disconnect(&self, id: u64, scopes: &HashSet<String>) {
-        let mut st = self.state.lock().unwrap();
-        for scope in scopes {
-            if let Some(sc) = st.scopes.get_mut(scope) {
-                sc.end(id);
-            }
+        for sc in scopes.values() {
+            sc.lock().await.end(peer.id);
         }
     }
 
     fn allowed(
         &self,
-        records: &Store,
+        store: &Store,
         decisions: &mut Decisions,
         user: &str,
         scope: &str,
@@ -363,7 +376,7 @@ impl Server {
         let read = RefCell::new(Vec::new());
         let allowed = (self.policy)(user, scope, gate.action(), &|k| {
             read.borrow_mut().push(k.to_string());
-            records.get(scope, k).unwrap_or_else(|e| {
+            store.get(scope, k).unwrap_or_else(|e| {
                 failed.set(Some(e));
                 None
             })
@@ -379,12 +392,11 @@ impl Server {
     fn handle(
         &self,
         peer: &Arc<Peer>,
+        sc: &mut Scope,
         req: Request,
         reply: OwnedPermit<Utf8Bytes>,
     ) -> Result<(), Error> {
         let user = &peer.user[..];
-        let mut st = self.state.lock().unwrap();
-        let st = &mut *st;
         let now = now_ms();
         let gate = match &req {
             Request::Hello { .. } | Request::Update { .. } => None,
@@ -396,39 +408,30 @@ impl Server {
             Request::Join { scope, .. } => Some((scope, Gate::Join)),
         };
         if let Some((scope, gate)) = gate {
-            let State {
-                store: records,
-                scopes,
-                ..
-            } = &mut *st;
-            let decisions = &mut scopes
-                .entry(scope.clone())
-                .or_insert_with(Scope::new)
-                .decisions;
-            if !self.allowed(records, decisions, user, scope, gate)? {
+            if !self.allowed(&self.store, &mut sc.decisions, user, scope, gate)? {
                 reply.send(encode(&denied(scope.clone(), "not allowed")));
                 return Ok(());
             }
         }
         let msg = match req {
             Request::Hello { .. } => denied(String::new(), "already welcomed"),
-            Request::Push { scope, id, changes } => self.push(st, user, scope, id, changes)?,
+            Request::Push { scope, id, changes } => self.push(sc, user, scope, id, changes)?,
             Request::Pull {
                 scope,
                 since,
                 queries,
                 pending,
-            } => records::pull(st, scope, since, &queries, &pending)?,
-            Request::Watch { scope } => records::watch(st, peer, scope),
-            Request::Append { scope, op, payload } => streams::append(st, scope, op, payload, now)?,
-            Request::Subscribe { scope, after } => streams::subscribe(st, peer, scope, after)?,
-            Request::Join { scope, value } => rooms::join(st, peer, scope, value, now),
-            Request::Update {
-                scope,
-                counter,
-                value,
-            } => {
-                rooms::update(st, peer, &scope, counter, value, now);
+            } => records::pull(&self.store, scope, since, &queries, &pending)?,
+            Request::Watch { scope } => records::watch(sc, peer, scope),
+            Request::Append { scope, op, payload } => {
+                streams::append(&self.store, sc, scope, op, payload, now)?
+            }
+            Request::Subscribe { scope, after } => {
+                streams::subscribe(&self.store, sc, peer, scope, after)?
+            }
+            Request::Join { scope, value } => rooms::join(sc, peer, scope, value, now),
+            Request::Update { counter, value, .. } => {
+                rooms::update(sc, peer, counter, value, now);
                 return Ok(());
             }
         };
