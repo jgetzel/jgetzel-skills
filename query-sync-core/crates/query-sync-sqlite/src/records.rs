@@ -1,5 +1,6 @@
 use crate::sql;
 use query_sync_core::records::{answer_all, Answer, Outcome, Pull, Write};
+use rusqlite::types::Value;
 use rusqlite::{params, Connection, OptionalExtension, Result, TransactionBehavior};
 use std::cell::RefCell;
 use std::path::Path;
@@ -151,21 +152,36 @@ fn value(conn: &Connection, scope: &str, key: &str) -> Result<Option<Vec<u8>>> {
 }
 
 fn changed(conn: &Connection, scope: &str, prefix: &str, since: u64) -> Result<bool> {
-    conn.query_row(
+    conn.prepare_cached(
         "SELECT EXISTS (SELECT 1 FROM records
-         WHERE scope = ?1 AND substr(key, 1, length(?2)) = ?2 AND cursor > ?3)",
-        params![scope, prefix, sql(since)],
-        |r| r.get(0),
-    )
+         WHERE scope = ?1 AND key >= ?2 AND key < ?3 AND cursor > ?4)",
+    )?
+    .query_row(params![scope, prefix, past(prefix), sql(since)], |r| {
+        r.get(0)
+    })
 }
 
 fn answer(conn: &Connection, scope: &str, prefix: &str) -> Result<Answer> {
     let mut st = conn.prepare_cached(
         "SELECT key, value FROM records
-         WHERE scope = ?1 AND substr(key, 1, length(?2)) = ?2 AND value IS NOT NULL ORDER BY key",
+         WHERE scope = ?1 AND key >= ?2 AND key < ?3 AND value IS NOT NULL ORDER BY key",
     )?;
-    let rows = st.query_map([scope, prefix], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let rows = st.query_map(params![scope, prefix, past(prefix)], |r| {
+        Ok((r.get(0)?, r.get(1)?))
+    })?;
     rows.collect()
+}
+
+fn past(prefix: &str) -> Value {
+    let mut chars: Vec<char> = prefix.chars().collect();
+    while let Some(c) = chars.pop() {
+        let next = char::from_u32(c as u32 + 1).or((c == '\u{D7FF}').then_some('\u{E000}'));
+        if let Some(n) = next {
+            chars.push(n);
+            return Value::Text(chars.into_iter().collect());
+        }
+    }
+    Value::Blob(Vec::new())
 }
 
 #[cfg(test)]

@@ -232,8 +232,35 @@ fn the_model_and_the_store_agree_on_random_operations() {
     const IDS: &[&str] = &[
         "w0", "w1", "w2", "w3", "w4", "w5", "w6", "w7", "w8", "w9", "wa", "wb",
     ];
-    const KEYS: &[&str] = &["a", "ab", "b/x", "b/y", "c", ""];
-    const QUERIES: &[&str] = &["", "a", "ab", "b/", "c", "z"];
+    const KEYS: &[&str] = &[
+        "a",
+        "ab",
+        "b/x",
+        "b/y",
+        "c",
+        "",
+        "a\u{10FFFF}",
+        "a\u{10FFFF}\u{10FFFF}b",
+        "\u{10FFFF}",
+        "\u{D7FF}x",
+        "\u{E000}",
+        "é",
+        "éa",
+        "f",
+    ];
+    const QUERIES: &[&str] = &[
+        "",
+        "a",
+        "ab",
+        "b/",
+        "c",
+        "z",
+        "a\u{10FFFF}",
+        "\u{10FFFF}",
+        "\u{D7FF}",
+        "é",
+        "e",
+    ];
     for seed in 1..=8u64 {
         let db = TempDb::new(&format!("random-{seed}"));
         let path = db.path();
