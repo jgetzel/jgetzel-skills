@@ -5,6 +5,8 @@ use rng::Rng;
 
 type L = Log<u32, Vec<u32>>;
 
+const ALL: usize = usize::MAX;
+
 fn fold(prev: Option<Vec<u32>>, events: &[Event<u32>]) -> Vec<u32> {
     let mut s = prev.unwrap_or_default();
     s.extend(events.iter().map(|e| e.payload));
@@ -29,7 +31,7 @@ fn retry_after_lost_ack_does_not_append_twice() {
     assert_eq!(log.append("a", 10, 0), 1);
     assert_eq!(log.append("b", 20, 0), 2);
     assert_eq!(log.append("a", 99, 5), 1);
-    let c = log.read(0);
+    let c = log.read(0, ALL);
     assert_eq!(
         c.events.iter().map(|e| e.payload).collect::<Vec<_>>(),
         vec![10, 20]
@@ -51,27 +53,58 @@ fn reader_applies_in_order_ignores_old_and_reports_gaps() {
     assert_eq!(r.offer(11), Offer::Apply);
 }
 
+fn grow(log: &mut L, rng: &mut Rng, all: &mut Vec<u32>) {
+    let p = rng.next() as u32;
+    log.append(&all.len().to_string(), p, 0);
+    all.push(p);
+    if rng.below(4) == 0 {
+        log.compact(rng.below(all.len() as u64 + 1), 0, fold);
+    }
+}
+
 #[test]
-fn snapshot_plus_tail_yields_the_same_state_as_replay() {
+fn snapshot_plus_paged_tail_yields_the_same_state_as_replay() {
     let mut rng = Rng(7);
-    for _ in 0..200 {
+    for _ in 0..300 {
         let mut log = L::default();
         let mut all = Vec::new();
-        for i in 0..rng.below(30) {
-            let p = rng.next() as u32;
-            log.append(&i.to_string(), p, 0);
-            all.push(p);
-            if rng.below(4) == 0 {
-                log.compact(rng.below(i + 2), 0, fold);
-            }
+        for _ in 0..rng.below(30) {
+            grow(&mut log, &mut rng, &mut all);
         }
         let after = rng.below(all.len() as u64 + 1);
         let mut reader = Reader { last: after };
         let mut state = all[..after as usize].to_vec();
-        apply(&mut reader, &mut state, log.read(after));
+        let limit = 1 + rng.below(5) as usize;
+        loop {
+            let page = log.read(reader.last, limit);
+            assert!(page.events.len() <= limit);
+            let more = page.more;
+            apply(&mut reader, &mut state, page);
+            if !more {
+                break;
+            }
+            if rng.below(2) == 0 {
+                grow(&mut log, &mut rng, &mut all);
+            }
+        }
         assert_eq!(state, all);
         assert_eq!(reader.last, all.len() as u64);
     }
+}
+
+#[test]
+fn a_page_says_whether_more_events_follow_it() {
+    let mut log = L::default();
+    for i in 0..3u32 {
+        log.append(&i.to_string(), i, 0);
+    }
+    let seqs = |c: &Catchup<u32, Vec<u32>>| c.events.iter().map(|e| e.seq).collect::<Vec<_>>();
+    let first = log.read(0, 2);
+    assert_eq!((seqs(&first), first.more), (vec![1, 2], true));
+    let last = log.read(2, 2);
+    assert_eq!((seqs(&last), last.more), (vec![3], false));
+    assert!(!log.read(0, 3).more);
+    assert!(!log.read(3, 2).more);
 }
 
 #[test]
@@ -80,10 +113,10 @@ fn deduplication_survives_compaction_within_the_retry_window() {
     log.append("a", 1, 1_000);
     log.append("b", 2, 2_000);
     log.compact(2, 1_000, fold);
-    assert!(log.read(0).events.is_empty());
+    assert!(log.read(0, ALL).events.is_empty());
     assert_eq!(log.append("a", 1, 3_000), 1);
     assert_eq!(log.append("b", 2, 3_000), 2);
-    assert_eq!(log.read(2).events, vec![]);
+    assert_eq!(log.read(2, ALL).events, vec![]);
     log.compact(2, 1_500, fold);
     assert_eq!(log.append("b", 2, 3_000), 2);
     assert_eq!(log.append("a", 1, 3_000), 3);
@@ -113,7 +146,7 @@ fn reconnect_misses_nothing() {
         let mut state = all.clone();
         let total = away + 1 + rng.below(20);
         let mut live: Vec<Event<u32>> = Vec::new();
-        let mut pending_read: Option<Catchup<u32, Vec<u32>>> = Some(log.read(reader.last));
+        let mut pending_read: Option<Catchup<u32, Vec<u32>>> = Some(log.read(reader.last, ALL));
         let mut n = away;
         while n < total || !live.is_empty() || pending_read.is_some() {
             match rng.below(4) {
@@ -122,7 +155,7 @@ fn reconnect_misses_nothing() {
                     all.push(n as u32);
                     n += 1;
                     if rng.below(3) != 0 {
-                        let e = log.read(seq - 1).events.remove(0);
+                        let e = log.read(seq - 1, ALL).events.remove(0);
                         live.push(e.clone());
                         if rng.below(4) == 0 {
                             live.push(e);
@@ -137,17 +170,21 @@ fn reconnect_misses_nothing() {
                     match reader.offer(e.seq) {
                         Offer::Apply => state.push(e.payload),
                         Offer::Ignore => {}
-                        Offer::Gap => pending_read = pending_read.or(Some(log.read(reader.last))),
+                        Offer::Gap => {
+                            pending_read = pending_read.or(Some(log.read(reader.last, ALL)))
+                        }
                     }
                 }
                 2 if pending_read.is_some() => {
                     apply(&mut reader, &mut state, pending_read.take().unwrap())
                 }
-                3 if n == total && live.is_empty() => pending_read = Some(log.read(reader.last)),
+                3 if n == total && live.is_empty() => {
+                    pending_read = Some(log.read(reader.last, ALL))
+                }
                 _ => {}
             }
         }
-        let c = log.read(reader.last);
+        let c = log.read(reader.last, ALL);
         apply(&mut reader, &mut state, c);
         assert_eq!(state, all);
         assert_eq!(reader.last, total);

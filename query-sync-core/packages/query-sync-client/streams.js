@@ -66,7 +66,8 @@ export class StreamClient {
         this.onSnapshot(msg.snapshot);
         this.reader.load(BigInt(msg.snapshot.seq));
       }
-      msg.events.every((event) => this.apply(event));
+      const whole = msg.events.every((event) => this.apply(event));
+      if (whole && msg.more && this.waiting === 0) this.subscribe();
     } else if (msg.type === "event") {
       if (this.waiting === 0) this.apply(msg);
     } else {
