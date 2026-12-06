@@ -9,7 +9,7 @@ impl Server {
     pub fn tick(&self, now_ms: u64) {
         let mut st = self.state.lock().unwrap();
         for (scope, sc) in st.scopes.iter_mut() {
-            let Scope { room, members } = sc;
+            let Scope { room, members, .. } = sc;
             room.expire(now_ms);
             let mut last: Option<(Message, Utf8Bytes)> = None;
             for m in members.values() {
