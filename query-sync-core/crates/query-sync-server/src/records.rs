@@ -1,7 +1,8 @@
 use crate::wire::{bytes, value, Message};
-use crate::{denied, kill, Action, Server, State};
+use crate::{denied, Action, Peer, Server, State};
 use query_sync_core::records::{Outcome, Write};
 use serde_json::Value;
+use std::sync::Arc;
 
 impl Server {
     pub(crate) fn push(
@@ -43,55 +44,33 @@ impl Server {
     }
 
     fn committed(&self, st: &mut State, scope: &str, cursor: u64) {
-        let Some(sc) = st.scopes.get(scope) else {
+        let State {
+            records, scopes, ..
+        } = st;
+        let Some(sc) = scopes.get_mut(scope) else {
             return;
         };
-        let live: Vec<(u64, Vec<Action>)> = st
-            .conns
-            .keys()
-            .filter(|c| sc.has(**c))
-            .map(|c| {
-                let mut actions = Vec::new();
-                if sc.watch.contains(c) {
-                    actions.push(Action::Pull);
-                }
-                if sc.subs.contains_key(c) {
-                    actions.push(Action::Subscribe);
-                }
-                if sc.readers.contains_key(c) {
-                    actions.push(Action::Join);
-                }
-                (*c, actions)
+        let gone: Vec<u64> = sc
+            .members
+            .values()
+            .filter(|m| {
+                !m.actions()
+                    .all(|a| self.allowed(records, &m.peer.user, scope, a))
             })
+            .map(|m| m.peer.id)
             .collect();
-        for (c, actions) in live {
-            let user = st.conns[&c].user.clone();
-            if actions
-                .into_iter()
-                .all(|a| self.allowed(&st.records, &user, scope, a))
-            {
-                continue;
-            }
-            if let Some(sc) = st.scopes.get_mut(scope) {
-                sc.end(c, &user);
-            }
-            let revoked = Message::Revoked {
-                scope: scope.to_string(),
-            };
-            if st.conns[&c].tx.try_send(revoked).is_err() {
-                kill(&st.conns, c);
-            }
-        }
-        let Some(sc) = st.scopes.get(scope) else {
-            return;
-        };
-        for c in &sc.watch {
-            if let Some(conn) = st.conns.get(c) {
-                let _ = conn.tx.try_send(Message::Hint {
+        for c in gone {
+            if let Some(peer) = sc.end(c) {
+                peer.send_or_kill(Message::Revoked {
                     scope: scope.to_string(),
-                    cursor,
                 });
             }
+        }
+        for m in sc.members.values().filter(|m| m.watch) {
+            let _ = m.peer.tx.try_send(Message::Hint {
+                scope: scope.to_string(),
+                cursor,
+            });
         }
     }
 }
@@ -118,7 +97,7 @@ pub(crate) fn pull(
     }
 }
 
-pub(crate) fn watch(st: &mut State, conn: u64, scope: String) -> Message {
-    st.scope(&scope).watch.insert(conn);
+pub(crate) fn watch(st: &mut State, peer: &Arc<Peer>, scope: String) -> Message {
+    st.scope(&scope).member(peer).watch = true;
     Message::Watching { scope }
 }

@@ -1,6 +1,7 @@
 use crate::wire::{bytes, Event, Message};
-use crate::{denied, kill, State};
+use crate::{denied, Peer, State};
 use serde_json::Value;
+use std::sync::Arc;
 
 pub(crate) fn append(
     st: &mut State,
@@ -23,7 +24,7 @@ pub(crate) fn append(
     }
 }
 
-pub(crate) fn subscribe(st: &mut State, conn: u64, scope: String, after: u64) -> Message {
+pub(crate) fn subscribe(st: &mut State, peer: &Arc<Peer>, scope: String, after: u64) -> Message {
     match st.streams.read(&scope, after) {
         Err(e) => denied(scope, e),
         Ok(c) => {
@@ -33,7 +34,7 @@ pub(crate) fn subscribe(st: &mut State, conn: u64, scope: String, after: u64) ->
                 .map(|e| e.seq)
                 .or(c.snapshot.as_ref().map(|s| s.seq))
                 .unwrap_or(after);
-            st.scope(&scope).subs.insert(conn, last);
+            st.scope(&scope).member(peer).sub = Some(last);
             Message::Catchup {
                 scope,
                 snapshot: c.snapshot.map(Into::into),
@@ -47,26 +48,19 @@ fn broadcast(st: &mut State, scope: &str, event: Event) {
     let Some(sc) = st.scopes.get_mut(scope) else {
         return;
     };
-    let mut behind = Vec::new();
-    for (c, last) in sc.subs.iter_mut() {
-        if event.seq <= *last {
+    for m in sc.members.values_mut() {
+        let Some(_) = m.sub.filter(|last| event.seq > *last) else {
             continue;
-        }
-        *last = event.seq;
+        };
         let msg = Message::Event {
             scope: scope.to_string(),
             event: event.clone(),
         };
-        if st
-            .conns
-            .get(c)
-            .is_none_or(|conn| conn.tx.try_send(msg).is_err())
-        {
-            behind.push(*c);
+        if m.peer.tx.try_send(msg).is_ok() {
+            m.sub = Some(event.seq);
+        } else {
+            m.sub = None;
+            m.peer.writer.abort();
         }
-    }
-    for c in behind {
-        sc.subs.remove(&c);
-        kill(&st.conns, c);
     }
 }
