@@ -22,7 +22,7 @@ type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 struct Env {
     server: Arc<Server>,
     url: String,
-    _db: TempDb,
+    db: TempDb,
 }
 
 async fn start(name: &str, scope: &str, users: &[&str]) -> Env {
@@ -35,11 +35,7 @@ async fn start_with(name: &str, scope: &str, users: &[&str], policy: Policy) -> 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}", listener.local_addr().unwrap());
     tokio::spawn(server.clone().run(listener));
-    let env = Env {
-        server,
-        url,
-        _db: db,
-    };
+    let env = Env { server, url, db };
     let mut app = env.client(APP).await;
     let changes = users
         .iter()
@@ -601,7 +597,7 @@ async fn closed(c: &mut Client) {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_store_error_closes_the_connection_instead_of_answering_denied() {
     let env = start("store-error", "s", &["ann"]).await;
-    let db = rusqlite::Connection::open(env._db.path()).unwrap();
+    let db = rusqlite::Connection::open(env.db.path()).unwrap();
 
     db.execute_batch("DROP TABLE stream_events").unwrap();
     let mut ann = env.client("ann").await;
@@ -956,7 +952,7 @@ async fn a_scope_stuck_behind_a_slow_write_does_not_delay_room_delivery_in_anoth
     carl.ask(join("b", json!(0))).await;
     let mut ann = env.client("ann").await;
 
-    let db = rusqlite::Connection::open(env._db.path()).unwrap();
+    let db = rusqlite::Connection::open(env.db.path()).unwrap();
     db.execute_batch("BEGIN IMMEDIATE").unwrap();
     ann.send(push("a", "stuck", "doc/x", Some(json!(1)))).await;
     tokio::time::sleep(Duration::from_millis(100)).await;

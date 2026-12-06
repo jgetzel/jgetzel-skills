@@ -1,4 +1,6 @@
 mod common;
+#[path = "../../../tests/writes/mod.rs"]
+mod writes;
 
 use common::{Rng, TempDb};
 use query_sync_core::records::{Outcome, Pull, Write};
@@ -8,6 +10,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
+use writes::accept;
 
 const SCOPES: [&str; 3] = ["s0", "s1", "s2"];
 const WRITERS: usize = 4;
@@ -18,10 +21,6 @@ fn put(id: &str) -> Write {
         id: id.into(),
         changes: vec![(format!("w/{id}"), Some(id.as_bytes().to_vec()))],
     }
-}
-
-fn accept(_: &Write, _: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<(), String> {
-    Ok(())
 }
 
 fn cursor(o: Outcome) -> u64 {

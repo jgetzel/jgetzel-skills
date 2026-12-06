@@ -1,5 +1,5 @@
 mod records;
-mod stream;
+mod streams;
 
 use query_sync_core::records::{Outcome, Pull, Write};
 use query_sync_core::stream::{Catchup, Event};
@@ -143,11 +143,11 @@ impl Store {
     }
 
     pub fn append(&self, scope: &str, op: &str, payload: &[u8], now_ms: u64) -> Result<u64> {
-        self.writing(|tx| stream::append(tx, scope, op, payload, now_ms))
+        self.writing(|tx| streams::append(tx, scope, op, payload, now_ms))
     }
 
     pub fn read(&self, scope: &str, after: u64, limit: usize) -> Result<Catchup<Vec<u8>, Vec<u8>>> {
-        self.reading(|tx| stream::read(tx, scope, after, limit))
+        self.reading(|tx| streams::read(tx, scope, after, limit))
     }
 
     pub fn compact(
@@ -157,7 +157,7 @@ impl Store {
         forget_before_ms: u64,
         fold: impl FnOnce(Option<Vec<u8>>, &[Event<Vec<u8>>]) -> Vec<u8>,
     ) -> Result<()> {
-        self.writing(|tx| stream::compact(tx, scope, upto, forget_before_ms, fold))
+        self.writing(|tx| streams::compact(tx, scope, upto, forget_before_ms, fold))
     }
 
     fn writing<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
