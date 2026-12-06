@@ -376,3 +376,58 @@ fn a_file_from_before_per_user_dedup_opens_with_its_records_and_cursors() {
     drop(s);
     Store::open(db.path()).unwrap();
 }
+
+#[test]
+fn forgetting_more_than_one_chunk_matches_the_model() {
+    let db = TempDb::new("forget-chunks");
+    let s = Store::open(db.path()).unwrap();
+    let scopes = ["s0", "s1", "s2"];
+    let mut models: HashMap<&str, Records> = HashMap::new();
+    let mut rng = Rng(99);
+    let write =
+        |s: &Store, m: &mut Records, scope: &str, user: &str, id: &str, at: u64, r: &mut Rng| {
+            let k = format!("k/{}", r.below(300));
+            let v = (r.below(3) != 0).then(|| vec![r.below(256) as u8]);
+            let w = Write {
+                id: id.into(),
+                changes: vec![(k, v)],
+            };
+            assert_eq!(
+                s.write(scope, user, &w, at, accept).unwrap(),
+                m.write(user, &w, at, accept)
+            );
+        };
+    for i in 0..4_000u64 {
+        let scope = scopes[rng.below(3) as usize];
+        let user = ["u0", "u1"][rng.below(2) as usize];
+        write(
+            &s,
+            models.entry(scope).or_default(),
+            scope,
+            user,
+            &format!("w{i}"),
+            i,
+            &mut rng,
+        );
+    }
+    s.forget(3_000).unwrap();
+    for m in models.values_mut() {
+        m.forget(3_000);
+    }
+    let q = strs(&["k/", "k/1"]);
+    for scope in scopes {
+        let m = models.entry(scope).or_default();
+        for since in [0, 1, 500, 1_000, 1_400] {
+            for user in ["u0", "u1"] {
+                let pending = strs(&["w1", "w2999", "w3000", "w3999"]);
+                assert_eq!(
+                    s.pull(scope, user, since, &q, &pending).unwrap(),
+                    m.pull(user, since, &q, &pending)
+                );
+            }
+        }
+        for i in [5u64, 2_999, 3_000, 3_999] {
+            write(&s, m, scope, "u0", &format!("w{i}"), 5_000, &mut rng);
+        }
+    }
+}

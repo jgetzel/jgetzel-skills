@@ -54,6 +54,9 @@ CREATE TABLE IF NOT EXISTS stream_ops (
 ) WITHOUT ROWID;
 ";
 
+const FORGET_CHUNK: usize = 1000;
+const FORGET_PAUSE: Duration = Duration::from_millis(1);
+
 pub type Get<'a> = &'a dyn Fn(&str) -> Option<Vec<u8>>;
 
 pub struct Store {
@@ -96,7 +99,15 @@ impl Store {
     }
 
     pub fn forget(&self, before_ms: u64) -> Result<()> {
-        self.writing(|tx| records::forget(tx, before_ms))
+        while self.writing(|tx| records::forget_writes(tx, before_ms, FORGET_CHUNK))?
+            == FORGET_CHUNK
+        {
+            std::thread::sleep(FORGET_PAUSE);
+        }
+        while self.writing(|tx| records::forget_deletes(tx, FORGET_CHUNK))? == FORGET_CHUNK {
+            std::thread::sleep(FORGET_PAUSE);
+        }
+        Ok(())
     }
 
     pub fn get(&self, scope: &str, key: &str) -> Result<Option<Vec<u8>>> {

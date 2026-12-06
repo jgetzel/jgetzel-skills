@@ -32,6 +32,7 @@ pub const QUEUE: usize = 64;
 pub const TICK_MS: u64 = 20;
 pub const PING_MS: u64 = 10_000;
 pub const ROOM_TIMEOUT_MS: u64 = 30_000;
+pub const RECORDS_RETRY_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 pub const READ_BUFFER: usize = 4 * 1024;
 pub const MAX_MESSAGE: usize = 1 << 20;
 
@@ -223,6 +224,16 @@ impl Server {
             loop {
                 t.tick().await;
                 s.tick(now_ms()).await;
+            }
+        });
+        let s = self.clone();
+        tokio::spawn(async move {
+            let mut t = tokio::time::interval(Duration::from_secs(60));
+            loop {
+                t.tick().await;
+                let s = s.clone();
+                let before = now_ms().saturating_sub(RECORDS_RETRY_MS);
+                let _ = spawn_blocking(move || s.store.forget(before)).await;
             }
         });
         loop {
@@ -421,7 +432,7 @@ impl Server {
                 since,
                 queries,
                 pending,
-            } => records::pull(&self.store, scope, since, &queries, &pending)?,
+            } => records::pull(&self.store, user, scope, since, &queries, &pending)?,
             Request::Watch { scope } => records::watch(sc, peer, scope),
             Request::Append { scope, op, payload } => {
                 streams::append(&self.store, sc, scope, op, payload, now)?

@@ -3,6 +3,7 @@ use query_sync_core::records::{answer_all, Answer, Outcome, Pull, Write};
 use rusqlite::types::Value;
 use rusqlite::{params, Connection, OptionalExtension, Result};
 use std::cell::RefCell;
+use std::collections::HashMap;
 
 pub(crate) fn write(
     tx: &Connection,
@@ -57,21 +58,37 @@ pub(crate) fn write(
     })
 }
 
-pub(crate) fn forget(tx: &Connection, before_ms: u64) -> Result<()> {
+pub(crate) fn forget_writes(tx: &Connection, before_ms: u64, limit: usize) -> Result<usize> {
+    let mut floors: HashMap<String, u64> = HashMap::new();
+    let mut n = 0;
+    let mut st = tx.prepare_cached(
+        "DELETE FROM record_dedup WHERE rowid IN
+           (SELECT rowid FROM record_dedup WHERE at_ms < ?1 LIMIT ?2)
+         RETURNING scope, cursor",
+    )?;
+    let mut rows = st.query(params![sql(before_ms), limit])?;
+    while let Some(r) = rows.next()? {
+        n += 1;
+        if let Some(c) = r.get::<_, Option<u64>>(1)? {
+            let f = floors.entry(r.get(0)?).or_default();
+            *f = (*f).max(c);
+        }
+    }
+    let mut raise =
+        tx.prepare_cached("UPDATE record_scopes SET floor = max(floor, ?2) WHERE scope = ?1")?;
+    for (scope, floor) in floors {
+        raise.execute(params![scope, floor])?;
+    }
+    Ok(n)
+}
+
+pub(crate) fn forget_deletes(tx: &Connection, limit: usize) -> Result<usize> {
     tx.prepare_cached(
-        "UPDATE record_scopes SET floor = max(floor, (SELECT coalesce(max(cursor), 0) FROM record_dedup d
-           WHERE d.scope = record_scopes.scope AND d.at_ms < ?1 AND d.cursor IS NOT NULL))
-         WHERE scope IN (SELECT scope FROM record_dedup WHERE at_ms < ?1)",
+        "DELETE FROM records WHERE rowid IN
+           (SELECT r.rowid FROM records r JOIN record_scopes s ON s.scope = r.scope
+            WHERE r.value IS NULL AND r.cursor <= s.floor LIMIT ?1)",
     )?
-    .execute([sql(before_ms)])?;
-    tx.prepare_cached("DELETE FROM record_dedup WHERE at_ms < ?1")?
-        .execute([sql(before_ms)])?;
-    tx.prepare_cached(
-        "DELETE FROM records WHERE value IS NULL
-         AND cursor <= (SELECT floor FROM record_scopes s WHERE s.scope = records.scope)",
-    )?
-    .execute([])?;
-    Ok(())
+    .execute([limit])
 }
 
 pub(crate) fn pull(
