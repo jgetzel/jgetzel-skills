@@ -21,7 +21,7 @@ impl Server {
                 .collect(),
         };
         let policy = self.policy;
-        let o = st.records.write(&scope, &w, |w, get| {
+        let o = st.store.write(&scope, &w, |w, get| {
             if policy(user, &scope, Action::Push(w), get) {
                 Ok(())
             } else {
@@ -40,7 +40,9 @@ impl Server {
 
     fn committed(&self, st: &mut State, scope: &str, w: &Write, cursor: u64) {
         let State {
-            records, scopes, ..
+            store: records,
+            scopes,
+            ..
         } = st;
         let Some(sc) = scopes.get_mut(scope) else {
             return;
@@ -92,7 +94,7 @@ pub(crate) fn pull(
     queries: &[String],
     pending: &[String],
 ) -> Result<Message, Error> {
-    let p = st.records.pull(&scope, since, queries, pending)?;
+    let p = st.store.pull(&scope, since, queries, pending)?;
     Ok(Message::Pulled {
         scope,
         cursor: p.cursor,

@@ -1,114 +1,98 @@
-use std::path::Path;
-
 use query_sync_core::stream::{Catchup, Event, Snapshot};
-use rusqlite::{params, Connection, OptionalExtension, Result, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Result};
 
 use crate::sql;
 
-pub struct Store {
-    conn: Connection,
+pub(crate) fn append(
+    tx: &Connection,
+    scope: &str,
+    op: &str,
+    payload: &[u8],
+    now_ms: u64,
+) -> Result<u64> {
+    let known: Option<u64> = tx
+        .query_row(
+            "SELECT seq FROM stream_ops WHERE scope = ?1 AND op = ?2",
+            params![scope, op],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(seq) = known {
+        return Ok(seq);
+    }
+    tx.execute(
+        "INSERT OR IGNORE INTO stream_scopes (scope, head, snap_seq) VALUES (?1, 0, 0)",
+        params![scope],
+    )?;
+    let seq: u64 = tx.query_row(
+        "UPDATE stream_scopes SET head = head + 1 WHERE scope = ?1 RETURNING head",
+        params![scope],
+        |r| r.get(0),
+    )?;
+    tx.execute(
+        "INSERT INTO stream_events (scope, seq, op, payload) VALUES (?1, ?2, ?3, ?4)",
+        params![scope, seq, op, payload],
+    )?;
+    tx.execute(
+        "INSERT INTO stream_ops (scope, op, seq, at_ms) VALUES (?1, ?2, ?3, ?4)",
+        params![scope, op, seq, sql(now_ms)],
+    )?;
+    Ok(seq)
 }
 
-impl Store {
-    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Ok(Store {
-            conn: crate::open(path.as_ref())?,
-        })
-    }
+pub(crate) fn read(tx: &Connection, scope: &str, after: u64) -> Result<Catchup<Vec<u8>, Vec<u8>>> {
+    let snapshot = tx
+        .query_row(
+            "SELECT snap_seq, snap FROM stream_scopes WHERE scope = ?1 AND snap_seq > ?2",
+            params![scope, sql(after)],
+            |r| {
+                Ok(Snapshot {
+                    seq: r.get(0)?,
+                    state: r.get(1)?,
+                })
+            },
+        )
+        .optional()?;
+    let after = snapshot.as_ref().map_or(after, |s| s.seq);
+    let events = events_between(tx, scope, after, u64::MAX)?;
+    Ok(Catchup { snapshot, events })
+}
 
-    pub fn append(&mut self, scope: &str, op: &str, payload: &[u8], now_ms: u64) -> Result<u64> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let known: Option<u64> = tx
-            .query_row(
-                "SELECT seq FROM stream_ops WHERE scope = ?1 AND op = ?2",
-                params![scope, op],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(seq) = known {
-            return Ok(seq);
-        }
-        tx.execute(
-            "INSERT OR IGNORE INTO stream_scopes (scope, head, snap_seq) VALUES (?1, 0, 0)",
+pub(crate) fn compact(
+    tx: &Connection,
+    scope: &str,
+    upto: u64,
+    forget_before_ms: u64,
+    fold: impl FnOnce(Option<Vec<u8>>, &[Event<Vec<u8>>]) -> Vec<u8>,
+) -> Result<()> {
+    let row: Option<(u64, u64, Option<Vec<u8>>)> = tx
+        .query_row(
+            "SELECT head, snap_seq, snap FROM stream_scopes WHERE scope = ?1",
             params![scope],
-        )?;
-        let seq: u64 = tx.query_row(
-            "UPDATE stream_scopes SET head = head + 1 WHERE scope = ?1 RETURNING head",
-            params![scope],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((head, from, prev)) = row else {
+        return Ok(());
+    };
+    let upto = upto.min(head);
+    if upto > from {
+        let events = events_between(tx, scope, from, upto)?;
+        let state = fold(prev, &events);
+        tx.execute(
+            "UPDATE stream_scopes SET snap_seq = ?2, snap = ?3 WHERE scope = ?1",
+            params![scope, upto, state],
         )?;
         tx.execute(
-            "INSERT INTO stream_events (scope, seq, op, payload) VALUES (?1, ?2, ?3, ?4)",
-            params![scope, seq, op, payload],
+            "DELETE FROM stream_events WHERE scope = ?1 AND seq <= ?2",
+            params![scope, upto],
         )?;
-        tx.execute(
-            "INSERT INTO stream_ops (scope, op, seq, at_ms) VALUES (?1, ?2, ?3, ?4)",
-            params![scope, op, seq, sql(now_ms)],
-        )?;
-        tx.commit()?;
-        Ok(seq)
     }
-
-    pub fn read(&self, scope: &str, after: u64) -> Result<Catchup<Vec<u8>, Vec<u8>>> {
-        let tx = self.conn.unchecked_transaction()?;
-        let snapshot = tx
-            .query_row(
-                "SELECT snap_seq, snap FROM stream_scopes WHERE scope = ?1 AND snap_seq > ?2",
-                params![scope, sql(after)],
-                |r| {
-                    Ok(Snapshot {
-                        seq: r.get(0)?,
-                        state: r.get(1)?,
-                    })
-                },
-            )
-            .optional()?;
-        let after = snapshot.as_ref().map_or(after, |s| s.seq);
-        let events = events_between(&tx, scope, after, u64::MAX)?;
-        Ok(Catchup { snapshot, events })
-    }
-
-    pub fn compact(
-        &mut self,
-        scope: &str,
-        upto: u64,
-        forget_before_ms: u64,
-        fold: impl FnOnce(Option<Vec<u8>>, &[Event<Vec<u8>>]) -> Vec<u8>,
-    ) -> Result<()> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let row: Option<(u64, u64, Option<Vec<u8>>)> = tx
-            .query_row(
-                "SELECT head, snap_seq, snap FROM stream_scopes WHERE scope = ?1",
-                params![scope],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
-        let Some((head, from, prev)) = row else {
-            return Ok(());
-        };
-        let upto = upto.min(head);
-        if upto > from {
-            let events = events_between(&tx, scope, from, upto)?;
-            let state = fold(prev, &events);
-            tx.execute(
-                "UPDATE stream_scopes SET snap_seq = ?2, snap = ?3 WHERE scope = ?1",
-                params![scope, upto, state],
-            )?;
-            tx.execute(
-                "DELETE FROM stream_events WHERE scope = ?1 AND seq <= ?2",
-                params![scope, upto],
-            )?;
-        }
-        tx.execute(
-            "DELETE FROM stream_ops WHERE scope = ?1 AND seq <= ?2 AND at_ms < ?3",
-            params![scope, upto.max(from), sql(forget_before_ms)],
-        )?;
-        tx.commit()
-    }
+    tx.execute(
+        "DELETE FROM stream_ops WHERE scope = ?1 AND seq <= ?2 AND at_ms < ?3",
+        params![scope, upto.max(from), sql(forget_before_ms)],
+    )?;
+    Ok(())
 }
 
 fn events_between(
