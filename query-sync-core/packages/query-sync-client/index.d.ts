@@ -48,7 +48,9 @@ export class Connection {
     url: string;
     token: string;
     socket?: (url: string) => SocketLike;
+    maxBackoff?: number;
     backoff?: (attempt: number) => number;
+    onStatus?: (up: boolean) => void;
   });
   user: string | null;
   up: boolean;
@@ -78,6 +80,7 @@ export class RecordsClient {
     },
   );
   push(changes: Change[]): string;
+  settled(id: string): Promise<{ applied: true } | { refused: { reason: string } }>;
   addQuery(query: string): void;
   view(query: string): { rows: [string, Json][]; writes: Write[] };
   state(): RecordsState;

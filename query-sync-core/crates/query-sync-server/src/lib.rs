@@ -11,20 +11,21 @@ use query_sync_sqlite::{records::Store as Records, stream::Store as Streams};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::{self, OwnedPermit, Sender};
 use tokio::task::{spawn_blocking, AbortHandle};
 use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
-use tokio_tungstenite::tungstenite::Message as Frame;
+use tokio_tungstenite::tungstenite::{Message as Frame, Utf8Bytes};
 use wire::{Message, Request};
 
 pub use token::{mint, verify};
 
 pub const APP: &str = "@app";
 pub const QUEUE: usize = 64;
-pub const TICK_MS: u64 = 50;
+pub const TICK_MS: u64 = 20;
 pub const PING_MS: u64 = 10_000;
 pub const ROOM_TIMEOUT_MS: u64 = 30_000;
 
@@ -55,56 +56,80 @@ pub fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-struct Conn {
+struct Peer {
+    id: u64,
     user: String,
-    tx: Sender<Message>,
+    tx: Sender<Utf8Bytes>,
     writer: AbortHandle,
 }
 
+impl Peer {
+    fn send_or_kill(&self, m: Utf8Bytes) {
+        if self.tx.try_send(m).is_err() {
+            self.writer.abort();
+        }
+    }
+}
+
+struct Member {
+    peer: Arc<Peer>,
+    watch: bool,
+    sub: Option<u64>,
+    reader: Option<Reader>,
+}
+
+impl Member {
+    fn actions(&self) -> impl Iterator<Item = Action<'static>> {
+        [
+            self.watch.then_some(Action::Pull),
+            self.sub.map(|_| Action::Subscribe),
+            self.reader.map(|_| Action::Join),
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
 struct Scope {
-    watch: HashSet<u64>,
-    subs: HashMap<u64, u64>,
     room: Room<Value>,
-    readers: HashMap<u64, Reader>,
+    members: HashMap<u64, Member>,
 }
 
 impl Scope {
     fn new() -> Scope {
         Scope {
-            watch: HashSet::new(),
-            subs: HashMap::new(),
             room: Room::new(ROOM_TIMEOUT_MS),
-            readers: HashMap::new(),
+            members: HashMap::new(),
         }
     }
 
-    fn has(&self, c: u64) -> bool {
-        self.watch.contains(&c) || self.subs.contains_key(&c) || self.readers.contains_key(&c)
+    fn member(&mut self, peer: &Arc<Peer>) -> &mut Member {
+        self.members.entry(peer.id).or_insert_with(|| Member {
+            peer: peer.clone(),
+            watch: false,
+            sub: None,
+            reader: None,
+        })
     }
 
-    fn end(&mut self, c: u64, user: &str) {
-        self.watch.remove(&c);
-        self.subs.remove(&c);
-        if let Some(r) = self.readers.remove(&c) {
+    fn end(&mut self, c: u64) -> Option<Arc<Peer>> {
+        let m = self.members.remove(&c)?;
+        if let Some(r) = m.reader {
             self.room.close(r);
-            self.room.leave(user, &c.to_string());
+            self.room.leave(&m.peer.user, &c.to_string());
         }
+        Some(m.peer)
     }
 
     fn idle(&self) -> bool {
-        self.watch.is_empty()
-            && self.subs.is_empty()
-            && self.readers.is_empty()
-            && self.room.is_empty()
+        self.members.is_empty() && self.room.is_empty()
     }
 }
 
 struct State {
     records: Records,
     streams: Streams,
-    conns: HashMap<u64, Conn>,
     scopes: HashMap<String, Scope>,
-    next: u64,
 }
 
 impl State {
@@ -119,20 +144,21 @@ pub struct Server {
     secret: Vec<u8>,
     policy: Policy,
     state: Mutex<State>,
+    next: AtomicU64,
 }
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
+
+fn encode(m: &Message) -> Utf8Bytes {
+    serde_json::to_string(m)
+        .expect("a Message serializes")
+        .into()
+}
 
 fn denied(scope: String, reason: impl ToString) -> Message {
     Message::Denied {
         scope,
         reason: reason.to_string(),
-    }
-}
-
-fn kill(conns: &HashMap<u64, Conn>, c: u64) {
-    if let Some(conn) = conns.get(&c) {
-        conn.writer.abort();
     }
 }
 
@@ -144,10 +170,9 @@ impl Server {
             state: Mutex::new(State {
                 records: Records::open(db)?,
                 streams: Streams::open(db)?,
-                conns: HashMap::new(),
                 scopes: HashMap::new(),
-                next: 0,
             }),
+            next: AtomicU64::new(0),
         }))
     }
 
@@ -170,9 +195,14 @@ impl Server {
 
     pub fn backlog(&self) -> usize {
         let st = self.state.lock().unwrap();
-        st.conns
+        let peers: HashMap<u64, &Peer> = st
+            .scopes
             .values()
-            .map(|c| c.tx.max_capacity() - c.tx.capacity())
+            .flat_map(|sc| sc.members.values().map(|m| (m.peer.id, &*m.peer)))
+            .collect();
+        peers
+            .values()
+            .map(|p| p.tx.max_capacity() - p.tx.capacity())
             .sum()
     }
 
@@ -197,13 +227,13 @@ impl Server {
             return;
         };
         let (tx, mut rx) = mpsc::channel(QUEUE);
-        let _ = tx.try_send(Message::Welcome { user: user.clone() });
+        let _ = tx.try_send(encode(&Message::Welcome { user: user.clone() }));
         let mut writer = tokio::spawn(async move {
             let mut ping = tokio::time::interval(Duration::from_millis(PING_MS));
             loop {
                 let frame = tokio::select! {
                     m = rx.recv() => match m {
-                        Some(m) => Frame::Text(serde_json::to_string(&m).expect("a Message serializes").into()),
+                        Some(t) => Frame::Text(t),
                         None => break,
                     },
                     _ = ping.tick() => Frame::Ping(Default::default()),
@@ -213,15 +243,13 @@ impl Server {
                 }
             }
         });
-        let conn = Conn {
-            user: user.clone(),
+        let peer = Arc::new(Peer {
+            id: self.next.fetch_add(1, Ordering::Relaxed),
+            user,
             tx: tx.clone(),
             writer: writer.abort_handle(),
-        };
-        let s = self.clone();
-        let Ok(id) = spawn_blocking(move || s.register(conn)).await else {
-            return;
-        };
+        });
+        let mut scopes = HashSet::new();
         loop {
             let frame = tokio::select! {
                 f = stream.next() => f,
@@ -229,12 +257,20 @@ impl Server {
             };
             let req = match frame {
                 Some(Ok(Frame::Text(t))) => match serde_json::from_str::<Request>(&t) {
+                    Ok(Request::Update {
+                        scope,
+                        counter,
+                        value,
+                    }) => {
+                        let mut st = self.state.lock().unwrap();
+                        rooms::update(&mut st, &peer, &scope, counter, value, now_ms());
+                        continue;
+                    }
                     Ok(req) => req,
                     Err(_) => break,
                 },
                 Some(Ok(Frame::Pong(_))) => {
-                    let (s, user) = (self.clone(), user.clone());
-                    let _ = spawn_blocking(move || s.heartbeat(id, &user, now_ms())).await;
+                    self.heartbeat(&peer, &scopes, now_ms());
                     continue;
                 }
                 Some(Ok(Frame::Close(_))) | None | Some(Err(_)) => break,
@@ -243,8 +279,16 @@ impl Server {
             let Ok(permit) = tx.clone().reserve_owned().await else {
                 break;
             };
-            let (s, user) = (self.clone(), user.clone());
-            if spawn_blocking(move || s.handle(id, &user, req, permit))
+            if let Request::Watch { scope }
+            | Request::Subscribe { scope, .. }
+            | Request::Join { scope, .. } = &req
+            {
+                if !scopes.contains(scope) {
+                    scopes.insert(scope.clone());
+                }
+            }
+            let (s, p) = (self.clone(), peer.clone());
+            if spawn_blocking(move || s.handle(&p, req, permit))
                 .await
                 .is_err()
             {
@@ -253,22 +297,14 @@ impl Server {
         }
         writer.abort();
         let s = self.clone();
-        let _ = spawn_blocking(move || s.disconnect(id)).await;
+        let _ = spawn_blocking(move || s.disconnect(peer.id, &scopes)).await;
     }
 
-    fn register(&self, conn: Conn) -> u64 {
+    fn disconnect(&self, id: u64, scopes: &HashSet<String>) {
         let mut st = self.state.lock().unwrap();
-        st.next += 1;
-        let id = st.next;
-        st.conns.insert(id, conn);
-        id
-    }
-
-    fn disconnect(&self, id: u64) {
-        let mut st = self.state.lock().unwrap();
-        if let Some(conn) = st.conns.remove(&id) {
-            for sc in st.scopes.values_mut() {
-                sc.end(id, &conn.user);
+        for scope in scopes {
+            if let Some(sc) = st.scopes.get_mut(scope) {
+                sc.end(id);
             }
         }
     }
@@ -279,7 +315,8 @@ impl Server {
         })
     }
 
-    fn handle(&self, conn: u64, user: &str, req: Request, reply: OwnedPermit<Message>) {
+    fn handle(&self, peer: &Arc<Peer>, req: Request, reply: OwnedPermit<Utf8Bytes>) {
+        let user = &peer.user[..];
         let mut st = self.state.lock().unwrap();
         let st = &mut *st;
         let now = now_ms();
@@ -294,7 +331,7 @@ impl Server {
         };
         if let Some((scope, action)) = gate {
             if !self.allowed(&st.records, user, scope, action) {
-                reply.send(denied(scope.clone(), "not allowed"));
+                reply.send(encode(&denied(scope.clone(), "not allowed")));
                 return;
             }
         }
@@ -307,16 +344,16 @@ impl Server {
                 queries,
                 pending,
             } => records::pull(st, scope, since, &queries, &pending),
-            Request::Watch { scope } => records::watch(st, conn, scope),
+            Request::Watch { scope } => records::watch(st, peer, scope),
             Request::Append { scope, op, payload } => streams::append(st, scope, op, payload, now),
-            Request::Subscribe { scope, after } => streams::subscribe(st, conn, scope, after),
-            Request::Join { scope, value } => rooms::join(st, conn, user, scope, value, now),
+            Request::Subscribe { scope, after } => streams::subscribe(st, peer, scope, after),
+            Request::Join { scope, value } => rooms::join(st, peer, scope, value, now),
             Request::Update {
                 scope,
                 counter,
                 value,
-            } => return rooms::update(st, conn, user, &scope, counter, value, now),
+            } => return rooms::update(st, peer, &scope, counter, value, now),
         };
-        reply.send(msg);
+        reply.send(encode(&msg));
     }
 }

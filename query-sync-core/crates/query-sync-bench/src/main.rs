@@ -18,6 +18,9 @@ const SECRET: &[u8] = b"bench secret";
 const ROOM: &str = "room";
 const SLOW_READ: Duration = Duration::from_millis(200);
 const GRACE: Duration = Duration::from_secs(10);
+const LOAD_SCOPES: u64 = 4;
+const HITS: u64 = 100;
+const QUERIES: usize = 100;
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -82,7 +85,24 @@ impl Child {
             .unwrap()
             .split(':')
             .fold(0.0, |a, x| a * 60.0 + x.parse::<f64>().unwrap());
-        (cpu, fields.next().unwrap().parse().unwrap())
+        let rss = fields.next().unwrap().parse().unwrap();
+        (cpu, self.footprint_kb().unwrap_or(rss))
+    }
+
+    fn footprint_kb(&self) -> Option<u64> {
+        let pid = self.proc.id().to_string();
+        let out = Command::new("footprint").args(["-p", &pid]).output().ok()?;
+        let out = String::from_utf8(out.stdout).ok()?;
+        let mut fields = out.split("Footprint: ").nth(1)?.split_whitespace();
+        let n: f64 = fields.next()?.parse().ok()?;
+        let kb = match fields.next()? {
+            "B" => n / 1024.0,
+            "KB" => n,
+            "MB" => n * 1024.0,
+            "GB" => n * 1024.0 * 1024.0,
+            _ => return None,
+        };
+        Some(kb as u64)
     }
 }
 
@@ -152,6 +172,10 @@ async fn seed(url: &str, scope: &str, users: &[String]) {
     let id = format!("seed-{scope}");
     let scope = scope.into();
     ask(&mut app, &Request::Push { scope, id, changes }).await;
+}
+
+fn names(prefix: &str, n: u64) -> Vec<String> {
+    (0..n).map(|i| format!("{prefix}{i}")).collect()
 }
 
 fn ms(us: u64) -> f64 {
@@ -248,6 +272,70 @@ async fn participant(p: Participant) -> Seen {
     seen
 }
 
+type Make = fn(String, String) -> Request;
+
+fn append(scope: String, op: String) -> Request {
+    let payload = json!({ "op": op });
+    Request::Append { scope, op, payload }
+}
+
+fn push(scope: String, id: String) -> Request {
+    let changes = vec![(format!("k/{id}"), Some(json!(1)))];
+    Request::Push { scope, id, changes }
+}
+
+fn acked(m: Message) -> String {
+    match m {
+        Message::Appended { op, .. } => op,
+        Message::Pushed {
+            id,
+            outcome: Outcome::Applied { .. },
+            ..
+        } => id,
+        m => panic!("{m:?}"),
+    }
+}
+
+struct Load {
+    url: String,
+    scope: String,
+    per_s: f64,
+    count: u64,
+    base: Instant,
+    go: Arc<Barrier>,
+    make: Make,
+}
+
+async fn load(l: Load) -> Vec<u64> {
+    let ws = client(&l.url, "l0").await;
+    l.go.wait().await;
+    let deadline =
+        (Instant::now() + Duration::from_secs_f64(l.count as f64 / l.per_s) + GRACE).into();
+    let (mut sink, mut stream) = ws.split();
+    let (scope, per_s, count, base, make) = (l.scope, l.per_s, l.count, l.base, l.make);
+    let sender = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs_f64(1.0 / per_s));
+        for k in 0..count {
+            tick.tick().await;
+            let id = format!("{k}.{}", base.elapsed().as_micros());
+            sink.send(text(&make(scope.clone(), id))).await.unwrap();
+        }
+        sink
+    });
+    let mut lat = Vec::new();
+    while (lat.len() as u64) < count {
+        let Ok(Some(Ok(frame))) = timeout_at(deadline, stream.next()).await else {
+            break;
+        };
+        let Frame::Text(t) = frame else { continue };
+        let id = acked(serde_json::from_str(&t).unwrap());
+        let at: u64 = id.split_once('.').unwrap().1.parse().unwrap();
+        lat.push((base.elapsed().as_micros() as u64).saturating_sub(at));
+    }
+    drop(sender.await.unwrap());
+    lat
+}
+
 async fn rooms(a: &Args) {
     let (n, hz, secs, slow) = (
         a.get("n", 100),
@@ -261,11 +349,40 @@ async fn rooms(a: &Args) {
         .chain((0..slow).map(|i| format!("s{i}")))
         .collect();
     seed(&server.url, ROOM, &users).await;
+    let loads = [
+        (a.get("appends", 0), "appends", append as Make),
+        (a.get("pushes", 0), "pushes", push),
+    ];
+    for (_, kind, _) in loads {
+        for j in 0..LOAD_SCOPES {
+            seed(&server.url, &format!("{kind}{j}"), &names("l", 1)).await;
+        }
+    }
     let (cpu0, _) = server.usage();
     let period = Duration::from_secs_f64(1.0 / hz as f64);
     let sends = secs * hz;
-    let go = Arc::new(Barrier::new(users.len()));
+    let loaders = loads.iter().filter(|l| l.0 > 0).count() as u64 * LOAD_SCOPES;
+    let go = Arc::new(Barrier::new(users.len() + loaders as usize));
     let base = Instant::now();
+    let loading: Vec<_> = loads
+        .iter()
+        .filter(|l| l.0 > 0)
+        .flat_map(|&(rate, kind, make)| (0..LOAD_SCOPES).map(move |j| (rate, kind, make, j)))
+        .map(|(rate, kind, make, j)| {
+            let per_s = rate as f64 / LOAD_SCOPES as f64;
+            let scope = format!("{kind}{j}");
+            let task = tokio::spawn(load(Load {
+                url: server.url.clone(),
+                scope,
+                per_s,
+                count: (per_s * secs as f64) as u64,
+                base,
+                go: go.clone(),
+                make,
+            }));
+            (kind, task)
+        })
+        .collect();
     let tasks: Vec<_> = users
         .iter()
         .enumerate()
@@ -289,13 +406,28 @@ async fn rooms(a: &Args) {
     for t in tasks {
         seen.push(t.await.unwrap());
     }
-    let (cpu1, rss) = server.usage();
+    let mut acks: HashMap<&str, Vec<u64>> = HashMap::new();
+    for (kind, t) in loading {
+        acks.entry(kind).or_default().extend(t.await.unwrap());
+    }
+    let mut load_stats = String::new();
+    for (rate, kind, _) in loads {
+        let mut lat = acks.remove(kind).unwrap_or_default();
+        lat.sort_unstable();
+        load_stats += &format!(
+            " {kind}={rate} {kind}_acked={} {kind}_p50_ms={:.1} {kind}_p99_ms={:.1}",
+            lat.len(),
+            ms(pct(&lat, 50)),
+            ms(pct(&lat, 99))
+        );
+    }
+    let (cpu1, mem) = server.usage();
     let (fast, slow_seen) = seen.split_at(n as usize);
     let mut lat: Vec<u64> = fast.iter().flat_map(|s| s.latencies.clone()).collect();
     lat.sort_unstable();
     let sent = n * sends;
     println!(
-        "n={n} r={hz} t={secs} slow={slow} sent={sent} expected={} received={} p50_ms={:.1} p99_ms={:.1} max_ms={:.1} fast_newest={} slow_received={} slow_newest={} slow_drain_ms={} cpu_s={:.2} rss_mb={:.1}",
+        "n={n} r={hz} t={secs} slow={slow} sent={sent} expected={} received={} p50_ms={:.1} p99_ms={:.1} max_ms={:.1} fast_newest={} slow_received={} slow_newest={} slow_drain_ms={} cpu_s={:.2} mem_mb={:.1}{load_stats}",
         sent * n,
         fast.iter().map(|s| s.received).sum::<u64>(),
         ms(pct(&lat, 50)),
@@ -306,8 +438,189 @@ async fn rooms(a: &Args) {
         u8::from(slow_seen.iter().all(|s| s.newest)),
         slow_seen.iter().map(|s| s.drain_ms).max().unwrap_or(0),
         cpu1 - cpu0,
-        rss as f64 / 1024.0,
+        mem as f64 / 1024.0,
     );
+}
+
+async fn clients(url: &str, users: &[String]) -> Vec<Ws> {
+    let mut out = Vec::new();
+    for u in users {
+        out.push(client(url, u).await);
+    }
+    out
+}
+
+async fn hammer<F>(wss: Vec<Ws>, per: u64, req: F) -> f64
+where
+    F: Fn(usize, u64) -> Request + Send + Sync + 'static,
+{
+    let total = wss.len() as u64 * per;
+    let req = Arc::new(req);
+    let start = Instant::now();
+    let tasks: Vec<_> = wss
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut ws)| {
+            let req = req.clone();
+            tokio::spawn(async move {
+                for k in 0..per {
+                    ask(&mut ws, &req(i, k)).await;
+                }
+            })
+        })
+        .collect();
+    for t in tasks {
+        t.await.unwrap();
+    }
+    total as f64 / start.elapsed().as_secs_f64()
+}
+
+fn append_at(scope: String, i: usize, k: u64) -> Request {
+    append(scope, format!("{i}-{k}"))
+}
+
+async fn streams(a: &Args) {
+    let (c, s, appends, e) = (
+        a.get("c", 10),
+        a.get("s", 10),
+        a.get("appends", 10_000),
+        a.get("e", 100_000),
+    );
+    let server = Child::start();
+    let url = &server.url;
+    let users = names("a", c);
+    for scope in ["one", "big"]
+        .map(String::from)
+        .into_iter()
+        .chain(names("many", s))
+    {
+        seed(url, &scope, &users).await;
+    }
+    let per = appends / c;
+    let one = hammer(clients(url, &users).await, per, |i, k| {
+        append_at("one".into(), i, k)
+    })
+    .await;
+    let many = hammer(clients(url, &users).await, per, move |i, k| {
+        append_at(format!("many{}", i as u64 % s), i, k)
+    })
+    .await;
+    let fill = hammer(clients(url, &users).await, e / c, |i, k| {
+        append_at("big".into(), i, k)
+    })
+    .await;
+    let mut reader = client(url, &users[0]).await;
+    let start = Instant::now();
+    let subscribe = Request::Subscribe {
+        scope: "big".into(),
+        after: 0,
+    };
+    let Message::Catchup { events, .. } = ask(&mut reader, &subscribe).await else {
+        panic!("no catchup")
+    };
+    let catchup = start.elapsed();
+    println!(
+        "c={c} s={s} appends={} e={} append_one_per_s={one:.0} append_many_per_s={many:.0} fill_per_s={fill:.0} catchup_ms={:.1} catchup_events={}",
+        per * c,
+        e / c * c,
+        catchup.as_secs_f64() * 1000.0,
+        events.len(),
+    );
+}
+
+fn push_at(scope: String, i: usize, k: u64) -> Request {
+    push(scope, format!("{i}-{k}"))
+}
+
+fn hits() -> Request {
+    Request::Pull {
+        scope: "big".into(),
+        since: 0,
+        queries: vec!["hit/".into()],
+        pending: vec![],
+    }
+}
+
+async fn records(a: &Args) {
+    let (c, s, pushes, pulls, k) = (
+        a.get("c", 10),
+        a.get("s", 10),
+        a.get("pushes", 10_000),
+        a.get("pulls", 10_000),
+        a.get("k", 100_000),
+    );
+    let server = Child::start();
+    let url = &server.url;
+    let users = names("w", c);
+    for scope in ["one", "big"]
+        .map(String::from)
+        .into_iter()
+        .chain(names("many", s))
+    {
+        seed(url, &scope, &users).await;
+    }
+    let per = pushes / c;
+    let one = hammer(clients(url, &users).await, per, |i, k| {
+        push_at("one".into(), i, k)
+    })
+    .await;
+    let many = hammer(clients(url, &users).await, per, move |i, k| {
+        push_at(format!("many{}", i as u64 % s), i, k)
+    })
+    .await;
+    let keys: Vec<String> = (0..k.saturating_sub(HITS))
+        .map(|j| format!("bulk/{j:07}"))
+        .chain((0..HITS.min(k)).map(|j| format!("hit/{j:03}")))
+        .collect();
+    let mut app = client(url, APP).await;
+    for (b, chunk) in keys.chunks(1000).enumerate() {
+        let fill = Request::Push {
+            scope: "big".into(),
+            id: format!("fill-{b}"),
+            changes: chunk.iter().map(|k| (k.clone(), Some(json!(1)))).collect(),
+        };
+        ask(&mut app, &fill).await;
+    }
+    let mut reader = client(url, &users[0]).await;
+    let mut lat = Vec::new();
+    for _ in 0..QUERIES {
+        let start = Instant::now();
+        let Message::Pulled { answers, .. } = ask(&mut reader, &hits()).await else {
+            panic!("no pulled")
+        };
+        lat.push(start.elapsed().as_micros() as u64);
+        assert_eq!(answers[0].1.len() as u64, HITS.min(k));
+    }
+    lat.sort_unstable();
+    let pull = hammer(clients(url, &users).await, pulls / c, |_, _| hits()).await;
+    println!(
+        "c={c} s={s} pushes={} pulls={} k={k} push_one_per_s={one:.0} push_many_per_s={many:.0} pull_per_s={pull:.0} query_p50_ms={:.2} query_max_ms={:.2}",
+        per * c,
+        pulls / c * c,
+        ms(pct(&lat, 50)),
+        ms(pct(&lat, 100)),
+    );
+}
+
+async fn conns(a: &Args) {
+    let m = a.get("m", 1000);
+    let server = Child::start();
+    let settle = Duration::from_millis(500);
+    sleep(settle).await;
+    let (_, before) = server.usage();
+    let start = Instant::now();
+    let open = clients(&server.url, &names("c", m)).await;
+    let connect = start.elapsed();
+    sleep(settle).await;
+    let (_, after) = server.usage();
+    println!(
+        "m={m} connect_ms={:.0} mem_before_mb={:.1} mem_after_mb={:.1} per_conn_kb={:.1}",
+        connect.as_secs_f64() * 1000.0,
+        before as f64 / 1024.0,
+        after as f64 / 1024.0,
+        after.saturating_sub(before) as f64 / m as f64,
+    );
+    drop(open);
 }
 
 #[tokio::main]
@@ -319,6 +632,9 @@ async fn main() {
     match (cmd.as_str(), rest) {
         ("serve", [db]) => serve(db).await,
         ("rooms", _) => rooms(&Args::parse(rest)).await,
+        ("streams", _) => streams(&Args::parse(rest)).await,
+        ("records", _) => records(&Args::parse(rest)).await,
+        ("conns", _) => conns(&Args::parse(rest)).await,
         _ => usage(),
     }
 }

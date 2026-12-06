@@ -19,14 +19,15 @@ const REQUEST_OWNER = {
   join: "rooms",
 };
 
-const defaultBackoff = (attempt) => Math.min(30000, 250 * 2 ** attempt);
+const noop = () => {};
 
 export class Connection {
-  constructor({ url, token, socket = (u) => new WebSocket(u), backoff = defaultBackoff }) {
+  constructor({ url, token, socket = (u) => new WebSocket(u), maxBackoff = 30000, backoff = (attempt) => Math.min(maxBackoff, 250 * 2 ** attempt), onStatus = noop }) {
     this.url = url;
     this.token = token;
     this.socket = socket;
     this.backoff = backoff;
+    this.onStatus = onStatus;
     this.channels = new Map();
     this.expected = [];
     this.attempt = 0;
@@ -40,13 +41,16 @@ export class Connection {
     const ws = (this.ws = this.socket(this.url));
     ws.onopen = () => {
       this.up = true;
+      this.onStatus(true);
       this.send({ type: "hello", token: this.token });
       for (const channel of this.channels.values()) channel.reopen();
     };
     ws.onmessage = (event) => this.receive(JSON.parse(event.data));
     ws.onclose = () => {
       if (this.ws !== ws) return;
+      const wasUp = this.up;
       this.up = false;
+      if (wasUp) this.onStatus(false);
       this.expected = [];
       for (const channel of this.channels.values()) channel.closed();
       if (!this.stopped) setTimeout(() => this.open(), this.backoff(this.attempt++));
