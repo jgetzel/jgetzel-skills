@@ -75,11 +75,11 @@ export class RecordsClient {
   }
 
   settled(id) {
+    if (this.applied.some((w) => w.id === id)) return Promise.resolve({ applied: true });
     if (this.ended) return Promise.reject(new Error(`records ${this.scope} closed`));
     if (this.outbox.some((w) => w.id === id)) {
       return new Promise((resolve, reject) => this.waiting.set(id, [...(this.waiting.get(id) ?? []), { resolve, reject }]));
     }
-    if (this.applied.some((w) => w.id === id)) return Promise.resolve({ applied: true });
     return Promise.reject(new Error(`unknown write ${id}`));
   }
 
