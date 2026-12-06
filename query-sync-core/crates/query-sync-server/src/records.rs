@@ -82,9 +82,7 @@ impl Server {
             let _ = m.peer.tx.try_send(hint.clone());
         }
     }
-}
 
-impl Server {
     pub(crate) fn pull(
         &self,
         user: &str,
