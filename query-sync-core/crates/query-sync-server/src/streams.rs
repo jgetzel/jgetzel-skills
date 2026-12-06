@@ -1,5 +1,5 @@
 use crate::wire::{bytes, Event, Message};
-use crate::{denied, encode, Peer, State};
+use crate::{encode, Error, Peer, State};
 use serde_json::Value;
 use std::sync::Arc;
 
@@ -9,42 +9,39 @@ pub(crate) fn append(
     op: String,
     payload: Value,
     now: u64,
-) -> Message {
-    match st.streams.append(&scope, &op, &bytes(&payload), now) {
-        Err(e) => denied(scope, e),
-        Ok(seq) => {
-            let event = Message::Event {
-                scope: scope.clone(),
-                event: Event {
-                    seq,
-                    op: op.clone(),
-                    payload,
-                },
-            };
-            broadcast(st, &scope, seq, &event);
-            Message::Appended { scope, op, seq }
-        }
-    }
+) -> Result<Message, Error> {
+    let seq = st.streams.append(&scope, &op, &bytes(&payload), now)?;
+    let event = Message::Event {
+        scope: scope.clone(),
+        event: Event {
+            seq,
+            op: op.clone(),
+            payload,
+        },
+    };
+    broadcast(st, &scope, seq, &event);
+    Ok(Message::Appended { scope, op, seq })
 }
 
-pub(crate) fn subscribe(st: &mut State, peer: &Arc<Peer>, scope: String, after: u64) -> Message {
-    match st.streams.read(&scope, after) {
-        Err(e) => denied(scope, e),
-        Ok(c) => {
-            let last = c
-                .events
-                .last()
-                .map(|e| e.seq)
-                .or(c.snapshot.as_ref().map(|s| s.seq))
-                .unwrap_or(after);
-            st.scope(&scope).member(peer).sub = Some(last);
-            Message::Catchup {
-                scope,
-                snapshot: c.snapshot.map(Into::into),
-                events: c.events.into_iter().map(Into::into).collect(),
-            }
-        }
-    }
+pub(crate) fn subscribe(
+    st: &mut State,
+    peer: &Arc<Peer>,
+    scope: String,
+    after: u64,
+) -> Result<Message, Error> {
+    let c = st.streams.read(&scope, after)?;
+    let last = c
+        .events
+        .last()
+        .map(|e| e.seq)
+        .or(c.snapshot.as_ref().map(|s| s.seq))
+        .unwrap_or(after);
+    st.scope(&scope).member(peer).sub = Some(last);
+    Ok(Message::Catchup {
+        scope,
+        snapshot: c.snapshot.map(Into::into),
+        events: c.events.into_iter().map(Into::into).collect(),
+    })
 }
 
 fn broadcast(st: &mut State, scope: &str, seq: u64, event: &Message) {

@@ -359,6 +359,7 @@ dependencies = [
  "hmac",
  "query-sync-core",
  "query-sync-sqlite",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",

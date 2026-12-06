@@ -9,6 +9,7 @@ use query_sync_core::records::Write;
 use query_sync_core::room::{Reader, Room};
 use query_sync_sqlite::{records::Store as Records, stream::Store as Streams};
 use serde_json::Value;
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,7 +18,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::{self, OwnedPermit, Sender};
 use tokio::task::{spawn_blocking, AbortHandle};
-use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+use tokio_tungstenite::tungstenite::protocol::{
+    frame::coding::CloseCode, CloseFrame, WebSocketConfig,
+};
 use tokio_tungstenite::tungstenite::{Message as Frame, Utf8Bytes};
 use wire::{Message, Request};
 
@@ -28,6 +31,8 @@ pub const QUEUE: usize = 64;
 pub const TICK_MS: u64 = 20;
 pub const PING_MS: u64 = 10_000;
 pub const ROOM_TIMEOUT_MS: u64 = 30_000;
+pub const READ_BUFFER: usize = 4 * 1024;
+pub const MAX_MESSAGE: usize = 1 << 20;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Action<'a> {
@@ -149,6 +154,13 @@ pub struct Server {
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
+fn ws_config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .read_buffer_size(READ_BUFFER)
+        .max_message_size(Some(MAX_MESSAGE))
+        .max_frame_size(Some(MAX_MESSAGE))
+}
+
 fn encode(m: &Message) -> Utf8Bytes {
     serde_json::to_string(m)
         .expect("a Message serializes")
@@ -207,7 +219,8 @@ impl Server {
     }
 
     async fn connection(self: Arc<Self>, tcp: TcpStream) {
-        let Ok(ws) = tokio_tungstenite::accept_async(tcp).await else {
+        let Ok(ws) = tokio_tungstenite::accept_async_with_config(tcp, Some(ws_config())).await
+        else {
             return;
         };
         let (mut sink, mut stream) = ws.split();
@@ -288,10 +301,10 @@ impl Server {
                 }
             }
             let (s, p) = (self.clone(), peer.clone());
-            if spawn_blocking(move || s.handle(&p, req, permit))
-                .await
-                .is_err()
-            {
+            if !matches!(
+                spawn_blocking(move || s.handle(&p, req, permit)).await,
+                Ok(Ok(()))
+            ) {
                 break;
             }
         }
@@ -309,13 +322,32 @@ impl Server {
         }
     }
 
-    fn allowed(&self, records: &Records, user: &str, scope: &str, action: Action) -> bool {
-        (self.policy)(user, scope, action, &|k| {
-            records.get(scope, k).ok().flatten()
-        })
+    fn allowed(
+        &self,
+        records: &Records,
+        user: &str,
+        scope: &str,
+        action: Action,
+    ) -> Result<bool, Error> {
+        let failed = Cell::new(None);
+        let ok = (self.policy)(user, scope, action, &|k| {
+            records.get(scope, k).unwrap_or_else(|e| {
+                failed.set(Some(e));
+                None
+            })
+        });
+        match failed.into_inner() {
+            Some(e) => Err(e.into()),
+            None => Ok(ok),
+        }
     }
 
-    fn handle(&self, peer: &Arc<Peer>, req: Request, reply: OwnedPermit<Utf8Bytes>) {
+    fn handle(
+        &self,
+        peer: &Arc<Peer>,
+        req: Request,
+        reply: OwnedPermit<Utf8Bytes>,
+    ) -> Result<(), Error> {
         let user = &peer.user[..];
         let mut st = self.state.lock().unwrap();
         let st = &mut *st;
@@ -330,30 +362,34 @@ impl Server {
             Request::Join { scope, .. } => Some((scope, Action::Join)),
         };
         if let Some((scope, action)) = gate {
-            if !self.allowed(&st.records, user, scope, action) {
+            if !self.allowed(&st.records, user, scope, action)? {
                 reply.send(encode(&denied(scope.clone(), "not allowed")));
-                return;
+                return Ok(());
             }
         }
         let msg = match req {
             Request::Hello { .. } => denied(String::new(), "already welcomed"),
-            Request::Push { scope, id, changes } => self.push(st, user, scope, id, changes),
+            Request::Push { scope, id, changes } => self.push(st, user, scope, id, changes)?,
             Request::Pull {
                 scope,
                 since,
                 queries,
                 pending,
-            } => records::pull(st, scope, since, &queries, &pending),
+            } => records::pull(st, scope, since, &queries, &pending)?,
             Request::Watch { scope } => records::watch(st, peer, scope),
-            Request::Append { scope, op, payload } => streams::append(st, scope, op, payload, now),
-            Request::Subscribe { scope, after } => streams::subscribe(st, peer, scope, after),
+            Request::Append { scope, op, payload } => streams::append(st, scope, op, payload, now)?,
+            Request::Subscribe { scope, after } => streams::subscribe(st, peer, scope, after)?,
             Request::Join { scope, value } => rooms::join(st, peer, scope, value, now),
             Request::Update {
                 scope,
                 counter,
                 value,
-            } => return rooms::update(st, peer, &scope, counter, value, now),
+            } => {
+                rooms::update(st, peer, &scope, counter, value, now);
+                return Ok(());
+            }
         };
         reply.send(encode(&msg));
+        Ok(())
     }
 }
