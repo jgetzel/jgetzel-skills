@@ -393,7 +393,7 @@ async fn revocation_ends_live_subscriptions_and_the_room_session_and_refuses_cat
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_slow_room_reader_receives_coalesced_latest_state_and_server_memory_stays_bounded() {
+async fn a_slow_room_viewer_receives_coalesced_latest_state_and_server_memory_stays_bounded() {
     let env = start("slow", "hall", &["ann", "bob"]).await;
     let mut bob = env.client("bob").await;
     bob.ask(join("hall", json!(0))).await;
