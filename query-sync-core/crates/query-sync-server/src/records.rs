@@ -51,7 +51,7 @@ impl Server {
             .filter_map(|m| {
                 let checks: Result<Vec<bool>, Error> = m
                     .gates()
-                    .map(|g| self.allowed(&self.store, decisions, &m.peer.user, scope, g))
+                    .map(|g| self.allowed(decisions, &m.peer.user, scope, g))
                     .collect();
                 match checks {
                     Ok(c) if c.iter().all(|ok| *ok) => None,
