@@ -79,8 +79,9 @@ impl Client {
     }
 
     async fn recv(&mut self) -> Option<Message> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
-            match tokio::time::timeout(Duration::from_secs(10), self.0.next())
+            match tokio::time::timeout_at(deadline, self.0.next())
                 .await
                 .expect("a message within 10 s")
             {

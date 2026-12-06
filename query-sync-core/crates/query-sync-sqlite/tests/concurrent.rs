@@ -30,6 +30,14 @@ fn cursor(o: Outcome) -> u64 {
     }
 }
 
+struct Done<'a>(&'a AtomicUsize);
+
+impl Drop for Done<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 struct Written {
     records: Vec<(usize, String, u64)>,
     events: Vec<(usize, String, u64)>,
@@ -51,11 +59,16 @@ fn writer(store: &Store, t: usize) -> Written {
         if i % 10 == 9 {
             let (_, old, oc) = &w.records[i - 3];
             let again = store.write(SCOPES[rs], "u", &put(old), 0, accept).unwrap();
-            assert_eq!(again, Outcome::Applied { cursor: *oc });
+            assert_eq!(
+                again,
+                Outcome::Applied { cursor: *oc },
+                "a retried write gets its first outcome"
+            );
             let (_, old, os) = &w.events[i - 3];
             assert_eq!(
                 store.append(SCOPES[es], "u", old, b"retry", 0).unwrap(),
-                *os
+                *os,
+                "a retried append gets its first seq"
             );
         }
         w.records.push((rs, id.clone(), c));
@@ -114,9 +127,8 @@ fn concurrent_writes_appends_pulls_and_reads_lose_nothing_and_every_pull_is_one_
             .map(|t| {
                 let (store, done) = (&store, &done);
                 sc.spawn(move || {
-                    let w = writer(store, t);
-                    done.fetch_add(1, Ordering::SeqCst);
-                    w
+                    let _done = Done(done);
+                    writer(store, t)
                 })
             })
             .collect();
