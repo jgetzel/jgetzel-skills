@@ -9,16 +9,16 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Barrier;
+use tokio::sync::{Barrier, Semaphore};
 use tokio::time::{sleep, timeout_at};
 use tokio_tungstenite::tungstenite::Message as Frame;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
 const SECRET: &[u8] = b"bench secret";
-const ROOM: &str = "room";
 const SLOW_READ: Duration = Duration::from_millis(200);
 const GRACE: Duration = Duration::from_secs(10);
 const LOAD_SCOPES: u64 = 4;
+const CONNECT_AT_ONCE: usize = 64;
 const HITS: u64 = 100;
 const QUERIES: usize = 100;
 
@@ -43,7 +43,7 @@ impl Args {
 }
 
 fn usage() -> ! {
-    eprintln!("usage: query-sync-bench rooms|streams|records|conns [--key value]...");
+    eprintln!("usage: query-sync-bench rooms|manyrooms|streams|records|conns [--key value]...");
     std::process::exit(2)
 }
 
@@ -59,6 +59,7 @@ impl Child {
         let mut proc = Command::new(std::env::current_exe().unwrap())
             .arg("serve")
             .arg(&db)
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
@@ -122,7 +123,10 @@ async fn serve(db: &str) {
     let server = Server::new(db.as_ref(), SECRET.to_vec(), members).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     println!("{}", listener.local_addr().unwrap());
-    server.run(listener).await
+    tokio::spawn(server.run(listener));
+    let _ =
+        tokio::task::spawn_blocking(|| std::io::copy(&mut std::io::stdin(), &mut std::io::sink()))
+            .await;
 }
 
 fn text(r: &Request) -> Frame {
@@ -155,6 +159,8 @@ async fn ask(ws: &mut Ws, r: &Request) -> Message {
 }
 
 async fn client(url: &str, user: &str) -> Ws {
+    static CONNECTING: Semaphore = Semaphore::const_new(CONNECT_AT_ONCE);
+    let _turn = CONNECTING.acquire().await.unwrap();
     let (mut ws, _) = connect_async(url).await.unwrap();
     let token = mint(SECRET, user, now_ms() / 1000 + 3600);
     ws.send(text(&Request::Hello { token })).await.unwrap();
@@ -200,6 +206,7 @@ struct Seen {
 struct Participant {
     url: String,
     me: String,
+    room: String,
     fast: u64,
     sends: u64,
     period: Duration,
@@ -213,7 +220,7 @@ struct Participant {
 async fn participant(p: Participant) -> Seen {
     let mut ws = client(&p.url, &p.me).await;
     let join = Request::Join {
-        scope: ROOM.into(),
+        scope: p.room.clone(),
         value: json!([0, 0]),
     };
     let joined = ask(&mut ws, &join).await;
@@ -221,7 +228,7 @@ async fn participant(p: Participant) -> Seen {
     p.go.wait().await;
     let end = Instant::now() + Duration::from_secs(p.secs);
     let (mut sink, mut stream) = ws.split();
-    let (sends, period, phase, base) = (p.sends, p.period, p.phase, p.base);
+    let (sends, period, phase, base, room) = (p.sends, p.period, p.phase, p.base, p.room);
     let mine = if p.slow { 0 } else { sends };
     let sender = tokio::spawn(async move {
         sleep(phase).await;
@@ -230,7 +237,7 @@ async fn participant(p: Participant) -> Seen {
             tick.tick().await;
             let value = json!([counter, base.elapsed().as_micros() as u64]);
             let update = Request::Update {
-                scope: ROOM.into(),
+                scope: room.clone(),
                 counter,
                 value,
             };
@@ -336,41 +343,61 @@ async fn load(l: Load) -> Vec<u64> {
     lat
 }
 
-async fn rooms(a: &Args) {
-    let (n, hz, secs, slow) = (
-        a.get("n", 100),
+async fn rooms(a: &Args, default_rooms: u64, default_n: u64) {
+    let (count, n, hz, secs, slow) = (
+        a.get("rooms", default_rooms),
+        a.get("n", default_n),
         a.get("r", 15),
         a.get("t", 10),
         a.get("slow", 0),
     );
     let server = Child::start();
-    let users: Vec<String> = (0..n)
-        .map(|i| format!("p{i}"))
-        .chain((0..slow).map(|i| format!("s{i}")))
+    let users: Vec<String> = names("p", n).into_iter().chain(names("s", slow)).collect();
+    let rooms = names("room", count);
+    let members: Vec<String> = users.iter().cloned().chain(names("l", 1)).collect();
+    for room in &rooms {
+        seed(&server.url, room, &members).await;
+    }
+    let joins: Vec<(&String, usize)> = rooms
+        .iter()
+        .flat_map(|room| (0..users.len()).map(move |i| (room, i)))
         .collect();
-    seed(&server.url, ROOM, &users).await;
     let loads = [
-        (a.get("appends", 0), "appends", append as Make),
-        (a.get("pushes", 0), "pushes", push),
+        (
+            a.get("appends", 0),
+            "appends",
+            append as Make,
+            names("appends", LOAD_SCOPES),
+        ),
+        (
+            a.get("pushes", 0),
+            "pushes",
+            push,
+            names("pushes", LOAD_SCOPES),
+        ),
+        (a.get("roomwrites", 0), "roomwrites", push, rooms.clone()),
     ];
-    for (_, kind, _) in loads {
-        for j in 0..LOAD_SCOPES {
-            seed(&server.url, &format!("{kind}{j}"), &names("l", 1)).await;
+    for (_, _, _, scopes) in &loads[..2] {
+        for scope in scopes {
+            seed(&server.url, scope, &names("l", 1)).await;
         }
     }
     let (cpu0, _) = server.usage();
     let period = Duration::from_secs_f64(1.0 / hz as f64);
     let sends = secs * hz;
-    let loaders = loads.iter().filter(|l| l.0 > 0).count() as u64 * LOAD_SCOPES;
-    let go = Arc::new(Barrier::new(users.len() + loaders as usize));
+    let loaders: usize = loads.iter().filter(|l| l.0 > 0).map(|l| l.3.len()).sum();
+    let go = Arc::new(Barrier::new(joins.len() + loaders));
     let base = Instant::now();
     let loading: Vec<_> = loads
         .iter()
         .filter(|l| l.0 > 0)
-        .flat_map(|&(rate, kind, make)| (0..LOAD_SCOPES).map(move |j| (rate, kind, make, j)))
-        .map(|(rate, kind, make, j)| {
-            let per_s = rate as f64 / LOAD_SCOPES as f64;
-            let scope = format!("{kind}{j}");
+        .flat_map(|(rate, kind, make, scopes)| {
+            let per_s = *rate as f64 / scopes.len() as f64;
+            scopes
+                .iter()
+                .map(move |scope| (per_s, *kind, *make, scope.clone()))
+        })
+        .map(|(per_s, kind, make, scope)| {
             let task = tokio::spawn(load(Load {
                 url: server.url.clone(),
                 scope,
@@ -383,35 +410,42 @@ async fn rooms(a: &Args) {
             (kind, task)
         })
         .collect();
-    let tasks: Vec<_> = users
+    let tasks: Vec<_> = joins
         .iter()
         .enumerate()
-        .map(|(i, me)| {
+        .map(|(k, &(room, i))| {
             let is_slow = i as u64 >= n;
-            tokio::spawn(participant(Participant {
+            let task = tokio::spawn(participant(Participant {
                 url: server.url.clone(),
-                me: me.clone(),
+                me: users[i].clone(),
+                room: room.clone(),
                 fast: n,
                 sends,
                 period,
-                phase: period * i as u32 / users.len() as u32,
+                phase: period * k as u32 / joins.len() as u32,
                 secs,
                 slow: is_slow,
                 base,
                 go: go.clone(),
-            }))
+            }));
+            (is_slow, task)
         })
         .collect();
-    let mut seen = Vec::new();
-    for t in tasks {
-        seen.push(t.await.unwrap());
+    let (mut fast, mut slow_seen) = (Vec::new(), Vec::new());
+    for (is_slow, t) in tasks {
+        let seen = t.await.unwrap();
+        if is_slow {
+            slow_seen.push(seen);
+        } else {
+            fast.push(seen);
+        }
     }
     let mut acks: HashMap<&str, Vec<u64>> = HashMap::new();
     for (kind, t) in loading {
         acks.entry(kind).or_default().extend(t.await.unwrap());
     }
     let mut load_stats = String::new();
-    for (rate, kind, _) in loads {
+    for (rate, kind, _, _) in loads {
         let mut lat = acks.remove(kind).unwrap_or_default();
         lat.sort_unstable();
         load_stats += &format!(
@@ -422,12 +456,11 @@ async fn rooms(a: &Args) {
         );
     }
     let (cpu1, mem) = server.usage();
-    let (fast, slow_seen) = seen.split_at(n as usize);
     let mut lat: Vec<u64> = fast.iter().flat_map(|s| s.latencies.clone()).collect();
     lat.sort_unstable();
-    let sent = n * sends;
+    let sent = count * n * sends;
     println!(
-        "n={n} r={hz} t={secs} slow={slow} sent={sent} expected={} received={} p50_ms={:.1} p99_ms={:.1} max_ms={:.1} fast_newest={} slow_received={} slow_newest={} slow_drain_ms={} cpu_s={:.2} mem_mb={:.1}{load_stats}",
+        "rooms={count} n={n} r={hz} t={secs} slow={slow} sent={sent} expected={} received={} p50_ms={:.1} p99_ms={:.1} max_ms={:.1} fast_newest={} slow_received={} slow_newest={} slow_drain_ms={} cpu_s={:.2} mem_mb={:.1}{load_stats}",
         sent * n,
         fast.iter().map(|s| s.received).sum::<u64>(),
         ms(pct(&lat, 50)),
@@ -625,13 +658,19 @@ async fn conns(a: &Args) {
 
 #[tokio::main]
 async fn main() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        report(info);
+        std::process::exit(101)
+    }));
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some((cmd, rest)) = args.split_first() else {
         usage()
     };
     match (cmd.as_str(), rest) {
         ("serve", [db]) => serve(db).await,
-        ("rooms", _) => rooms(&Args::parse(rest)).await,
+        ("rooms", _) => rooms(&Args::parse(rest), 1, 100).await,
+        ("manyrooms", _) => rooms(&Args::parse(rest), 50, 20).await,
         ("streams", _) => streams(&Args::parse(rest)).await,
         ("records", _) => records(&Args::parse(rest)).await,
         ("conns", _) => conns(&Args::parse(rest)).await,
