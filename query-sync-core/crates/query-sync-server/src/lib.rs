@@ -130,6 +130,7 @@ struct Scope {
     room: Room<Value>,
     members: HashMap<u64, Member>,
     decisions: Decisions,
+    tail: Option<(u64, Utf8Bytes)>,
 }
 
 impl Scope {
@@ -138,6 +139,7 @@ impl Scope {
             room: Room::new(ROOM_TIMEOUT_MS),
             members: HashMap::new(),
             decisions: HashMap::new(),
+            tail: None,
         }
     }
 

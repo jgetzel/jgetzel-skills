@@ -750,6 +750,96 @@ async fn concurrent_writers_on_several_scopes_lose_no_update() {
     }
 }
 
+async fn follow(
+    c: &mut Client,
+    scope: &str,
+    seen: &mut Vec<u64>,
+    total: u64,
+    waiting: u32,
+) -> bool {
+    let mut waiting = waiting;
+    while let Some(m) = c.recv().await {
+        let last = seen.last().copied().unwrap_or(0);
+        match m {
+            Message::Catchup { events, more, .. } => {
+                waiting -= 1;
+                seen.extend(events.iter().map(|e| e.seq).filter(|&s| s > last));
+                if more && waiting == 0 {
+                    c.send(subscribe(scope, seen.last().copied().unwrap_or(0)))
+                        .await;
+                    waiting += 1;
+                }
+            }
+            Message::Event { event, .. } if waiting == 0 && event.seq == last + 1 => {
+                seen.push(event.seq)
+            }
+            Message::Event { event, .. } if waiting == 0 && event.seq > last + 1 => {
+                c.send(subscribe(scope, last)).await;
+                waiting += 1;
+            }
+            _ => {}
+        }
+        if seen.last().copied().unwrap_or(0) >= total {
+            return true;
+        }
+    }
+    false
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_stream_subscriber_keeps_its_room_session_and_watch_and_catches_up_without_gap_or_duplicate(
+) {
+    const N: u64 = 800;
+    let env = start("slow-sub", "s", &["ann", "bob"]).await;
+    let mut ann = env.client("ann").await;
+    ann.ask(join("s", json!(0))).await;
+    let mut bob = env.client("bob").await;
+    bob.ask(watch("s")).await;
+    bob.ask(join("s", json!(0))).await;
+    assert!(matches!(
+        bob.ask(subscribe("s", 0)).await,
+        Message::Catchup { .. }
+    ));
+
+    let big = "x".repeat(16 * 1024);
+    for i in 0..N {
+        let payload = json!([i, big]);
+        let op = format!("o{i}");
+        ann.ask(Request::Append {
+            scope: "s".into(),
+            op,
+            payload,
+        })
+        .await;
+        if i % 20 == 0 {
+            assert!(env.server.backlog().await <= 2 * QUEUE);
+        }
+    }
+
+    let mut seen = Vec::new();
+    assert!(follow(&mut bob, "s", &mut seen, N, 0).await);
+    assert_eq!(seen, (1..=N).collect::<Vec<_>>());
+
+    let c = cursor(&ann.ask(push("s", "w1", "doc/x", Some(json!(1)))).await);
+    bob.until(|m| {
+        m == &Message::Hint {
+            scope: "s".into(),
+            cursor: c,
+        }
+    })
+    .await;
+    bob.send(Request::Update {
+        scope: "s".into(),
+        counter: 1,
+        value: json!("still here"),
+    })
+    .await;
+    ann.until(|m| {
+        matches!(m, Message::Room { changed, .. } if changed.iter().any(|(p, v)| p == "bob" && v == &json!("still here")))
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_subscriber_that_joins_during_a_burst_of_appends_sees_no_gap_and_no_duplicate() {
     const WRITERS: usize = 4;
@@ -783,20 +873,8 @@ async fn a_subscriber_that_joins_during_a_burst_of_appends_sees_no_gap_and_no_du
                 let mut c = env.client(&r).await;
                 c.send(subscribe("feed", seen.last().copied().unwrap_or(0)))
                     .await;
-                while let Some(m) = c.recv().await {
-                    match m {
-                        Message::Catchup { events, more, .. } => {
-                            seen.extend(events.iter().map(|e| e.seq));
-                            if more {
-                                c.send(subscribe("feed", seen.last().copied().unwrap_or(0)))
-                                    .await;
-                            }
-                        }
-                        m => seen.push(seq(&m)),
-                    }
-                    if seen.last().copied().unwrap_or(0) >= total {
-                        return (r, seen);
-                    }
+                if follow(&mut c, "feed", &mut seen, total, 1).await {
+                    return (r, seen);
                 }
             }
         }));
