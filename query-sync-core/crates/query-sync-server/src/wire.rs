@@ -95,6 +95,8 @@ pub enum Message {
         scope: String,
         snapshot: Option<Snapshot>,
         events: Vec<Event>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        more: bool,
     },
     Event {
         scope: String,
@@ -293,6 +295,7 @@ mod tests {
                     op: "o0".into(),
                     payload: json!(1),
                 }],
+                more: false,
             },
             r#"{"type":"catchup","scope":"board","snapshot":{"seq":6,"state":{"n":6}},"events":[{"seq":7,"op":"o0","payload":1}]}"#,
         );
@@ -301,8 +304,22 @@ mod tests {
                 scope: s(),
                 snapshot: None,
                 events: vec![],
+                more: false,
             },
             r#"{"type":"catchup","scope":"board","snapshot":null,"events":[]}"#,
+        );
+        pins(
+            Message::Catchup {
+                scope: s(),
+                snapshot: None,
+                events: vec![Event {
+                    seq: 1,
+                    op: "o0".into(),
+                    payload: json!(1),
+                }],
+                more: true,
+            },
+            r#"{"type":"catchup","scope":"board","snapshot":null,"events":[{"seq":1,"op":"o0","payload":1}],"more":true}"#,
         );
         pins(
             Message::Event {

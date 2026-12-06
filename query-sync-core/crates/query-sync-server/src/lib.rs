@@ -29,11 +29,11 @@ pub use token::{mint, verify};
 
 pub const APP: &str = "@app";
 pub const QUEUE: usize = 64;
-pub const TICK_MS: u64 = 20;
-pub const PING_MS: u64 = 10_000;
+const TICK_MS: u64 = 20;
+const PING_MS: u64 = 10_000;
 pub const ROOM_TIMEOUT_MS: u64 = 30_000;
-pub const RECORDS_RETRY_MS: u64 = 7 * 24 * 60 * 60 * 1000;
-pub const READ_BUFFER: usize = 4 * 1024;
+const RECORDS_RETRY_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+const READ_BUFFER: usize = 4 * 1024;
 pub const MAX_MESSAGE: usize = 1 << 20;
 pub const MAX_SCOPES: usize = 256;
 
@@ -194,16 +194,16 @@ fn denied(scope: String, reason: impl ToString) -> Message {
     }
 }
 
-fn scope_of(req: &Request) -> Option<&String> {
+fn route(req: &Request) -> Option<(&String, Option<Gate>)> {
     match req {
         Request::Hello { .. } => None,
-        Request::Push { scope, .. }
-        | Request::Pull { scope, .. }
-        | Request::Watch { scope }
-        | Request::Append { scope, .. }
-        | Request::Subscribe { scope, .. }
-        | Request::Join { scope, .. }
-        | Request::Update { scope, .. } => Some(scope),
+        Request::Update { scope, .. } => Some((scope, None)),
+        Request::Push { scope, .. } | Request::Pull { scope, .. } | Request::Watch { scope } => {
+            Some((scope, Some(Gate::Pull)))
+        }
+        Request::Append { scope, .. } => Some((scope, Some(Gate::Append))),
+        Request::Subscribe { scope, .. } => Some((scope, Some(Gate::Subscribe))),
+        Request::Join { scope, .. } => Some((scope, Some(Gate::Join))),
     }
 }
 
@@ -347,7 +347,7 @@ impl Server {
             let Ok(permit) = tx.clone().reserve_owned().await else {
                 break;
             };
-            let Some(scope) = scope_of(&req) else {
+            let Some((scope, _)) = route(&req) else {
                 permit.send(encode(&denied(String::new(), "already welcomed")));
                 continue;
             };
@@ -384,7 +384,6 @@ impl Server {
 
     fn allowed(
         &self,
-        store: &Store,
         decisions: &mut Decisions,
         user: &str,
         scope: &str,
@@ -397,7 +396,7 @@ impl Server {
         let read = RefCell::new(Vec::new());
         let allowed = (self.policy)(user, scope, gate.action(), &|k| {
             read.borrow_mut().push(k.to_string());
-            store.get(scope, k).unwrap_or_else(|e| {
+            self.store.get(scope, k).unwrap_or_else(|e| {
                 failed.set(Some(e));
                 None
             })
@@ -419,17 +418,8 @@ impl Server {
     ) -> Result<bool, Error> {
         let user = &peer.user[..];
         let now = now_ms();
-        let gate = match &req {
-            Request::Hello { .. } | Request::Update { .. } => None,
-            Request::Push { scope, .. }
-            | Request::Pull { scope, .. }
-            | Request::Watch { scope } => Some((scope, Gate::Pull)),
-            Request::Append { scope, .. } => Some((scope, Gate::Append)),
-            Request::Subscribe { scope, .. } => Some((scope, Gate::Subscribe)),
-            Request::Join { scope, .. } => Some((scope, Gate::Join)),
-        };
-        if let Some((scope, gate)) = gate {
-            if !self.allowed(&self.store, &mut sc.decisions, user, scope, gate)? {
+        if let Some((scope, Some(gate))) = route(&req) {
+            if !self.allowed(&mut sc.decisions, user, scope, gate)? {
                 reply.send(encode(&denied(scope.clone(), "not allowed")));
                 return Ok(false);
             }

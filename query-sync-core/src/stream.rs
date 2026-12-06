@@ -17,6 +17,7 @@ pub struct Snapshot<S> {
 pub struct Catchup<P, S> {
     pub snapshot: Option<Snapshot<S>>,
     pub events: Vec<Event<P>>,
+    pub more: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -52,16 +53,17 @@ impl<P: Clone, S: Clone> Log<P, S> {
         });
         self.head
     }
-    pub fn read(&self, after: u64) -> Catchup<P, S> {
+    pub fn read(&self, after: u64, limit: usize) -> Catchup<P, S> {
         let snapshot = self.snapshot.as_ref().filter(|s| after < s.seq).cloned();
         let after = snapshot.as_ref().map_or(after, |s| s.seq);
-        let events = self
-            .events
-            .iter()
-            .filter(|e| e.seq > after)
-            .cloned()
-            .collect();
-        Catchup { snapshot, events }
+        let mut tail = self.events.iter().filter(|e| e.seq > after);
+        let events = tail.by_ref().take(limit).cloned().collect();
+        let more = tail.next().is_some();
+        Catchup {
+            snapshot,
+            events,
+            more,
+        }
     }
     pub fn compact(
         &mut self,

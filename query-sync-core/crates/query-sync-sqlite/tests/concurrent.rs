@@ -83,7 +83,7 @@ fn reader(store: &Store, seed: u64, done: &AtomicUsize) -> Seen {
                 .unwrap();
             pulls.push((s, pending, p));
         } else {
-            reads.push((s, store.read(SCOPES[s], 0).unwrap()));
+            reads.push((s, store.read(SCOPES[s], 0, usize::MAX).unwrap()));
         }
     }
     (pulls, reads)

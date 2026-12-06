@@ -145,3 +145,22 @@ test("removing a member ends their room and stream while the others continue", a
   assert.equal(B.events.length, 6);
   assert.equal(B.room.participants.get("A").x, 2);
 });
+
+test("a long stream catch-up reaches a new reader complete, in order and once while appends continue", async () => {
+  const scope = "long";
+  const admin = new RecordsClient(people.app.connection, { kernel, scope });
+  admin.push([["members/A", true], ["members/B", true]]);
+  await until(() => admin.state().outbox.length === 0, "admission to the long stream");
+  const writer = new StreamClient(people.B.connection, { kernel, scope });
+  const before = 2100;
+  const during = 200;
+  await Promise.all(Array.from({ length: before }, (_, i) => writer.append(i)));
+  const seen = [];
+  new StreamClient(attach("A"), { kernel, scope, onEvent: (event) => seen.push(event.seq) });
+  await Promise.all(Array.from({ length: during }, (_, i) => writer.append(before + i)));
+  await until(() => seen.length >= before + during, "the whole stream");
+  assert.deepEqual(
+    seen,
+    Array.from({ length: before + during }, (_, i) => i + 1),
+  );
+});

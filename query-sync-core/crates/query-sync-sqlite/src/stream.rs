@@ -32,7 +32,12 @@ pub(crate) fn append(
     Ok(seq)
 }
 
-pub(crate) fn read(tx: &Connection, scope: &str, after: u64) -> Result<Catchup<Vec<u8>, Vec<u8>>> {
+pub(crate) fn read(
+    tx: &Connection,
+    scope: &str,
+    after: u64,
+    limit: usize,
+) -> Result<Catchup<Vec<u8>, Vec<u8>>> {
     let snapshot = tx
         .prepare_cached(
             "SELECT snap_seq, snap FROM stream_scopes WHERE scope = ?1 AND snap_seq > ?2",
@@ -45,8 +50,14 @@ pub(crate) fn read(tx: &Connection, scope: &str, after: u64) -> Result<Catchup<V
         })
         .optional()?;
     let after = snapshot.as_ref().map_or(after, |s| s.seq);
-    let events = events_between(tx, scope, after, u64::MAX)?;
-    Ok(Catchup { snapshot, events })
+    let mut events = events_between(tx, scope, after, u64::MAX, (limit as u64).saturating_add(1))?;
+    let more = events.len() > limit;
+    events.truncate(limit);
+    Ok(Catchup {
+        snapshot,
+        events,
+        more,
+    })
 }
 
 pub(crate) fn compact(
@@ -65,7 +76,7 @@ pub(crate) fn compact(
     };
     let upto = upto.min(head);
     if upto > from {
-        let events = events_between(tx, scope, from, upto)?;
+        let events = events_between(tx, scope, from, upto, u64::MAX)?;
         let state = fold(prev, &events);
         tx.prepare_cached("UPDATE stream_scopes SET snap_seq = ?2, snap = ?3 WHERE scope = ?1")?
             .execute(params![scope, upto, state])?;
@@ -82,12 +93,13 @@ fn events_between(
     scope: &str,
     after: u64,
     upto: u64,
+    limit: u64,
 ) -> Result<Vec<Event<Vec<u8>>>> {
     let mut stmt = conn.prepare_cached(
         "SELECT seq, op, payload FROM stream_events
-         WHERE scope = ?1 AND seq > ?2 AND seq <= ?3 ORDER BY seq",
+         WHERE scope = ?1 AND seq > ?2 AND seq <= ?3 ORDER BY seq LIMIT ?4",
     )?;
-    let rows = stmt.query_map(params![scope, sql(after), sql(upto)], |r| {
+    let rows = stmt.query_map(params![scope, sql(after), sql(upto), sql(limit)], |r| {
         Ok(Event {
             seq: r.get(0)?,
             op: r.get(1)?,
