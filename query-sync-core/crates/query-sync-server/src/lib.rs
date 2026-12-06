@@ -207,6 +207,14 @@ impl Deref for Slot {
 
 type Shared = Arc<Slot>;
 
+struct Ticking<'a>(&'a AtomicBool);
+
+impl Drop for Ticking<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 pub struct Server {
     secret: Vec<u8>,
     policy: Policy,
@@ -309,6 +317,22 @@ impl Server {
                 })
             })
             .clone()
+    }
+
+    pub async fn tick(&self, now_ms: u64) {
+        for (scope, sc) in self.shared() {
+            if !sc.ticking.swap(true, Ordering::AcqRel) {
+                tokio::spawn(async move {
+                    let _ticking = Ticking(&sc.ticking);
+                    let mut sc = sc.lock().await;
+                    streams::resend(&mut sc);
+                    rooms::tick(&scope, &mut sc, now_ms);
+                });
+            }
+        }
+        let mut scopes = self.scopes.lock().unwrap();
+        scopes
+            .retain(|_, sc| Arc::strong_count(sc) > 1 || sc.try_lock().is_ok_and(|sc| !sc.idle()));
     }
 
     pub async fn backlog(&self) -> usize {
@@ -540,5 +564,84 @@ impl Server {
         };
         reply.send(encode(&msg));
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tokio::sync::mpsc::Receiver;
+
+    async fn hall() -> (Arc<Server>, Shared, Receiver<Utf8Bytes>) {
+        let server = Server::new(Path::new(":memory:"), Vec::new(), members).unwrap();
+        let sc = server.scope("hall");
+        let (tx, rx) = mpsc::channel(QUEUE);
+        let peer = Arc::new(Peer {
+            id: 0,
+            user: "ann".into(),
+            tx,
+            writer: tokio::spawn(async {}).abort_handle(),
+        });
+        let mut g = sc.lock().await;
+        rooms::join(&mut g, &peer, "hall".into(), json!(0), 0);
+        rooms::update(&mut g, &peer, 1, json!(1), 0);
+        drop(g);
+        (server, sc, rx)
+    }
+
+    #[tokio::test]
+    async fn a_scope_busy_at_the_tick_instant_is_drained_by_that_tick_once_free() {
+        let (server, sc, mut rx) = hall().await;
+        let busy = sc.lock().await;
+        server.tick(0).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(rx.try_recv().is_err());
+        drop(busy);
+        tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("the tick drains the scope once it is free")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_tick_task_that_panics_or_is_cancelled_clears_its_flag() {
+        let (_server, sc, _rx) = hall().await;
+        sc.ticking.store(true, Ordering::Release);
+        let s = sc.clone();
+        let _ = tokio::spawn(async move {
+            let _ticking = Ticking(&s.ticking);
+            panic!("a tick that panics");
+        })
+        .await;
+        assert!(!sc.ticking.load(Ordering::Acquire));
+        sc.ticking.store(true, Ordering::Release);
+        let busy = sc.lock().await;
+        let s = sc.clone();
+        let pending = tokio::spawn(async move {
+            let _ticking = Ticking(&s.ticking);
+            let _ = s.lock().await;
+        });
+        tokio::task::yield_now().await;
+        pending.abort();
+        let _ = pending.await;
+        assert!(!sc.ticking.load(Ordering::Acquire));
+        drop(busy);
+    }
+
+    #[tokio::test]
+    async fn a_busy_scope_has_at_most_one_pending_tick() {
+        let (server, sc, mut rx) = hall().await;
+        let busy = sc.lock().await;
+        for _ in 0..10 {
+            server.tick(0).await;
+        }
+        assert_eq!(Arc::strong_count(&sc), 3);
+        drop(busy);
+        rx.recv().await.unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(Arc::strong_count(&sc), 2);
+        server.tick(0).await;
+        assert_eq!(Arc::strong_count(&sc), 3);
     }
 }
