@@ -39,10 +39,6 @@ impl<V: Clone> Room<V> {
         }
     }
 
-    pub fn len(&self) -> usize {
-        self.people.len()
-    }
-
     pub fn is_empty(&self) -> bool {
         self.people.is_empty()
     }
