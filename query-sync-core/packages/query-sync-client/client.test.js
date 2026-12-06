@@ -496,6 +496,21 @@ test("after revoked or denied a channel drops itself and is not re-established",
   assert.deepEqual(r.sockets[1].types(), ["hello"]);
 });
 
+test("a pulled that arrives after revoked is dropped", () => {
+  const r = rig();
+  const changes = [];
+  const recs = records(r.connection, { onChange: (s) => changes.push(s) });
+  const first = r.online();
+  assert.deepEqual(first.types(), ["hello", "watch", "pull"]);
+  first.reply({ type: "watching", scope: "b" });
+  first.reply({ type: "revoked", scope: "b" });
+  first.reply(pulled(2, [], [["", [["doc/x", "secret"]]]]));
+  first.reply({ type: "denied", scope: "b", reason: "not allowed" });
+  assert.deepEqual(recs.view("").rows, []);
+  assert.equal(changes.length, 0);
+  assert.equal(r.connection.expected.length, 0);
+});
+
 test("the package ships every module the client imports", async () => {
   const { readdir } = await import("node:fs/promises");
   const { files } = JSON.parse(await readFile(new URL("./package.json", import.meta.url), "utf8"));
