@@ -1,4 +1,4 @@
-use crate::{sql, Check};
+use crate::{sql, Get};
 use query_sync_core::records::{answer_all, Answer, Outcome, Pull, Write};
 use rusqlite::types::Value;
 use rusqlite::{params, Connection, OptionalExtension, Result};
@@ -7,10 +7,12 @@ use std::cell::RefCell;
 pub(crate) fn write(
     tx: &Connection,
     scope: &str,
+    user: &str,
     w: &Write,
-    check: impl FnOnce(&Write, Check) -> std::result::Result<(), String>,
+    now_ms: u64,
+    check: impl FnOnce(&Write, Get) -> std::result::Result<(), String>,
 ) -> Result<Outcome> {
-    if let Some(o) = outcome_of(tx, scope, &w.id)? {
+    if let Some(o) = outcome_of(tx, scope, user, &w.id)? {
         return Ok(o);
     }
     let failed = RefCell::new(None);
@@ -27,9 +29,9 @@ pub(crate) fn write(
     Ok(match checked {
         Err(reason) => {
             tx.prepare_cached(
-                "INSERT INTO record_writes (scope, id, refused) VALUES (?1, ?2, ?3)",
+                "INSERT INTO record_dedup (scope, user, id, refused, at_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
             )?
-            .execute(params![scope, w.id, reason])?;
+            .execute(params![scope, user, w.id, reason, sql(now_ms)])?;
             Outcome::Refused { reason }
         }
         Ok(()) => {
@@ -46,34 +48,54 @@ pub(crate) fn write(
             for (k, v) in &w.changes {
                 put.execute(params![scope, k, cursor, v])?;
             }
-            tx.prepare_cached("INSERT INTO record_writes (scope, id, cursor) VALUES (?1, ?2, ?3)")?
-                .execute(params![scope, w.id, cursor])?;
+            tx.prepare_cached(
+                "INSERT INTO record_dedup (scope, user, id, cursor, at_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?
+            .execute(params![scope, user, w.id, cursor, sql(now_ms)])?;
             Outcome::Applied { cursor }
         }
     })
 }
 
+pub(crate) fn forget(tx: &Connection, before_ms: u64) -> Result<()> {
+    tx.prepare_cached(
+        "UPDATE record_scopes SET floor = max(floor, (SELECT coalesce(max(cursor), 0) FROM record_dedup d
+           WHERE d.scope = record_scopes.scope AND d.at_ms < ?1 AND d.cursor IS NOT NULL))
+         WHERE scope IN (SELECT scope FROM record_dedup WHERE at_ms < ?1)",
+    )?
+    .execute([sql(before_ms)])?;
+    tx.prepare_cached("DELETE FROM record_dedup WHERE at_ms < ?1")?
+        .execute([sql(before_ms)])?;
+    tx.prepare_cached(
+        "DELETE FROM records WHERE value IS NULL
+         AND cursor <= (SELECT floor FROM record_scopes s WHERE s.scope = records.scope)",
+    )?
+    .execute([])?;
+    Ok(())
+}
+
 pub(crate) fn pull(
     tx: &Connection,
     scope: &str,
+    user: &str,
     since: u64,
     queries: &[String],
     pending: &[String],
     after_cursor: impl FnOnce(),
 ) -> Result<Pull> {
-    let cursor: u64 = tx
-        .prepare_cached("SELECT cursor FROM record_scopes WHERE scope = ?1")?
-        .query_row([scope], |r| r.get(0))
+    let (cursor, floor): (u64, u64) = tx
+        .prepare_cached("SELECT cursor, floor FROM record_scopes WHERE scope = ?1")?
+        .query_row([scope], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?
-        .unwrap_or(0);
+        .unwrap_or((0, 0));
     after_cursor();
     let mut acks = Vec::new();
     for id in pending {
-        if let Some(o) = outcome_of(tx, scope, id)? {
+        if let Some(o) = outcome_of(tx, scope, user, id)? {
             acks.push((id.clone(), o));
         }
     }
-    let all = answer_all(since, cursor);
+    let all = answer_all(since, cursor, floor);
     let mut answers = Vec::new();
     for p in queries {
         if all || changed(tx, scope, p, since)? {
@@ -87,15 +109,17 @@ pub(crate) fn pull(
     })
 }
 
-fn outcome_of(conn: &Connection, scope: &str, id: &str) -> Result<Option<Outcome>> {
-    conn.prepare_cached("SELECT cursor, refused FROM record_writes WHERE scope = ?1 AND id = ?2")?
-        .query_row([scope, id], |r| {
-            Ok(match r.get::<_, Option<u64>>(0)? {
-                Some(cursor) => Outcome::Applied { cursor },
-                None => Outcome::Refused { reason: r.get(1)? },
-            })
+fn outcome_of(conn: &Connection, scope: &str, user: &str, id: &str) -> Result<Option<Outcome>> {
+    conn.prepare_cached(
+        "SELECT cursor, refused FROM record_dedup WHERE scope = ?1 AND user = ?2 AND id = ?3",
+    )?
+    .query_row([scope, user, id], |r| {
+        Ok(match r.get::<_, Option<u64>>(0)? {
+            Some(cursor) => Outcome::Applied { cursor },
+            None => Outcome::Refused { reason: r.get(1)? },
         })
-        .optional()
+    })
+    .optional()
 }
 
 pub(crate) fn value(conn: &Connection, scope: &str, key: &str) -> Result<Option<Vec<u8>>> {
@@ -161,16 +185,16 @@ mod tests {
         let db = TempDb::new("unit-snapshot");
         let store = Store::open(db.path()).unwrap();
         store
-            .write("s", &put("w1", "k", b"1"), |_, _| Ok(()))
+            .write("s", "u", &put("w1", "k", b"1"), 0, |_, _| Ok(()))
             .unwrap();
         let queries = vec!["k".to_string()];
         let pending = vec!["w2".to_string()];
 
         let first = store
             .reading(|tx| {
-                pull(tx, "s", 0, &queries, &pending, || {
+                pull(tx, "s", "u", 0, &queries, &pending, || {
                     store
-                        .write("s", &put("w2", "k", b"2"), |_, _| Ok(()))
+                        .write("s", "u", &put("w2", "k", b"2"), 0, |_, _| Ok(()))
                         .unwrap();
                 })
             })
@@ -182,7 +206,9 @@ mod tests {
             vec![("k".into(), vec![("k".into(), b"1".to_vec())])]
         );
 
-        let next = store.pull("s", first.cursor, &queries, &pending).unwrap();
+        let next = store
+            .pull("s", "u", first.cursor, &queries, &pending)
+            .unwrap();
         assert_eq!(next.cursor, 2);
         assert_eq!(
             next.acks,

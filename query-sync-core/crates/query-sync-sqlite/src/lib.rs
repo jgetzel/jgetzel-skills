@@ -12,7 +12,8 @@ const SCHEMA: &str = "
 PRAGMA journal_mode = WAL;
 CREATE TABLE IF NOT EXISTS record_scopes (
     scope TEXT PRIMARY KEY,
-    cursor INTEGER NOT NULL
+    cursor INTEGER NOT NULL,
+    floor INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS records (
     scope TEXT NOT NULL,
@@ -21,12 +22,15 @@ CREATE TABLE IF NOT EXISTS records (
     value BLOB,
     PRIMARY KEY (scope, key)
 );
-CREATE TABLE IF NOT EXISTS record_writes (
+DROP TABLE IF EXISTS record_writes;
+CREATE TABLE IF NOT EXISTS record_dedup (
     scope TEXT NOT NULL,
+    user TEXT NOT NULL,
     id TEXT NOT NULL,
     cursor INTEGER,
     refused TEXT,
-    PRIMARY KEY (scope, id)
+    at_ms INTEGER NOT NULL,
+    PRIMARY KEY (scope, user, id)
 );
 CREATE TABLE IF NOT EXISTS stream_scopes (
     scope TEXT PRIMARY KEY,
@@ -50,7 +54,7 @@ CREATE TABLE IF NOT EXISTS stream_ops (
 ) WITHOUT ROWID;
 ";
 
-pub type Check<'a> = &'a dyn Fn(&str) -> Option<Vec<u8>>;
+pub type Get<'a> = &'a dyn Fn(&str) -> Option<Vec<u8>>;
 
 pub struct Store {
     path: PathBuf,
@@ -63,6 +67,16 @@ impl Store {
         let path = path.as_ref().to_path_buf();
         let writer = connect(&path)?;
         writer.execute_batch(SCHEMA)?;
+        let floored: bool = writer.query_row(
+            "SELECT count(*) FROM pragma_table_info('record_scopes') WHERE name = 'floor'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !floored {
+            writer.execute_batch(
+                "ALTER TABLE record_scopes ADD COLUMN floor INTEGER NOT NULL DEFAULT 0",
+            )?;
+        }
         Ok(Store {
             path,
             writer: Mutex::new(writer),
@@ -73,10 +87,16 @@ impl Store {
     pub fn write(
         &self,
         scope: &str,
+        user: &str,
         w: &Write,
-        check: impl FnOnce(&Write, Check) -> std::result::Result<(), String>,
+        now_ms: u64,
+        check: impl FnOnce(&Write, Get) -> std::result::Result<(), String>,
     ) -> Result<Outcome> {
-        self.writing(|tx| records::write(tx, scope, w, check))
+        self.writing(|tx| records::write(tx, scope, user, w, now_ms, check))
+    }
+
+    pub fn forget(&self, before_ms: u64) -> Result<()> {
+        self.writing(|tx| records::forget(tx, before_ms))
     }
 
     pub fn get(&self, scope: &str, key: &str) -> Result<Option<Vec<u8>>> {
@@ -86,11 +106,12 @@ impl Store {
     pub fn pull(
         &self,
         scope: &str,
+        user: &str,
         since: u64,
         queries: &[String],
         pending: &[String],
     ) -> Result<Pull> {
-        self.reading(|tx| records::pull(tx, scope, since, queries, pending, || {}))
+        self.reading(|tx| records::pull(tx, scope, user, since, queries, pending, || {}))
     }
 
     pub fn append(&self, scope: &str, op: &str, payload: &[u8], now_ms: u64) -> Result<u64> {
