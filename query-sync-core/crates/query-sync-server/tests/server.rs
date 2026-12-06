@@ -79,8 +79,9 @@ impl Client {
     }
 
     async fn recv(&mut self) -> Option<Message> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
-            match tokio::time::timeout(Duration::from_secs(10), self.0.next())
+            match tokio::time::timeout_at(deadline, self.0.next())
                 .await
                 .expect("a message within 10 s")
             {
@@ -944,12 +945,11 @@ async fn a_revoked_member_receives_nothing_committed_after_the_revocation_under_
         c.ask(subscribe("s", 0)).await;
         c.ask(join("s", json!(0))).await;
         listening.push(tokio::spawn(async move {
-            loop {
-                if let Message::Revoked { scope } = c.next().await {
-                    assert_eq!(scope, "s");
-                    break;
-                }
-            }
+            let revoked = c.until(|m| matches!(m, Message::Revoked { .. }));
+            let revoked = tokio::time::timeout(Duration::from_secs(10), revoked)
+                .await
+                .expect("a revoked member is told within 10 s under load");
+            assert_eq!(revoked, Message::Revoked { scope: "s".into() });
             if let Ok(m) = tokio::time::timeout(Duration::from_millis(300), c.next()).await {
                 panic!("after revocation: {m:?}");
             }

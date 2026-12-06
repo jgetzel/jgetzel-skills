@@ -5,6 +5,13 @@ import { Connection, RecordsClient, RoomClient, StreamClient, load } from "./ind
 
 const kernel = await load(await readFile(new URL("./query_sync.wasm", import.meta.url)));
 const sleep = (ms = 5) => new Promise((resolve) => setTimeout(resolve, ms));
+const atOnce = (promise, guarantee) => {
+  let timer;
+  const late = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`still pending after 1 s: ${guarantee}`)), 1000);
+  });
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+};
 
 class FakeSocket {
   sent = [];
@@ -555,9 +562,9 @@ test("a write on a closed, denied or revoked channel fails at once and sends not
   const earlier = recs.push([["doc/x", 0]]);
   socket.reply({ type: "revoked", scope: "s" });
   recs.close();
-  await assert.rejects(stream.append("x"), /closed/);
+  await assert.rejects(atOnce(stream.append("x"), "an append on an ended stream rejects at once"), /closed/);
   assert.throws(() => recs.push([["doc/x", 1]]), /closed/);
-  await assert.rejects(recs.settled(earlier), /closed/);
+  await assert.rejects(atOnce(recs.settled(earlier), "settled on a closed channel rejects at once"), /closed/);
   recs.addQuery("more/");
   assert.deepEqual([socket.take("append").length, socket.take("push").length, socket.take("pull").length], [0, 1, 1]);
 });
