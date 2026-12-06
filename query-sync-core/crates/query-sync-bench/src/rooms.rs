@@ -269,12 +269,12 @@ pub async fn rooms(a: &Args, default_rooms: u64, default_n: u64) {
         );
     }
     let (cpu1, mem) = server.usage();
-    let (early, late) = sampler.await.unwrap();
+    let [early, mid, late] = sampler.await.unwrap();
     let mut lat: Vec<u64> = fast.iter().flat_map(|s| s.latencies.clone()).collect();
     lat.sort_unstable();
     let sent = count * n * sends;
     println!(
-        "rooms={count} n={n} r={hz} t={secs} slow={slow} sent={sent} expected={} received={} p50_ms={:.1} p99_ms={:.1} max_ms={:.1} fast_newest={} slow_received={} slow_newest={} slow_drain_ms={} cpu_s={:.2} mem_mb={:.1} mem_early_mb={:.1} mem_late_mb={:.1}{load_stats}",
+        "rooms={count} n={n} r={hz} t={secs} slow={slow} sent={sent} expected={} received={} p50_ms={:.1} p99_ms={:.1} max_ms={:.1} fast_newest={} slow_received={} slow_newest={} slow_drain_ms={} cpu_s={:.2} mem_mb={:.1} mem_early_mb={:.1} mem_mid_mb={:.1} mem_late_mb={:.1}{load_stats}",
         sent * n,
         fast.iter().map(|s| s.received).sum::<u64>(),
         ms(pct(&lat, 50)),
@@ -287,19 +287,20 @@ pub async fn rooms(a: &Args, default_rooms: u64, default_n: u64) {
         cpu1 - cpu0,
         mem as f64 / 1024.0,
         early as f64 / 1024.0,
+        mid as f64 / 1024.0,
         late as f64 / 1024.0,
     );
 }
 
-async fn sample_mem(pid: u32, secs: u64, go: Arc<Barrier>) -> (u64, u64) {
+async fn sample_mem(pid: u32, secs: u64, go: Arc<Barrier>) -> [u64; 3] {
     go.wait().await;
     let start = Instant::now();
-    let mut kb = Vec::new();
-    for at in [0.1, 0.9] {
+    let mut kb = [0; 3];
+    for (i, at) in [0.1, 0.5, 0.9].into_iter().enumerate() {
         let at = start + Duration::from_secs_f64(secs as f64 * at);
         sleep(at.saturating_duration_since(Instant::now())).await;
         let now = spawn_blocking(move || footprint_kb(pid, "phys_footprint:").unwrap_or(0));
-        kb.push(now.await.unwrap());
+        kb[i] = now.await.unwrap();
     }
-    (kb[0], kb[1])
+    kb
 }
