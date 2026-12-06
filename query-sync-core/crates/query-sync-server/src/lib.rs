@@ -25,7 +25,8 @@ use tokio_tungstenite::tungstenite::protocol::{
 use tokio_tungstenite::tungstenite::{Message as Frame, Utf8Bytes};
 use wire::{Kind, Message, Request};
 
-pub use token::{mint, verify};
+pub use token::mint;
+use token::verify;
 
 pub const APP: &str = "@app";
 pub const QUEUE: usize = 64;
@@ -215,16 +216,15 @@ fn denied(scope: String, reason: impl ToString) -> Message {
     }
 }
 
-fn route(req: &Request) -> Option<(&String, Option<Gate>)> {
+fn route(req: &Request) -> Option<(&String, Gate)> {
     match req {
-        Request::Hello { .. } => None,
-        Request::Update { scope, .. } | Request::Close { scope, .. } => Some((scope, None)),
+        Request::Hello { .. } | Request::Update { .. } | Request::Close { .. } => None,
         Request::Push { scope, .. } | Request::Pull { scope, .. } | Request::Watch { scope } => {
-            Some((scope, Some(Gate::Pull)))
+            Some((scope, Gate::Pull))
         }
-        Request::Append { scope, .. } => Some((scope, Some(Gate::Append))),
-        Request::Subscribe { scope, .. } => Some((scope, Some(Gate::Subscribe))),
-        Request::Join { scope, .. } => Some((scope, Some(Gate::Join))),
+        Request::Append { scope, .. } => Some((scope, Gate::Append)),
+        Request::Subscribe { scope, .. } => Some((scope, Gate::Subscribe)),
+        Request::Join { scope, .. } => Some((scope, Gate::Join)),
     }
 }
 
@@ -478,16 +478,14 @@ impl Server {
     ) -> Result<bool, Error> {
         let user = &peer.user[..];
         let now = now_ms();
-        if let Some((scope, Some(gate))) = route(&req) {
+        if let Some((scope, gate)) = route(&req) {
             if !self.allowed(&mut sc.decisions, user, scope, gate)? {
                 reply.send(encode(&denied(scope.clone(), "not allowed")));
                 return Ok(false);
             }
         }
         let msg = match req {
-            Request::Hello { .. } => denied(String::new(), "already welcomed"),
             Request::Push { scope, id, changes } => self.push(sc, user, scope, id, changes)?,
-            Request::Pull { .. } | Request::Close { .. } => unreachable!(),
             Request::Watch { scope } => records::watch(sc, peer, scope),
             Request::Append { scope, op, payload } => {
                 streams::append(&self.store, sc, user, scope, op, payload, now)?
@@ -496,10 +494,10 @@ impl Server {
                 streams::subscribe(&self.store, sc, peer, scope, after)?
             }
             Request::Join { scope, value } => rooms::join(sc, peer, scope, value, now),
-            Request::Update { counter, value, .. } => {
-                rooms::update(sc, peer, counter, value, now);
-                return Ok(true);
-            }
+            Request::Hello { .. }
+            | Request::Pull { .. }
+            | Request::Close { .. }
+            | Request::Update { .. } => unreachable!(),
         };
         reply.send(encode(&msg));
         Ok(true)
