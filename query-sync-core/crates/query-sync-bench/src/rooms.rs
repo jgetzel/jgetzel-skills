@@ -1,4 +1,4 @@
-use crate::child::Child;
+use crate::child::{footprint_kb, Child};
 use crate::ws::{append, ask, client, push, seed, text, Make};
 use crate::{ms, names, pct, Args, GRACE};
 use futures_util::{SinkExt, StreamExt};
@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Barrier;
+use tokio::task::spawn_blocking;
 use tokio::time::{sleep, timeout_at};
 use tokio_tungstenite::tungstenite::Message as Frame;
 
@@ -193,8 +194,9 @@ pub async fn rooms(a: &Args, default_rooms: u64, default_n: u64) {
     let period = Duration::from_secs_f64(1.0 / hz as f64);
     let sends = secs * hz;
     let loaders: usize = loads.iter().filter(|l| l.0 > 0).map(|l| l.3.len()).sum();
-    let go = Arc::new(Barrier::new(joins.len() + loaders));
+    let go = Arc::new(Barrier::new(joins.len() + loaders + 1));
     let base = Instant::now();
+    let sampler = tokio::spawn(sample_mem(server.pid(), secs, go.clone()));
     let loading: Vec<_> = loads
         .iter()
         .filter(|l| l.0 > 0)
@@ -263,11 +265,12 @@ pub async fn rooms(a: &Args, default_rooms: u64, default_n: u64) {
         );
     }
     let (cpu1, mem) = server.usage();
+    let (early, late) = sampler.await.unwrap();
     let mut lat: Vec<u64> = fast.iter().flat_map(|s| s.latencies.clone()).collect();
     lat.sort_unstable();
     let sent = count * n * sends;
     println!(
-        "rooms={count} n={n} r={hz} t={secs} slow={slow} sent={sent} expected={} received={} p50_ms={:.1} p99_ms={:.1} max_ms={:.1} fast_newest={} slow_received={} slow_newest={} slow_drain_ms={} cpu_s={:.2} mem_mb={:.1}{load_stats}",
+        "rooms={count} n={n} r={hz} t={secs} slow={slow} sent={sent} expected={} received={} p50_ms={:.1} p99_ms={:.1} max_ms={:.1} fast_newest={} slow_received={} slow_newest={} slow_drain_ms={} cpu_s={:.2} mem_mb={:.1} mem_early_mb={:.1} mem_late_mb={:.1}{load_stats}",
         sent * n,
         fast.iter().map(|s| s.received).sum::<u64>(),
         ms(pct(&lat, 50)),
@@ -279,5 +282,20 @@ pub async fn rooms(a: &Args, default_rooms: u64, default_n: u64) {
         slow_seen.iter().map(|s| s.drain_ms).max().unwrap_or(0),
         cpu1 - cpu0,
         mem as f64 / 1024.0,
+        early as f64 / 1024.0,
+        late as f64 / 1024.0,
     );
+}
+
+async fn sample_mem(pid: u32, secs: u64, go: Arc<Barrier>) -> (u64, u64) {
+    go.wait().await;
+    let start = Instant::now();
+    let mut kb = Vec::new();
+    for at in [0.1, 0.9] {
+        let at = start + Duration::from_secs_f64(secs as f64 * at);
+        sleep(at.saturating_duration_since(Instant::now())).await;
+        let now = spawn_blocking(move || footprint_kb(pid, "phys_footprint:").unwrap_or(0));
+        kb.push(now.await.unwrap());
+    }
+    (kb[0], kb[1])
 }

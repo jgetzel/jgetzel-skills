@@ -45,24 +45,37 @@ impl Child {
             .split(':')
             .fold(0.0, |a, x| a * 60.0 + x.parse::<f64>().unwrap());
         let rss = fields.next().unwrap().parse().unwrap();
-        (cpu, self.footprint_kb().unwrap_or(rss))
+        (
+            cpu,
+            footprint_kb(self.proc.id(), "phys_footprint:").unwrap_or(rss),
+        )
     }
 
-    fn footprint_kb(&self) -> Option<u64> {
-        let pid = self.proc.id().to_string();
-        let out = Command::new("footprint").args(["-p", &pid]).output().ok()?;
-        let out = String::from_utf8(out.stdout).ok()?;
-        let mut fields = out.split("Footprint: ").nth(1)?.split_whitespace();
-        let n: f64 = fields.next()?.parse().ok()?;
-        let kb = match fields.next()? {
-            "B" => n / 1024.0,
-            "KB" => n,
-            "MB" => n * 1024.0,
-            "GB" => n * 1024.0 * 1024.0,
-            _ => return None,
-        };
-        Some(kb as u64)
+    pub fn pid(&self) -> u32 {
+        self.proc.id()
     }
+
+    pub fn peak_kb(&self) -> u64 {
+        footprint_kb(self.proc.id(), "phys_footprint_peak:").unwrap_or(0)
+    }
+}
+
+pub fn footprint_kb(pid: u32, key: &str) -> Option<u64> {
+    let out = Command::new("footprint")
+        .args(["-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    let out = String::from_utf8(out.stdout).ok()?;
+    let mut fields = out.split(key).nth(1)?.split_whitespace();
+    let n: f64 = fields.next()?.parse().ok()?;
+    let kb = match fields.next()? {
+        "B" => n / 1024.0,
+        "KB" => n,
+        "MB" => n * 1024.0,
+        "GB" => n * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    Some(kb as u64)
 }
 
 impl Drop for Child {
