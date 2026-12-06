@@ -1,5 +1,6 @@
 use crate::wire::Message;
 use crate::{encode, Peer, Scope};
+use query_sync_core::rooms::Drain;
 use serde_json::Value;
 use std::sync::Arc;
 use tokio_tungstenite::tungstenite::Utf8Bytes;
@@ -7,33 +8,27 @@ use tokio_tungstenite::tungstenite::Utf8Bytes;
 pub(crate) fn tick(scope: &str, sc: &mut Scope, now_ms: u64) {
     let Scope { room, members, .. } = sc;
     room.expire(now_ms);
-    let mut last: Option<(Message, Utf8Bytes)> = None;
+    let mut sent: Vec<(Arc<Drain<Value>>, Utf8Bytes)> = Vec::new();
     for m in members.values() {
         let Some(r) = m.viewer else { continue };
         let Ok(permit) = m.peer.tx.try_reserve() else {
             continue;
         };
-        let d = room.drain(r);
+        let d = room.drain_shared(r);
         if d.changed.is_empty() && d.left.is_empty() {
             continue;
         }
-        match &last {
-            Some((Message::Room { changed, left, .. }, t))
-                if *changed == d.changed && *left == d.left =>
-            {
-                permit.send(t.clone())
-            }
-            _ => {
-                let msg = Message::Room {
-                    scope: scope.to_string(),
-                    changed: d.changed,
-                    left: d.left,
-                };
-                let t = encode(&msg);
-                permit.send(t.clone());
-                last = Some((msg, t));
-            }
+        if let Some((_, t)) = sent.iter().find(|(s, _)| Arc::ptr_eq(s, &d)) {
+            permit.send(t.clone());
+            continue;
         }
+        let t = encode(&Message::Room {
+            scope: scope.to_string(),
+            changed: d.changed.clone(),
+            left: d.left.clone(),
+        });
+        permit.send(t.clone());
+        sent.push((d, t));
     }
 }
 
