@@ -55,7 +55,7 @@ pub(crate) fn read(
         .optional()?;
     let after = snapshot.as_ref().map_or(after, |s| s.seq);
     let (upto, more) = page_end(tx, scope, after, limit, bytes)?;
-    let events = events_between(tx, scope, after, upto, u64::MAX)?;
+    let events = events_between(tx, scope, after, upto)?;
     Ok(Catchup {
         snapshot,
         events,
@@ -79,7 +79,7 @@ pub(crate) fn compact(
     };
     let upto = upto.min(head);
     if upto > from {
-        let events = events_between(tx, scope, from, upto, u64::MAX)?;
+        let events = events_between(tx, scope, from, upto)?;
         let state = fold(prev, &events);
         tx.prepare_cached("UPDATE stream_scopes SET snap_seq = ?2, snap = ?3 WHERE scope = ?1")?
             .execute(params![scope, upto, state])?;
@@ -118,13 +118,12 @@ fn events_between(
     scope: &str,
     after: u64,
     upto: u64,
-    limit: u64,
 ) -> Result<Vec<Event<Vec<u8>>>> {
     let mut stmt = conn.prepare_cached(
         "SELECT seq, op, payload FROM stream_events
-         WHERE scope = ?1 AND seq > ?2 AND seq <= ?3 ORDER BY seq LIMIT ?4",
+         WHERE scope = ?1 AND seq > ?2 AND seq <= ?3 ORDER BY seq",
     )?;
-    let rows = stmt.query_map(params![scope, sql(after), sql(upto), sql(limit)], |r| {
+    let rows = stmt.query_map(params![scope, sql(after), sql(upto)], |r| {
         Ok(Event {
             seq: r.get(0)?,
             op: r.get(1)?,

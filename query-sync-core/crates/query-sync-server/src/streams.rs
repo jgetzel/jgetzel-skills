@@ -1,8 +1,7 @@
-use crate::wire::{bytes, Event, Message};
-use crate::{encode, Error, Member, Peer, Scope, Store};
+use crate::wire::{bytes, Event, Kind, Message};
+use crate::{encode, Error, Peer, Scope, Store};
 use serde_json::Value;
 use std::sync::Arc;
-use tokio_tungstenite::tungstenite::Utf8Bytes;
 
 const PAGE: usize = 1000;
 const PAGE_BYTES: usize = 1 << 20;
@@ -25,7 +24,8 @@ pub(crate) fn append(
             payload,
         },
     };
-    broadcast(sc, seq, &event);
+    sc.tail = Some((seq, encode(&event)));
+    resend(sc);
     Ok(Message::Appended { scope, op, seq })
 }
 
@@ -38,9 +38,7 @@ pub(crate) fn subscribe(
 ) -> Result<Message, Error> {
     let c = store.read(&scope, after, PAGE, PAGE_BYTES)?;
     if c.more {
-        if let Some(m) = sc.members.get_mut(&peer.id) {
-            m.sub = None;
-        }
+        sc.close(peer.id, Kind::Streams);
     } else {
         let last = c
             .events
@@ -58,24 +56,12 @@ pub(crate) fn subscribe(
     })
 }
 
-fn broadcast(sc: &mut Scope, seq: u64, event: &Message) {
-    let event = encode(event);
-    for m in sc.members.values_mut() {
-        deliver(m, seq, &event);
-    }
-    sc.tail = Some((seq, event));
-}
-
 pub(crate) fn resend(sc: &mut Scope) {
     let Scope { members, tail, .. } = sc;
     let Some((seq, event)) = tail else { return };
     for m in members.values_mut() {
-        deliver(m, *seq, event);
-    }
-}
-
-fn deliver(m: &mut Member, seq: u64, event: &Utf8Bytes) {
-    if m.sub.is_some_and(|last| last < seq) && m.peer.tx.try_send(event.clone()).is_ok() {
-        m.sub = Some(seq);
+        if m.sub.is_some_and(|last| last < *seq) && m.peer.tx.try_send(event.clone()).is_ok() {
+            m.sub = Some(*seq);
+        }
     }
 }
