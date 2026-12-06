@@ -1,5 +1,5 @@
 use crate::wire::{bytes, Event, Message};
-use crate::{denied, Peer, State};
+use crate::{denied, encode, Peer, State};
 use serde_json::Value;
 use std::sync::Arc;
 
@@ -13,12 +13,15 @@ pub(crate) fn append(
     match st.streams.append(&scope, &op, &bytes(&payload), now) {
         Err(e) => denied(scope, e),
         Ok(seq) => {
-            let event = Event {
-                seq,
-                op: op.clone(),
-                payload,
+            let event = Message::Event {
+                scope: scope.clone(),
+                event: Event {
+                    seq,
+                    op: op.clone(),
+                    payload,
+                },
             };
-            broadcast(st, &scope, event);
+            broadcast(st, &scope, seq, &event);
             Message::Appended { scope, op, seq }
         }
     }
@@ -44,20 +47,17 @@ pub(crate) fn subscribe(st: &mut State, peer: &Arc<Peer>, scope: String, after: 
     }
 }
 
-fn broadcast(st: &mut State, scope: &str, event: Event) {
+fn broadcast(st: &mut State, scope: &str, seq: u64, event: &Message) {
     let Some(sc) = st.scopes.get_mut(scope) else {
         return;
     };
+    let event = encode(event);
     for m in sc.members.values_mut() {
-        let Some(_) = m.sub.filter(|last| event.seq > *last) else {
+        if m.sub.is_none_or(|last| seq <= last) {
             continue;
-        };
-        let msg = Message::Event {
-            scope: scope.to_string(),
-            event: event.clone(),
-        };
-        if m.peer.tx.try_send(msg).is_ok() {
-            m.sub = Some(event.seq);
+        }
+        if m.peer.tx.try_send(event.clone()).is_ok() {
+            m.sub = Some(seq);
         } else {
             m.sub = None;
             m.peer.writer.abort();
