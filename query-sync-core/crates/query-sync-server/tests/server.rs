@@ -568,14 +568,39 @@ async fn a_message_over_the_size_limit_closes_the_connection() {
     let big = "x".repeat(MAX_MESSAGE);
     let req = serde_json::to_string(&push("s", "big", "doc/x", Some(json!(big)))).unwrap();
     let _ = ann.0.send(Frame::Text(req.into())).await;
+    closed(&mut ann).await;
+}
+
+async fn closed(c: &mut Client) {
     loop {
-        match tokio::time::timeout(Duration::from_secs(10), ann.0.next())
+        match tokio::time::timeout(Duration::from_secs(10), c.0.next())
             .await
             .expect("the server closes within 10 s")
         {
-            Some(Ok(Frame::Text(t))) => panic!("still answering: {t}"),
+            Some(Ok(Frame::Text(t))) => panic!("answered instead of closing: {t}"),
             Some(Ok(Frame::Close(_))) | None | Some(Err(_)) => return,
             Some(Ok(_)) => {}
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_error_closes_the_connection_instead_of_answering_denied() {
+    let env = start("store-error", "s", &["ann"]).await;
+    let db = rusqlite::Connection::open(env._db.path()).unwrap();
+
+    db.execute_batch("DROP TABLE stream_events").unwrap();
+    let mut ann = env.client("ann").await;
+    ann.send(append("s", "o1")).await;
+    closed(&mut ann).await;
+
+    db.execute_batch("DROP TABLE record_writes").unwrap();
+    let mut ann = env.client("ann").await;
+    ann.send(push("s", "w1", "doc/x", Some(json!(1)))).await;
+    closed(&mut ann).await;
+
+    db.execute_batch("DROP TABLE records").unwrap();
+    let mut ann = env.client("ann").await;
+    ann.send(watch("s")).await;
+    closed(&mut ann).await;
 }
