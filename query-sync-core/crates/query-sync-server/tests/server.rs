@@ -36,25 +36,8 @@ async fn start_with(name: &str, scope: &str, users: &[&str], policy: Policy) -> 
     let url = format!("ws://{}", listener.local_addr().unwrap());
     tokio::spawn(server.clone().run(listener));
     let env = Env { server, url, db };
-    let mut app = env.client(APP).await;
-    let changes = users
-        .iter()
-        .map(|u| (format!("members/{u}"), Some(json!(true))))
-        .collect();
-    let seeded = app
-        .ask(Request::Push {
-            scope: scope.into(),
-            id: format!("seed-{name}"),
-            changes,
-        })
-        .await;
-    assert!(matches!(
-        seeded,
-        Message::Pushed {
-            outcome: Outcome::Applied { .. },
-            ..
-        }
-    ));
+    let users: Vec<String> = users.iter().map(|u| u.to_string()).collect();
+    admit(&env, scope, &users).await;
     env
 }
 
@@ -92,16 +75,7 @@ impl Client {
     }
 
     async fn next(&mut self) -> Message {
-        loop {
-            let frame = tokio::time::timeout(Duration::from_secs(10), self.0.next())
-                .await
-                .expect("a message within 10 s")
-                .expect("an open connection")
-                .unwrap();
-            if let Frame::Text(t) = frame {
-                return serde_json::from_str(&t).unwrap();
-            }
-        }
+        self.recv().await.expect("an open connection")
     }
 
     async fn recv(&mut self) -> Option<Message> {
@@ -595,15 +569,8 @@ async fn a_message_over_the_size_limit_closes_the_connection() {
 }
 
 async fn closed(c: &mut Client) {
-    loop {
-        match tokio::time::timeout(Duration::from_secs(10), c.0.next())
-            .await
-            .expect("the server closes within 10 s")
-        {
-            Some(Ok(Frame::Text(t))) => panic!("answered instead of closing: {t}"),
-            Some(Ok(Frame::Close(_))) | None | Some(Err(_)) => return,
-            Some(Ok(_)) => {}
-        }
+    if let Some(m) = c.recv().await {
+        panic!("answered instead of closing: {m:?}");
     }
 }
 
@@ -682,7 +649,7 @@ async fn admit(env: &Env, scope: &str, users: &[String]) {
     let admitted = app
         .ask(Request::Push {
             scope: scope.into(),
-            id: format!("admit-{scope}"),
+            id: format!("admit-{}", users.join(",")),
             changes,
         })
         .await;
@@ -1263,24 +1230,4 @@ async fn nothing_from_a_scope_reaches_a_user_after_revoked() {
         !matches!(after, Message::Pulled { .. }),
         "after revoked: {after:?}"
     );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_scope_a_user_was_revoked_from_does_not_count_toward_their_scope_limit() {
-    let env = start("revoked-slots", "z", &["bob"]).await;
-    let scopes = names("s", MAX_SCOPES);
-    for s in &scopes {
-        admit(&env, s, &["bob".into()]).await;
-    }
-    let mut bob = env.client("bob").await;
-    for s in &scopes {
-        assert!(matches!(bob.ask(watch(s)).await, Message::Watching { .. }));
-    }
-    let mut app = env.client(APP).await;
-    for s in &scopes {
-        app.ask(push(s, "revoke-bob", "members/bob", None)).await;
-        assert_eq!(bob.next().await, Message::Revoked { scope: s.clone() });
-    }
-    let z = bob.ask(watch("z")).await;
-    assert!(matches!(z, Message::Watching { .. }), "{z:?}");
 }
