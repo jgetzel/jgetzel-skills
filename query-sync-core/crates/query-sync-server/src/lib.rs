@@ -257,12 +257,20 @@ impl Server {
             };
             let req = match frame {
                 Some(Ok(Frame::Text(t))) => match serde_json::from_str::<Request>(&t) {
+                    Ok(Request::Update {
+                        scope,
+                        counter,
+                        value,
+                    }) => {
+                        let mut st = self.state.lock().unwrap();
+                        rooms::update(&mut st, &peer, &scope, counter, value, now_ms());
+                        continue;
+                    }
                     Ok(req) => req,
                     Err(_) => break,
                 },
                 Some(Ok(Frame::Pong(_))) => {
-                    let (s, p, sc) = (self.clone(), peer.clone(), scopes.clone());
-                    let _ = spawn_blocking(move || s.heartbeat(&p, &sc, now_ms())).await;
+                    self.heartbeat(&peer, &scopes, now_ms());
                     continue;
                 }
                 Some(Ok(Frame::Close(_))) | None | Some(Err(_)) => break,
