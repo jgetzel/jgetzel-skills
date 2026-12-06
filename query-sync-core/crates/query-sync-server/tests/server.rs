@@ -3,7 +3,9 @@ mod temp_db;
 
 use futures_util::{SinkExt, StreamExt};
 use query_sync_server::wire::{Message, Outcome, Request};
-use query_sync_server::{members, mint, now_ms, Server, APP, QUEUE, ROOM_TIMEOUT_MS};
+use query_sync_server::{
+    members, mint, now_ms, Action, Policy, Server, APP, MAX_MESSAGE, QUEUE, ROOM_TIMEOUT_MS,
+};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,8 +25,12 @@ struct Env {
 }
 
 async fn start(name: &str, scope: &str, users: &[&str]) -> Env {
+    start_with(name, scope, users, members).await
+}
+
+async fn start_with(name: &str, scope: &str, users: &[&str], policy: Policy) -> Env {
     let db = TempDb::new(&format!("server-{name}"));
-    let server = Server::new(db.path(), SECRET.to_vec(), members).unwrap();
+    let server = Server::new(db.path(), SECRET.to_vec(), policy).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}", listener.local_addr().unwrap());
     tokio::spawn(server.clone().run(listener));
@@ -377,7 +383,7 @@ async fn revocation_ends_live_subscriptions_and_the_room_session_and_refuses_cat
     })
     .await;
     ann.ask(watch("s")).await;
-    env.server.tick(now_ms());
+    env.server.tick(now_ms()).await;
 
     bob.send(pull("s", 0, &[])).await;
     assert!(matches!(bob.next().await, Message::Denied { .. }));
@@ -407,8 +413,8 @@ async fn a_slow_room_reader_receives_coalesced_latest_state_and_server_memory_st
         })
         .await;
         ann.ask(watch("hall")).await;
-        env.server.tick(now_ms());
-        assert!(env.server.backlog() <= 3 * QUEUE);
+        env.server.tick(now_ms()).await;
+        assert!(env.server.backlog().await <= 3 * QUEUE);
     }
 
     let mut received = 0;
@@ -471,7 +477,7 @@ async fn a_silent_participant_expires_on_timeout() {
     ann.ask(join("hall", json!(0))).await;
     let mut bob = env.client("bob").await;
     bob.ask(join("hall", json!(0))).await;
-    env.server.tick(now_ms() + ROOM_TIMEOUT_MS + 1000);
+    env.server.tick(now_ms() + ROOM_TIMEOUT_MS + 1000).await;
     bob.until(|m| matches!(m, Message::Room { left, .. } if left.contains(&"ann".to_string())))
         .await;
 }
@@ -554,4 +560,322 @@ async fn only_the_app_writes_membership_by_default() {
             ..
         }
     ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_over_the_size_limit_closes_the_connection() {
+    let env = start("size-limit", "s", &["ann"]).await;
+    let mut ann = env.client("ann").await;
+    let fits = "x".repeat(MAX_MESSAGE / 2);
+    assert!(matches!(
+        ann.ask(push("s", "fits", "doc/x", Some(json!(fits)))).await,
+        Message::Pushed { .. }
+    ));
+    let big = "x".repeat(MAX_MESSAGE);
+    let req = serde_json::to_string(&push("s", "big", "doc/x", Some(json!(big)))).unwrap();
+    let _ = ann.0.send(Frame::Text(req.into())).await;
+    closed(&mut ann).await;
+}
+
+async fn closed(c: &mut Client) {
+    loop {
+        match tokio::time::timeout(Duration::from_secs(10), c.0.next())
+            .await
+            .expect("the server closes within 10 s")
+        {
+            Some(Ok(Frame::Text(t))) => panic!("answered instead of closing: {t}"),
+            Some(Ok(Frame::Close(_))) | None | Some(Err(_)) => return,
+            Some(Ok(_)) => {}
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_error_closes_the_connection_instead_of_answering_denied() {
+    let env = start("store-error", "s", &["ann"]).await;
+    let db = rusqlite::Connection::open(env._db.path()).unwrap();
+
+    db.execute_batch("DROP TABLE stream_events").unwrap();
+    let mut ann = env.client("ann").await;
+    ann.send(append("s", "o1")).await;
+    closed(&mut ann).await;
+
+    db.execute_batch("DROP TABLE record_writes").unwrap();
+    let mut ann = env.client("ann").await;
+    ann.send(push("s", "w1", "doc/x", Some(json!(1)))).await;
+    closed(&mut ann).await;
+
+    db.execute_batch("DROP TABLE records").unwrap();
+    let mut ann = env.client("ann").await;
+    ann.send(join("s", json!(0))).await;
+    closed(&mut ann).await;
+}
+
+fn unless_banned(
+    user: &str,
+    scope: &str,
+    action: Action,
+    get: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> bool {
+    members(user, scope, action, get) && get(&format!("banned/{user}")).is_none()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn revocation_follows_any_key_the_policy_read() {
+    let env = start_with("any-key", "s", &["ann", "bob"], unless_banned).await;
+    let mut bob = env.client("bob").await;
+    bob.ask(watch("s")).await;
+    bob.ask(subscribe("s", 0)).await;
+    bob.ask(join("s", json!(0))).await;
+    let mut ann = env.client("ann").await;
+
+    let c = cursor(&ann.ask(push("s", "w1", "doc/x", Some(json!(1)))).await);
+    assert_eq!(
+        bob.until(|m| !matches!(m, Message::Room { .. })).await,
+        Message::Hint {
+            scope: "s".into(),
+            cursor: c
+        }
+    );
+
+    ann.ask(push("s", "ban", "banned/bob", Some(json!(true))))
+        .await;
+    assert_eq!(
+        bob.until(|m| !matches!(m, Message::Room { .. })).await,
+        Message::Revoked { scope: "s".into() }
+    );
+    assert!(matches!(
+        bob.ask(pull("s", 0, &[])).await,
+        Message::Denied { .. }
+    ));
+
+    ann.ask(push("s", "unban", "banned/bob", None)).await;
+    assert!(matches!(
+        bob.ask(pull("s", 0, &[])).await,
+        Message::Pulled { .. }
+    ));
+}
+
+async fn admit(env: &Env, scope: &str, users: &[String]) {
+    let mut app = env.client(APP).await;
+    let changes = users
+        .iter()
+        .map(|u| (format!("members/{u}"), Some(json!(true))))
+        .collect();
+    let admitted = app
+        .ask(Request::Push {
+            scope: scope.into(),
+            id: format!("admit-{scope}"),
+            changes,
+        })
+        .await;
+    assert!(matches!(
+        admitted,
+        Message::Pushed {
+            outcome: Outcome::Applied { .. },
+            ..
+        }
+    ));
+}
+
+fn names(prefix: &str, n: usize) -> Vec<String> {
+    (0..n).map(|i| format!("{prefix}{i}")).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_writers_on_several_scopes_lose_no_update() {
+    const SCOPES: usize = 4;
+    const WRITERS: usize = 6;
+    const N: usize = 20;
+    let env = Arc::new(start("lost-update", "s0", &[]).await);
+    let writers = names("w", WRITERS);
+    let scopes = names("s", SCOPES);
+    for scope in &scopes {
+        admit(&env, scope, &writers).await;
+    }
+    let before = cursor(&env.client(APP).await.ask(pull("s0", 0, &[])).await);
+
+    let mut tasks = Vec::new();
+    for scope in &scopes {
+        for w in &writers {
+            let (env, scope, w) = (env.clone(), scope.clone(), w.clone());
+            tasks.push(tokio::spawn(async move {
+                let mut c = env.client(&w).await;
+                let mut seqs = Vec::new();
+                for i in 0..N {
+                    let key = format!("doc/{w}-{i}");
+                    let pushed = c.ask(push(&scope, &key, &key, Some(json!(i)))).await;
+                    assert!(matches!(
+                        pushed,
+                        Message::Pushed {
+                            outcome: Outcome::Applied { .. },
+                            ..
+                        }
+                    ));
+                    seqs.push(seq(&c.ask(append(&scope, &key)).await));
+                }
+                (scope, seqs)
+            }));
+        }
+    }
+    let mut acked: std::collections::HashMap<String, Vec<u64>> = Default::default();
+    for t in tasks {
+        let (scope, seqs) = t.await.unwrap();
+        acked.entry(scope).or_default().extend(seqs);
+    }
+
+    let total = (WRITERS * N) as u64;
+    let mut app = env.client(APP).await;
+    for scope in &scopes {
+        let mut seqs = acked.remove(scope).unwrap();
+        seqs.sort_unstable();
+        assert_eq!(
+            seqs,
+            (1..=total).collect::<Vec<_>>(),
+            "acked seqs in {scope}"
+        );
+        match app.ask(subscribe(scope, 0)).await {
+            Message::Catchup { events, .. } => {
+                let got: Vec<u64> = events.iter().map(|e| e.seq).collect();
+                assert_eq!(got, (1..=total).collect::<Vec<_>>(), "stream of {scope}");
+                let mut ops: Vec<&str> = events.iter().map(|e| e.op.as_str()).collect();
+                ops.sort_unstable();
+                ops.dedup();
+                assert_eq!(ops.len(), total as usize);
+            }
+            m => panic!("{m:?}"),
+        }
+        let p = app.ask(pull(scope, 0, &[])).await;
+        let admitted = if scope == "s0" { before } else { 1 };
+        assert_eq!(cursor(&p), admitted + total, "cursor of {scope}");
+        assert_eq!(answer(&p).len(), total as usize, "records of {scope}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_subscriber_that_joins_during_a_burst_of_appends_sees_no_gap_and_no_duplicate() {
+    const WRITERS: usize = 4;
+    const N: usize = 100;
+    const READERS: usize = 8;
+    let env = Arc::new(start("seam", "s0", &[]).await);
+    let users: Vec<String> = names("w", WRITERS)
+        .into_iter()
+        .chain(names("r", READERS))
+        .collect();
+    admit(&env, "feed", &users).await;
+    let total = (WRITERS * N) as u64;
+
+    let mut writers = Vec::new();
+    for w in names("w", WRITERS) {
+        let env = env.clone();
+        writers.push(tokio::spawn(async move {
+            let mut c = env.client(&w).await;
+            for i in 0..N {
+                c.ask(append("feed", &format!("{w}-{i}"))).await;
+            }
+        }));
+    }
+    let mut readers = Vec::new();
+    for (i, r) in names("r", READERS).into_iter().enumerate() {
+        let env = env.clone();
+        readers.push(tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(3 * i as u64)).await;
+            let mut c = env.client(&r).await;
+            let mut seen = match c.ask(subscribe("feed", 0)).await {
+                Message::Catchup { events, .. } => events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+                m => panic!("{m:?}"),
+            };
+            while seen.last().copied().unwrap_or(0) < total {
+                seen.push(seq(&c.next().await));
+            }
+            (r, seen)
+        }));
+    }
+    for w in writers {
+        w.await.unwrap();
+    }
+    for r in readers {
+        let (r, seen) = r.await.unwrap();
+        assert_eq!(seen, (1..=total).collect::<Vec<_>>(), "{r}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revoked_member_receives_nothing_committed_after_the_revocation_under_concurrent_load() {
+    const VICTIMS: usize = 8;
+    let victims = names("v", VICTIMS);
+    let mut users = victims.clone();
+    users.push("ann".into());
+    let env = Arc::new(start("revoke-load", "s0", &[]).await);
+    admit(&env, "s", &users).await;
+    admit(&env, "other", &users).await;
+
+    let mut listening = Vec::new();
+    for v in &victims {
+        let mut c = env.client(v).await;
+        c.ask(watch("s")).await;
+        c.ask(subscribe("s", 0)).await;
+        c.ask(join("s", json!(0))).await;
+        listening.push(tokio::spawn(async move {
+            loop {
+                if let Message::Revoked { scope } = c.next().await {
+                    assert_eq!(scope, "s");
+                    break;
+                }
+            }
+            if let Ok(m) = tokio::time::timeout(Duration::from_millis(300), c.next()).await {
+                panic!("after revocation: {m:?}");
+            }
+        }));
+    }
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut load = Vec::new();
+    for scope in ["s", "other"] {
+        let (env, stop) = (env.clone(), stop.clone());
+        load.push(tokio::spawn(async move {
+            let mut c = env.client("ann").await;
+            c.ask(join(scope, json!(0))).await;
+            let mut i = 0u64;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                i += 1;
+                c.send(Request::Update {
+                    scope: scope.into(),
+                    counter: i,
+                    value: json!(i),
+                })
+                .await;
+                c.ask(append(scope, &format!("o{i}"))).await;
+                c.ask(push(scope, &format!("w{i}"), "doc/x", Some(json!(i))))
+                    .await;
+            }
+        }));
+    }
+
+    let mut app = env.client(APP).await;
+    for v in &victims {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let revoked = app
+            .ask(push(
+                "s",
+                &format!("revoke-{v}"),
+                &format!("members/{v}"),
+                None,
+            ))
+            .await;
+        assert!(matches!(
+            revoked,
+            Message::Pushed {
+                outcome: Outcome::Applied { .. },
+                ..
+            }
+        ));
+    }
+    for l in listening {
+        l.await.unwrap();
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for l in load {
+        l.await.unwrap();
+    }
 }

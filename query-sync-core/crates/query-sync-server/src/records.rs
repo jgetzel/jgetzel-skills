@@ -1,5 +1,5 @@
 use crate::wire::{bytes, value, Message};
-use crate::{denied, encode, Action, Peer, Server, State};
+use crate::{encode, Action, Error, Peer, Scope, Server, Store};
 use query_sync_core::records::{Outcome, Write};
 use serde_json::Value;
 use std::sync::Arc;
@@ -7,12 +7,12 @@ use std::sync::Arc;
 impl Server {
     pub(crate) fn push(
         &self,
-        st: &mut State,
+        sc: &mut Scope,
         user: &str,
         scope: String,
         id: String,
         changes: Vec<(String, Option<Value>)>,
-    ) -> Message {
+    ) -> Result<Message, Error> {
         let w = Write {
             id,
             changes: changes
@@ -21,52 +21,52 @@ impl Server {
                 .collect(),
         };
         let policy = self.policy;
-        let written = st.store.write(&scope, &w, |w, get| {
+        let o = self.store.write(&scope, &w, |w, get| {
             if policy(user, &scope, Action::Push(w), get) {
                 Ok(())
             } else {
                 Err("not allowed".into())
             }
-        });
-        match written {
-            Err(e) => denied(scope, e),
-            Ok(o) => {
-                if let Outcome::Applied { cursor } = o {
-                    self.committed(st, &scope, cursor);
-                }
-                Message::Pushed {
-                    scope,
-                    id: w.id,
-                    outcome: o.into(),
-                }
-            }
+        })?;
+        if let Outcome::Applied { cursor } = o {
+            self.committed(sc, &scope, &w, cursor);
         }
+        Ok(Message::Pushed {
+            scope,
+            id: w.id,
+            outcome: o.into(),
+        })
     }
 
-    fn committed(&self, st: &mut State, scope: &str, cursor: u64) {
-        let State {
-            store: records,
-            scopes,
-            ..
-        } = st;
-        let Some(sc) = scopes.get_mut(scope) else {
-            return;
-        };
-        let gone: Vec<u64> = sc
-            .members
+    fn committed(&self, sc: &mut Scope, scope: &str, w: &Write, cursor: u64) {
+        sc.decisions
+            .retain(|_, d| !w.changes.iter().any(|(k, _)| d.read.contains(k)));
+        let Scope {
+            members, decisions, ..
+        } = sc;
+        let gone: Vec<(u64, bool)> = members
             .values()
-            .filter(|m| {
-                !m.actions()
-                    .all(|a| self.allowed(records, &m.peer.user, scope, a))
+            .filter_map(|m| {
+                let checks: Result<Vec<bool>, Error> = m
+                    .gates()
+                    .map(|g| self.allowed(&self.store, decisions, &m.peer.user, scope, g))
+                    .collect();
+                match checks {
+                    Ok(c) if c.iter().all(|ok| *ok) => None,
+                    Ok(_) => Some((m.peer.id, true)),
+                    Err(_) => Some((m.peer.id, false)),
+                }
             })
-            .map(|m| m.peer.id)
             .collect();
         let revoked = encode(&Message::Revoked {
             scope: scope.to_string(),
         });
-        for c in gone {
-            if let Some(peer) = sc.end(c) {
+        for (c, checked) in gone {
+            let Some(peer) = sc.end(c) else { continue };
+            if checked {
                 peer.send_or_kill(revoked.clone());
+            } else {
+                peer.writer.abort();
             }
         }
         let hint = encode(&Message::Hint {
@@ -80,28 +80,26 @@ impl Server {
 }
 
 pub(crate) fn pull(
-    st: &mut State,
+    store: &Store,
     scope: String,
     since: u64,
     queries: &[String],
     pending: &[String],
-) -> Message {
-    match st.store.pull(&scope, since, queries, pending) {
-        Err(e) => denied(scope, e),
-        Ok(p) => Message::Pulled {
-            scope,
-            cursor: p.cursor,
-            acks: p.acks.into_iter().map(|(i, o)| (i, o.into())).collect(),
-            answers: p
-                .answers
-                .into_iter()
-                .map(|(q, a)| (q, a.into_iter().map(|(k, v)| (k, value(&v))).collect()))
-                .collect(),
-        },
-    }
+) -> Result<Message, Error> {
+    let p = store.pull(&scope, since, queries, pending)?;
+    Ok(Message::Pulled {
+        scope,
+        cursor: p.cursor,
+        acks: p.acks.into_iter().map(|(i, o)| (i, o.into())).collect(),
+        answers: p
+            .answers
+            .into_iter()
+            .map(|(q, a)| (q, a.into_iter().map(|(k, v)| (k, value(&v))).collect()))
+            .collect(),
+    })
 }
 
-pub(crate) fn watch(st: &mut State, peer: &Arc<Peer>, scope: String) -> Message {
-    st.scope(&scope).member(peer).watch = true;
+pub(crate) fn watch(sc: &mut Scope, peer: &Arc<Peer>, scope: String) -> Message {
+    sc.member(peer).watch = true;
     Message::Watching { scope }
 }
