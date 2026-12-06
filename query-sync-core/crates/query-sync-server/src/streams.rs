@@ -1,4 +1,4 @@
-use crate::wire::{bytes, Event, Kind, Message};
+use crate::wire::{bytes, Event, Message};
 use crate::{encode, Error, Peer, Scope, Store};
 use serde_json::Value;
 use std::sync::Arc;
@@ -39,17 +39,15 @@ pub(crate) fn subscribe(
     after: u64,
 ) -> Result<Message, Error> {
     let c = store.read(&scope, after, PAGE, PAGE_BYTES)?;
-    if c.more {
-        sc.close(peer.id, Kind::Streams);
-    } else {
-        let last = c
-            .events
+    let m = sc.member(peer);
+    m.paging = c.more;
+    m.sub = (!c.more).then(|| {
+        c.events
             .last()
             .map(|e| e.seq)
             .or(c.snapshot.as_ref().map(|s| s.seq))
-            .unwrap_or(after);
-        sc.member(peer).sub = Some(last);
-    }
+            .unwrap_or(after)
+    });
     Ok(Message::Catchup {
         scope,
         snapshot: c.snapshot.map(Into::into),
