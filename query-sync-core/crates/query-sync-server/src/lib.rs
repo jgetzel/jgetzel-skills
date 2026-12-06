@@ -81,11 +81,16 @@ impl Peer {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Sub {
+    Paging,
+    Live(u64),
+}
+
 struct Member {
     peer: Arc<Peer>,
     watch: bool,
-    sub: Option<u64>,
-    paging: bool,
+    sub: Option<Sub>,
     viewer: Option<Viewer>,
 }
 
@@ -93,7 +98,7 @@ impl Member {
     fn gates(&self) -> impl Iterator<Item = Gate> {
         [
             self.watch.then_some(Gate::Pull),
-            (self.sub.is_some() || self.paging).then_some(Gate::Subscribe),
+            self.sub.map(|_| Gate::Subscribe),
             self.viewer.map(|_| Gate::Join),
         ]
         .into_iter()
@@ -149,7 +154,6 @@ impl Scope {
             peer: peer.clone(),
             watch: false,
             sub: None,
-            paging: false,
             viewer: None,
         })
     }
@@ -168,10 +172,7 @@ impl Scope {
         };
         match kind {
             Kind::Records => m.watch = false,
-            Kind::Streams => {
-                m.sub = None;
-                m.paging = false;
-            }
+            Kind::Streams => m.sub = None,
             Kind::Rooms => {
                 if let Some(r) = m.viewer.take() {
                     self.room.close(r);
@@ -179,7 +180,7 @@ impl Scope {
                 }
             }
         }
-        if m.watch || m.sub.is_some() || m.paging || m.viewer.is_some() {
+        if m.watch || m.sub.is_some() || m.viewer.is_some() {
             return true;
         }
         self.members.remove(&c);
