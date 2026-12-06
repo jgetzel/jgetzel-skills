@@ -17,7 +17,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::{self, OwnedPermit, Sender};
 use tokio::task::{spawn_blocking, AbortHandle};
-use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+use tokio_tungstenite::tungstenite::protocol::{
+    frame::coding::CloseCode, CloseFrame, WebSocketConfig,
+};
 use tokio_tungstenite::tungstenite::{Message as Frame, Utf8Bytes};
 use wire::{Message, Request};
 
@@ -28,6 +30,8 @@ pub const QUEUE: usize = 64;
 pub const TICK_MS: u64 = 20;
 pub const PING_MS: u64 = 10_000;
 pub const ROOM_TIMEOUT_MS: u64 = 30_000;
+pub const READ_BUFFER: usize = 4 * 1024;
+pub const MAX_MESSAGE: usize = 1 << 20;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Action<'a> {
@@ -149,6 +153,13 @@ pub struct Server {
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
+fn ws_config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .read_buffer_size(READ_BUFFER)
+        .max_message_size(Some(MAX_MESSAGE))
+        .max_frame_size(Some(MAX_MESSAGE))
+}
+
 fn encode(m: &Message) -> Utf8Bytes {
     serde_json::to_string(m)
         .expect("a Message serializes")
@@ -207,7 +218,8 @@ impl Server {
     }
 
     async fn connection(self: Arc<Self>, tcp: TcpStream) {
-        let Ok(ws) = tokio_tungstenite::accept_async(tcp).await else {
+        let Ok(ws) = tokio_tungstenite::accept_async_with_config(tcp, Some(ws_config())).await
+        else {
             return;
         };
         let (mut sink, mut stream) = ws.split();

@@ -3,7 +3,7 @@ mod temp_db;
 
 use futures_util::{SinkExt, StreamExt};
 use query_sync_server::wire::{Message, Outcome, Request};
-use query_sync_server::{members, mint, now_ms, Server, APP, QUEUE, ROOM_TIMEOUT_MS};
+use query_sync_server::{members, mint, now_ms, Server, APP, MAX_MESSAGE, QUEUE, ROOM_TIMEOUT_MS};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
@@ -554,4 +554,28 @@ async fn only_the_app_writes_membership_by_default() {
             ..
         }
     ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_over_the_size_limit_closes_the_connection() {
+    let env = start("size-limit", "s", &["ann"]).await;
+    let mut ann = env.client("ann").await;
+    let fits = "x".repeat(MAX_MESSAGE / 2);
+    assert!(matches!(
+        ann.ask(push("s", "fits", "doc/x", Some(json!(fits)))).await,
+        Message::Pushed { .. }
+    ));
+    let big = "x".repeat(MAX_MESSAGE);
+    let req = serde_json::to_string(&push("s", "big", "doc/x", Some(json!(big)))).unwrap();
+    let _ = ann.0.send(Frame::Text(req.into())).await;
+    loop {
+        match tokio::time::timeout(Duration::from_secs(10), ann.0.next())
+            .await
+            .expect("the server closes within 10 s")
+        {
+            Some(Ok(Frame::Text(t))) => panic!("still answering: {t}"),
+            Some(Ok(Frame::Close(_))) | None | Some(Err(_)) => return,
+            Some(Ok(_)) => {}
+        }
+    }
 }
