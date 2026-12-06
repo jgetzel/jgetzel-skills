@@ -36,11 +36,11 @@ export class RecordsClient {
     return this.nums.get(id);
   }
 
-  nums_(ids) {
+  toNums(ids) {
     return ids.map((id) => this.num(id));
   }
 
-  ids_(nums) {
+  toIds(nums) {
     return nums.map((n) => this.idOf[n]);
   }
 
@@ -54,12 +54,12 @@ export class RecordsClient {
   }
 
   view(query) {
-    const included = this.nums_(this.answers.get(query)?.included ?? []);
+    const included = this.toNums(this.answers.get(query)?.included ?? []);
     const pending = this.outbox.map((w) => ({ id: this.num(w.id), sent: this.sent.has(w.id) }));
-    const laid = this.kernel.lays(included, this.nums_(this.applied.map((w) => w.id)), pending);
+    const laid = this.kernel.lays(included, this.toNums(this.applied.map((w) => w.id)), pending);
     return {
       rows: this.answers.get(query)?.rows ?? [],
-      writes: this.ids_(laid).map((id) => this.writes.get(id)),
+      writes: this.toIds(laid).map((id) => this.writes.get(id)),
     };
   }
 
@@ -130,11 +130,11 @@ export class RecordsClient {
     const done = live.filter(([, outcome]) => outcome.applied).map(([id]) => this.num(id));
     const next = this.kernel.receive(
       done,
-      this.nums_(this.outbox.map((w) => w.id)),
-      this.nums_(this.applied.map((w) => w.id)),
+      this.toNums(this.outbox.map((w) => w.id)),
+      this.toNums(this.applied.map((w) => w.id)),
     );
-    this.outbox = this.ids_(next.pending).map((id) => this.writes.get(id));
-    this.applied = this.ids_(next.applied).map((id) => this.writes.get(id));
+    this.outbox = this.toIds(next.pending).map((id) => this.writes.get(id));
+    this.applied = this.toIds(next.applied).map((id) => this.writes.get(id));
   }
 
   handle(msg) {
@@ -181,10 +181,10 @@ export class RecordsClient {
   prune() {
     const entries = [...this.answers];
     const { needed, keep } = this.kernel.prune(
-      this.nums_(this.applied.map((w) => w.id)),
-      entries.map(([, a]) => this.nums_(a.included)),
+      this.toNums(this.applied.map((w) => w.id)),
+      entries.map(([, a]) => this.toNums(a.included)),
     );
-    const live = new Set(this.ids_(needed));
+    const live = new Set(this.toIds(needed));
     entries.forEach(([query, a], i) => {
       if (!keep[i]) {
         this.answers.delete(query);
