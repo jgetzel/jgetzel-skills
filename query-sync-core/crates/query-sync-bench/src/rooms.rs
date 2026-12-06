@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Barrier;
 use tokio::task::spawn_blocking;
-use tokio::time::{sleep, timeout_at};
+use tokio::time::{sleep, sleep_until};
 use tokio_tungstenite::tungstenite::Message as Frame;
 
 const SLOW_READ: Duration = Duration::from_millis(200);
@@ -69,14 +69,17 @@ async fn participant(p: Participant) -> Seen {
     let fast: Vec<String> = (0..p.fast).map(|i| format!("p{i}")).collect();
     let mut last: HashMap<String, u64> = HashMap::new();
     let mut seen = Seen::default();
-    let deadline = (end + GRACE).into();
+    let deadline = sleep_until((end + GRACE).into());
+    tokio::pin!(deadline);
     loop {
         if p.slow && Instant::now() < end {
             sleep(SLOW_READ).await;
         }
-        let Ok(Some(Ok(frame))) = timeout_at(deadline, stream.next()).await else {
-            break;
+        let frame = tokio::select! {
+            f = stream.next() => f,
+            _ = &mut deadline => None,
         };
+        let Some(Ok(frame)) = frame else { break };
         let Frame::Text(t) = frame else { continue };
         let Message::Room { changed, .. } = serde_json::from_str(&t).unwrap() else {
             continue;
@@ -126,8 +129,10 @@ struct Load {
 async fn load(l: Load) -> Vec<u64> {
     let ws = client(&l.url, "l0").await;
     l.go.wait().await;
-    let deadline =
-        (Instant::now() + Duration::from_secs_f64(l.count as f64 / l.per_s) + GRACE).into();
+    let deadline = sleep_until(
+        (Instant::now() + Duration::from_secs_f64(l.count as f64 / l.per_s) + GRACE).into(),
+    );
+    tokio::pin!(deadline);
     let (mut sink, mut stream) = ws.split();
     let (scope, per_s, count, base, make) = (l.scope, l.per_s, l.count, l.base, l.make);
     let sender = tokio::spawn(async move {
@@ -141,9 +146,11 @@ async fn load(l: Load) -> Vec<u64> {
     });
     let mut lat = Vec::new();
     while (lat.len() as u64) < count {
-        let Ok(Some(Ok(frame))) = timeout_at(deadline, stream.next()).await else {
-            break;
+        let frame = tokio::select! {
+            f = stream.next() => f,
+            _ = &mut deadline => None,
         };
+        let Some(Ok(frame)) = frame else { break };
         let Frame::Text(t) = frame else { continue };
         let id = acked(serde_json::from_str(&t).unwrap());
         let at: u64 = id.split_once('.').unwrap().1.parse().unwrap();
