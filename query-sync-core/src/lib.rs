@@ -8,20 +8,20 @@ pub struct Pend {
     pub sent: bool,
 }
 
-fn has(v: &[u32], x: u32) -> bool {
+pub fn has(v: &[u32], x: u32) -> bool {
     v.contains(&x)
 }
 
-fn push_all(mut out: Vec<u32>, v: &[u32]) -> Vec<u32> {
+pub fn push_all(mut out: Vec<u32>, v: &[u32]) -> Vec<u32> {
     out.extend_from_slice(v);
     out
 }
 
-fn without(v: &[u32], ex: &[u32]) -> Vec<u32> {
+pub fn without(v: &[u32], ex: &[u32]) -> Vec<u32> {
     v.iter().copied().filter(|&x| !has(ex, x)).collect()
 }
 
-fn within(v: &[u32], inc: &[u32]) -> Vec<u32> {
+pub fn within(v: &[u32], inc: &[u32]) -> Vec<u32> {
     v.iter().copied().filter(|&x| has(inc, x)).collect()
 }
 
@@ -33,11 +33,11 @@ pub fn receive(done: &[u32], pending: &[u32], applied: &[u32]) -> (Vec<u32>, Vec
     )
 }
 
-fn lacked(incs: &[Vec<u32>], x: u32) -> bool {
+pub fn lacked(incs: &[Vec<u32>], x: u32) -> bool {
     incs.iter().any(|inc| !has(inc, x))
 }
 
-fn has_first(inc: &[u32], v: &[u32], n: usize) -> bool {
+pub fn has_first(inc: &[u32], v: &[u32], n: usize) -> bool {
     v.iter().take(n).all(|&x| has(inc, x))
 }
 
@@ -55,7 +55,7 @@ pub fn prune(applied: &[u32], incs: &[Vec<u32>]) -> (Vec<u32>, Vec<bool>) {
     (needed[old..].to_vec(), keep)
 }
 
-fn merge(a: &[u32], b: &[u32]) -> Vec<u32> {
+pub fn merge(a: &[u32], b: &[u32]) -> Vec<u32> {
     let mut out = Vec::with_capacity(a.len() + b.len());
     let (mut i, mut j) = (0, 0);
     while i < a.len() || j < b.len() {
