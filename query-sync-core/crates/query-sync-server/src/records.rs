@@ -1,5 +1,5 @@
 use crate::wire::{bytes, value, Message};
-use crate::{encode, Action, Error, Peer, Scope, Server, State};
+use crate::{encode, Action, Error, Peer, Scope, Server, Store};
 use query_sync_core::records::{Outcome, Write};
 use serde_json::Value;
 use std::sync::Arc;
@@ -7,7 +7,7 @@ use std::sync::Arc;
 impl Server {
     pub(crate) fn push(
         &self,
-        st: &mut State,
+        sc: &mut Scope,
         user: &str,
         scope: String,
         id: String,
@@ -21,7 +21,7 @@ impl Server {
                 .collect(),
         };
         let policy = self.policy;
-        let o = st.store.write(&scope, &w, |w, get| {
+        let o = self.store.write(&scope, &w, |w, get| {
             if policy(user, &scope, Action::Push(w), get) {
                 Ok(())
             } else {
@@ -29,7 +29,7 @@ impl Server {
             }
         })?;
         if let Outcome::Applied { cursor } = o {
-            self.committed(st, &scope, &w, cursor);
+            self.committed(sc, &scope, &w, cursor);
         }
         Ok(Message::Pushed {
             scope,
@@ -38,15 +38,7 @@ impl Server {
         })
     }
 
-    fn committed(&self, st: &mut State, scope: &str, w: &Write, cursor: u64) {
-        let State {
-            store: records,
-            scopes,
-            ..
-        } = st;
-        let Some(sc) = scopes.get_mut(scope) else {
-            return;
-        };
+    fn committed(&self, sc: &mut Scope, scope: &str, w: &Write, cursor: u64) {
         sc.decisions
             .retain(|_, d| !w.changes.iter().any(|(k, _)| d.read.contains(k)));
         let Scope {
@@ -57,7 +49,7 @@ impl Server {
             .filter_map(|m| {
                 let checks: Result<Vec<bool>, Error> = m
                     .gates()
-                    .map(|g| self.allowed(records, decisions, &m.peer.user, scope, g))
+                    .map(|g| self.allowed(&self.store, decisions, &m.peer.user, scope, g))
                     .collect();
                 match checks {
                     Ok(c) if c.iter().all(|ok| *ok) => None,
@@ -88,13 +80,13 @@ impl Server {
 }
 
 pub(crate) fn pull(
-    st: &mut State,
+    store: &Store,
     scope: String,
     since: u64,
     queries: &[String],
     pending: &[String],
 ) -> Result<Message, Error> {
-    let p = st.store.pull(&scope, since, queries, pending)?;
+    let p = store.pull(&scope, since, queries, pending)?;
     Ok(Message::Pulled {
         scope,
         cursor: p.cursor,
@@ -107,7 +99,7 @@ pub(crate) fn pull(
     })
 }
 
-pub(crate) fn watch(st: &mut State, peer: &Arc<Peer>, scope: String) -> Message {
-    st.scope(&scope).member(peer).watch = true;
+pub(crate) fn watch(sc: &mut Scope, peer: &Arc<Peer>, scope: String) -> Message {
+    sc.member(peer).watch = true;
     Message::Watching { scope }
 }
