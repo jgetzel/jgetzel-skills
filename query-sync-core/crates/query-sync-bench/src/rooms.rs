@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Barrier;
 use tokio::task::spawn_blocking;
-use tokio::time::{sleep, timeout_at};
+use tokio::time::{sleep, sleep_until};
 use tokio_tungstenite::tungstenite::Message as Frame;
 
 const SLOW_READ: Duration = Duration::from_millis(200);
@@ -69,14 +69,17 @@ async fn participant(p: Participant) -> Seen {
     let fast: Vec<String> = (0..p.fast).map(|i| format!("p{i}")).collect();
     let mut last: HashMap<String, u64> = HashMap::new();
     let mut seen = Seen::default();
-    let deadline = (end + GRACE).into();
+    let deadline = sleep_until((end + GRACE).into());
+    tokio::pin!(deadline);
     loop {
         if p.slow && Instant::now() < end {
             sleep(SLOW_READ).await;
         }
-        let Ok(Some(Ok(frame))) = timeout_at(deadline, stream.next()).await else {
-            break;
+        let frame = tokio::select! {
+            f = stream.next() => f,
+            _ = &mut deadline => None,
         };
+        let Some(Ok(frame)) = frame else { break };
         let Frame::Text(t) = frame else { continue };
         let Message::Room { changed, .. } = serde_json::from_str(&t).unwrap() else {
             continue;
@@ -126,8 +129,10 @@ struct Load {
 async fn load(l: Load) -> Vec<u64> {
     let ws = client(&l.url, "l0").await;
     l.go.wait().await;
-    let deadline =
-        (Instant::now() + Duration::from_secs_f64(l.count as f64 / l.per_s) + GRACE).into();
+    let deadline = sleep_until(
+        (Instant::now() + Duration::from_secs_f64(l.count as f64 / l.per_s) + GRACE).into(),
+    );
+    tokio::pin!(deadline);
     let (mut sink, mut stream) = ws.split();
     let (scope, per_s, count, base, make) = (l.scope, l.per_s, l.count, l.base, l.make);
     let sender = tokio::spawn(async move {
@@ -141,9 +146,11 @@ async fn load(l: Load) -> Vec<u64> {
     });
     let mut lat = Vec::new();
     while (lat.len() as u64) < count {
-        let Ok(Some(Ok(frame))) = timeout_at(deadline, stream.next()).await else {
-            break;
+        let frame = tokio::select! {
+            f = stream.next() => f,
+            _ = &mut deadline => None,
         };
+        let Some(Ok(frame)) = frame else { break };
         let Frame::Text(t) = frame else { continue };
         let id = acked(serde_json::from_str(&t).unwrap());
         let at: u64 = id.split_once('.').unwrap().1.parse().unwrap();
@@ -269,12 +276,12 @@ pub async fn rooms(a: &Args, default_rooms: u64, default_n: u64) {
         );
     }
     let (cpu1, mem) = server.usage();
-    let (early, late) = sampler.await.unwrap();
+    let [early, mid, late] = sampler.await.unwrap();
     let mut lat: Vec<u64> = fast.iter().flat_map(|s| s.latencies.clone()).collect();
     lat.sort_unstable();
     let sent = count * n * sends;
     println!(
-        "rooms={count} n={n} r={hz} t={secs} slow={slow} sent={sent} expected={} received={} p50_ms={:.1} p99_ms={:.1} max_ms={:.1} fast_newest={} slow_received={} slow_newest={} slow_drain_ms={} cpu_s={:.2} mem_mb={:.1} mem_early_mb={:.1} mem_late_mb={:.1}{load_stats}",
+        "rooms={count} n={n} r={hz} t={secs} slow={slow} sent={sent} expected={} received={} p50_ms={:.1} p99_ms={:.1} max_ms={:.1} fast_newest={} slow_received={} slow_newest={} slow_drain_ms={} cpu_s={:.2} mem_mb={:.1} mem_early_mb={:.1} mem_mid_mb={:.1} mem_late_mb={:.1}{load_stats}",
         sent * n,
         fast.iter().map(|s| s.received).sum::<u64>(),
         ms(pct(&lat, 50)),
@@ -287,19 +294,20 @@ pub async fn rooms(a: &Args, default_rooms: u64, default_n: u64) {
         cpu1 - cpu0,
         mem as f64 / 1024.0,
         early as f64 / 1024.0,
+        mid as f64 / 1024.0,
         late as f64 / 1024.0,
     );
 }
 
-async fn sample_mem(pid: u32, secs: u64, go: Arc<Barrier>) -> (u64, u64) {
+async fn sample_mem(pid: u32, secs: u64, go: Arc<Barrier>) -> [u64; 3] {
     go.wait().await;
     let start = Instant::now();
-    let mut kb = Vec::new();
-    for at in [0.1, 0.9] {
+    let mut kb = [0; 3];
+    for (i, at) in [0.1, 0.5, 0.9].into_iter().enumerate() {
         let at = start + Duration::from_secs_f64(secs as f64 * at);
         sleep(at.saturating_duration_since(Instant::now())).await;
         let now = spawn_blocking(move || footprint_kb(pid, "phys_footprint:").unwrap_or(0));
-        kb.push(now.await.unwrap());
+        kb[i] = now.await.unwrap();
     }
-    (kb[0], kb[1])
+    kb
 }
