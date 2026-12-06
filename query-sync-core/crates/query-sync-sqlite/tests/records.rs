@@ -9,8 +9,56 @@ use query_sync_sqlite::Store;
 use std::collections::HashMap;
 use writes::{accept, del, put, strs};
 
+fn refuse(_: &Write, _: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<(), String> {
+    Err("locked".into())
+}
+
 fn one(key: &str, v: &str) -> Vec<(String, Vec<u8>)> {
     vec![(key.into(), v.as_bytes().to_vec())]
+}
+
+#[test]
+fn a_retry_after_a_lost_ack_is_applied_once_with_the_same_outcome() {
+    let db = TempDb::new("retry");
+    let s = Store::open(db.path()).unwrap();
+    let first = s
+        .write("space", "u", &put("w1", "title", "A"), 0, accept)
+        .unwrap();
+    s.write("space", "u", &put("w2", "title", "B"), 0, accept)
+        .unwrap();
+    let retry = s
+        .write("space", "u", &put("w1", "title", "A"), 0, accept)
+        .unwrap();
+    assert_eq!(first, Outcome::Applied { cursor: 1 });
+    assert_eq!(retry, first);
+    let p = s.pull("space", "u", 0, &strs(&["title"]), &[]).unwrap();
+    assert_eq!(p.cursor, 2);
+    assert_eq!(p.answers, vec![("title".into(), one("title", "B"))]);
+}
+
+#[test]
+fn a_retried_refusal_is_refused_again() {
+    let db = TempDb::new("refusal");
+    let s = Store::open(db.path()).unwrap();
+    let first = s
+        .write("space", "u", &put("w1", "title", "A"), 0, refuse)
+        .unwrap();
+    let retry = s
+        .write("space", "u", &put("w1", "title", "A"), 0, accept)
+        .unwrap();
+    assert_eq!(
+        first,
+        Outcome::Refused {
+            reason: "locked".into()
+        }
+    );
+    assert_eq!(retry, first);
+    let p = s
+        .pull("space", "u", 0, &strs(&["title"]), &strs(&["w1"]))
+        .unwrap();
+    assert_eq!(p.cursor, 0);
+    assert_eq!(p.acks, vec![("w1".into(), first)]);
+    assert_eq!(p.answers, vec![("title".into(), vec![])]);
 }
 
 #[test]
@@ -30,6 +78,92 @@ fn a_second_user_sees_the_first_users_change() {
         p.answers,
         vec![("layout/".into(), one("layout/desk", "x=1"))]
     );
+}
+
+#[test]
+fn scopes_have_their_own_cursors_and_records() {
+    let db = TempDb::new("scopes");
+    let s = Store::open(db.path()).unwrap();
+    s.write("one", "u", &put("w1", "k", "1"), 0, accept)
+        .unwrap();
+    assert_eq!(
+        s.write("two", "u", &put("w1", "k", "2"), 0, accept)
+            .unwrap(),
+        Outcome::Applied { cursor: 1 }
+    );
+    let p = s.pull("one", "u", 0, &strs(&["k"]), &[]).unwrap();
+    assert_eq!(p.answers, vec![("k".into(), one("k", "1"))]);
+}
+
+#[test]
+fn a_restart_preserves_applied_writes_cursor_and_deduplication() {
+    let db = TempDb::new("restart");
+    let path = db.path();
+    {
+        let s = Store::open(path).unwrap();
+        s.write("space", "u", &put("w1", "title", "A"), 0, accept)
+            .unwrap();
+        s.write("space", "u", &put("w2", "title", "B"), 0, refuse)
+            .unwrap();
+    }
+    let s = Store::open(path).unwrap();
+    assert_eq!(
+        s.write("space", "u", &put("w1", "title", "Z"), 0, accept)
+            .unwrap(),
+        Outcome::Applied { cursor: 1 }
+    );
+    assert_eq!(
+        s.write("space", "u", &put("w2", "title", "Z"), 0, accept)
+            .unwrap(),
+        Outcome::Refused {
+            reason: "locked".into()
+        }
+    );
+    let p = s.pull("space", "u", 0, &strs(&["title"]), &[]).unwrap();
+    assert_eq!(p.cursor, 1);
+    assert_eq!(p.answers, vec![("title".into(), one("title", "A"))]);
+    assert_eq!(
+        s.write("space", "u", &put("w3", "title", "C"), 0, accept)
+            .unwrap(),
+        Outcome::Applied { cursor: 2 }
+    );
+}
+
+#[test]
+fn changes_a_b_c_between_pulls_yield_c_once() {
+    let db = TempDb::new("abc");
+    let s = Store::open(db.path()).unwrap();
+    let q = strs(&["title"]);
+    let c = s.pull("space", "u", 0, &q, &[]).unwrap().cursor;
+    for (id, v) in [("w1", "A"), ("w2", "B"), ("w3", "C")] {
+        s.write("space", "u", &put(id, "title", v), 0, accept)
+            .unwrap();
+    }
+    let p = s.pull("space", "u", c, &q, &[]).unwrap();
+    assert_eq!(p.answers, vec![("title".into(), one("title", "C"))]);
+}
+
+#[test]
+fn an_unchanged_query_is_not_reanswered() {
+    let db = TempDb::new("unchanged");
+    let s = Store::open(db.path()).unwrap();
+    s.write("space", "u", &put("w1", "perm/alice", "editor"), 0, accept)
+        .unwrap();
+    let q = strs(&["perm/", "layout/"]);
+    let first = s.pull("space", "u", 0, &q, &[]).unwrap();
+    assert_eq!(first.answers.len(), 2);
+    s.write("space", "u", &put("w2", "layout/desk", "x=1"), 0, accept)
+        .unwrap();
+    let next = s.pull("space", "u", first.cursor, &q, &[]).unwrap();
+    assert_eq!(
+        next.answers,
+        vec![("layout/".into(), one("layout/desk", "x=1"))]
+    );
+    assert!(s
+        .pull("space", "u", next.cursor, &q, &[])
+        .unwrap()
+        .answers
+        .is_empty());
 }
 
 #[test]

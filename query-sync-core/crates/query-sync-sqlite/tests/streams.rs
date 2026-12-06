@@ -3,7 +3,7 @@ mod common;
 use std::collections::HashMap;
 
 use common::{Rng, TempDb};
-use query_sync_core::streams::{Catchup, Event, Log};
+use query_sync_core::streams::{Catchup, Event, Log, Offer, Reader};
 use query_sync_sqlite::Store;
 
 const ALL: usize = usize::MAX;
@@ -16,8 +16,83 @@ fn fold(prev: Option<Vec<u8>>, events: &[Event<Vec<u8>>]) -> Vec<u8> {
     s
 }
 
+fn apply(reader: &mut Reader, state: &mut Vec<u8>, c: Catchup<Vec<u8>, Vec<u8>>) {
+    if let Some(s) = c.snapshot {
+        reader.load(s.seq);
+        *state = s.state;
+    }
+    for e in c.events {
+        if reader.offer(e.seq) == Offer::Apply {
+            state.extend_from_slice(&e.payload);
+        }
+    }
+}
+
 fn payloads(c: &Catchup<Vec<u8>, Vec<u8>>) -> Vec<Vec<u8>> {
     c.events.iter().map(|e| e.payload.clone()).collect()
+}
+
+#[test]
+fn retry_after_lost_ack_does_not_append_twice() {
+    let db = TempDb::new("retry");
+    let s = Store::open(db.path()).unwrap();
+    assert_eq!(s.append("board", "u", "a", b"x", 0).unwrap(), 1);
+    assert_eq!(s.append("board", "u", "b", b"y", 0).unwrap(), 2);
+    assert_eq!(s.append("board", "u", "a", b"other", 9).unwrap(), 1);
+    assert_eq!(
+        payloads(&s.read("board", 0, ALL).unwrap()),
+        vec![b"x".to_vec(), b"y".to_vec()]
+    );
+}
+
+#[test]
+fn another_users_append_with_the_same_op_neither_gets_the_first_seq_nor_blocks_it() {
+    let db = TempDb::new("two-users");
+    let s = Store::open(db.path()).unwrap();
+    assert_eq!(s.append("board", "ann", "a", b"1", 0).unwrap(), 1);
+    assert_eq!(s.append("board", "bob", "a", b"2", 0).unwrap(), 2);
+    assert_eq!(s.append("board", "ann", "a", b"x", 0).unwrap(), 1);
+    assert_eq!(s.append("board", "bob", "a", b"x", 0).unwrap(), 2);
+    assert_eq!(
+        payloads(&s.read("board", 0, ALL).unwrap()),
+        vec![b"1".to_vec(), b"2".to_vec()]
+    );
+}
+
+#[test]
+fn restart_preserves_acknowledged_events() {
+    let db = TempDb::new("restart");
+    let path = db.path();
+    let s = Store::open(path).unwrap();
+    for i in 0..5u8 {
+        s.append("board", "u", &i.to_string(), &[i], 1_000).unwrap();
+    }
+    s.compact("board", 2, 0, fold).unwrap();
+    let before = s.read("board", 0, ALL).unwrap();
+    drop(s);
+
+    let s = Store::open(path).unwrap();
+    assert_eq!(s.read("board", 0, ALL).unwrap(), before);
+    assert_eq!(s.append("board", "u", "1", &[1], 2_000).unwrap(), 2);
+    assert_eq!(s.append("board", "u", "new", &[9], 2_000).unwrap(), 6);
+}
+
+#[test]
+fn two_scopes_sequence_independently() {
+    let db = TempDb::new("scopes");
+    let s = Store::open(db.path()).unwrap();
+    assert_eq!(s.append("a", "u", "op", b"1", 0).unwrap(), 1);
+    assert_eq!(s.append("b", "u", "op", b"2", 0).unwrap(), 1);
+    assert_eq!(s.append("a", "u", "op2", b"3", 0).unwrap(), 2);
+    s.compact("a", 2, u64::MAX, fold).unwrap();
+    assert_eq!(payloads(&s.read("b", 0, ALL).unwrap()), vec![b"2".to_vec()]);
+    assert!(s.read("b", 0, ALL).unwrap().snapshot.is_none());
+    assert_eq!(s.append("b", "u", "op2", b"4", 0).unwrap(), 2);
+    assert_eq!(s.append("b", "u", "op", b"2", 0).unwrap(), 1);
+    assert_eq!(
+        s.read("a", 0, ALL).unwrap().snapshot.unwrap().state,
+        b"13".to_vec()
+    );
 }
 
 #[test]
@@ -48,6 +123,47 @@ fn concurrent_appends_to_one_scope_are_serialized() {
 }
 
 #[test]
+fn snapshot_plus_paged_tail_yields_the_same_state_as_replay() {
+    let mut rng = Rng(7);
+    let db = TempDb::new("snapshot");
+    let s = Store::open(db.path()).unwrap();
+    let append = |rng: &mut Rng, scope: &str, all: &mut Vec<Vec<u8>>| {
+        let p = vec![rng.next() as u8];
+        s.append(scope, "u", &all.len().to_string(), &p, 0).unwrap();
+        all.push(p);
+        if rng.below(4) == 0 {
+            s.compact(scope, rng.below(all.len() as u64 + 1), 0, fold)
+                .unwrap();
+        }
+    };
+    for round in 0..80 {
+        let scope = round.to_string();
+        let mut all: Vec<Vec<u8>> = Vec::new();
+        for _ in 0..rng.below(20) {
+            append(&mut rng, &scope, &mut all);
+        }
+        let after = rng.below(all.len() as u64 + 1);
+        let mut reader = Reader { last: after };
+        let mut state = all[..after as usize].concat();
+        let limit = 1 + rng.below(5) as usize;
+        loop {
+            let page = s.read(&scope, reader.last, limit).unwrap();
+            assert!(page.events.len() <= limit);
+            let more = page.more;
+            apply(&mut reader, &mut state, page);
+            if !more {
+                break;
+            }
+            if rng.below(2) == 0 {
+                append(&mut rng, &scope, &mut all);
+            }
+        }
+        assert_eq!(state, all.concat());
+        assert_eq!(reader.last, all.len() as u64);
+    }
+}
+
+#[test]
 fn deduplication_survives_compaction_within_the_retry_window() {
     let db = TempDb::new("window");
     let s = Store::open(db.path()).unwrap();
@@ -62,6 +178,67 @@ fn deduplication_survives_compaction_within_the_retry_window() {
     s.compact("board", 2, 1_500, fold).unwrap();
     assert_eq!(s.append("board", "u", "b", b"2", 3_000).unwrap(), 2);
     assert_eq!(s.append("board", "u", "a", b"1", 3_000).unwrap(), 3);
+}
+
+#[test]
+fn reconnect_misses_nothing() {
+    let mut rng = Rng(42);
+    let db = TempDb::new("reconnect");
+    let s = Store::open(db.path()).unwrap();
+    for round in 0..200 {
+        let scope = round.to_string();
+        let mut all: Vec<u8> = Vec::new();
+        let away = rng.below(10);
+        for i in 0..away {
+            all.push(i as u8);
+            s.append(&scope, "u", &i.to_string(), &[i as u8], 0)
+                .unwrap();
+        }
+        let mut reader = Reader { last: away };
+        let mut state = all.clone();
+        let total = away + 1 + rng.below(20);
+        let mut live: Vec<Event<Vec<u8>>> = Vec::new();
+        let mut pending = Some(s.read(&scope, reader.last, ALL).unwrap());
+        let mut n = away;
+        while n < total || !live.is_empty() || pending.is_some() {
+            match rng.below(4) {
+                0 if n < total => {
+                    let seq = s
+                        .append(&scope, "u", &n.to_string(), &[n as u8], 0)
+                        .unwrap();
+                    all.push(n as u8);
+                    n += 1;
+                    if rng.below(3) != 0 {
+                        let e = s.read(&scope, seq - 1, ALL).unwrap().events.remove(0);
+                        live.push(e.clone());
+                        if rng.below(4) == 0 {
+                            live.push(e);
+                        }
+                    }
+                    if rng.below(8) == 0 {
+                        s.compact(&scope, rng.below(n + 1), 0, fold).unwrap();
+                    }
+                }
+                1 if !live.is_empty() => {
+                    let e = live.remove(rng.below(live.len() as u64) as usize);
+                    match reader.offer(e.seq) {
+                        Offer::Apply => state.extend_from_slice(&e.payload),
+                        Offer::Ignore => {}
+                        Offer::Gap if pending.is_none() => {
+                            pending = Some(s.read(&scope, reader.last, ALL).unwrap())
+                        }
+                        Offer::Gap => {}
+                    }
+                }
+                2 if pending.is_some() => apply(&mut reader, &mut state, pending.take().unwrap()),
+                _ => {}
+            }
+        }
+        let c = s.read(&scope, reader.last, ALL).unwrap();
+        apply(&mut reader, &mut state, c);
+        assert_eq!(state, all);
+        assert_eq!(reader.last, total);
+    }
 }
 
 #[test]
