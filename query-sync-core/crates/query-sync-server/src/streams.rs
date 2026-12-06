@@ -59,11 +59,8 @@ pub(crate) fn subscribe(
 }
 
 fn broadcast(sc: &mut Scope, seq: u64, event: &Message) {
-    let event = encode(event);
-    for m in sc.members.values_mut() {
-        deliver(m, seq, &event);
-    }
-    sc.tail = Some((seq, event));
+    sc.tail = Some((seq, encode(event)));
+    resend(sc);
 }
 
 pub(crate) fn resend(sc: &mut Scope) {
