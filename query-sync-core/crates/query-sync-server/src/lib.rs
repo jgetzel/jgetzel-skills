@@ -11,8 +11,9 @@ use query_sync_sqlite::Store;
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::ops::Deref;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::{TcpListener, TcpStream};
@@ -129,6 +130,7 @@ struct Scope {
     room: Room<Value>,
     members: HashMap<u64, Member>,
     decisions: Decisions,
+    tail: Option<(u64, Utf8Bytes)>,
 }
 
 impl Scope {
@@ -137,6 +139,7 @@ impl Scope {
             room: Room::new(ROOM_TIMEOUT_MS),
             members: HashMap::new(),
             decisions: HashMap::new(),
+            tail: None,
         }
     }
 
@@ -183,7 +186,20 @@ impl Scope {
     }
 }
 
-type Shared = Arc<AsyncMutex<Scope>>;
+struct Slot {
+    ticking: AtomicBool,
+    scope: AsyncMutex<Scope>,
+}
+
+impl Deref for Slot {
+    type Target = AsyncMutex<Scope>;
+
+    fn deref(&self) -> &AsyncMutex<Scope> {
+        &self.scope
+    }
+}
+
+type Shared = Arc<Slot>;
 
 pub struct Server {
     secret: Vec<u8>,
@@ -213,6 +229,13 @@ fn denied(scope: String, reason: impl ToString) -> Message {
         scope,
         reason: reason.to_string(),
     }
+}
+
+fn closing(peer: &Peer, e: &Error) {
+    eprintln!(
+        "query-sync-server: closing connection {} after a store error: {e}",
+        peer.id
+    );
 }
 
 fn route(req: &Request) -> Option<(&String, Gate)> {
@@ -273,7 +296,12 @@ impl Server {
         let mut scopes = self.scopes.lock().unwrap();
         scopes
             .entry(scope.to_string())
-            .or_insert_with(|| Arc::new(AsyncMutex::new(Scope::new())))
+            .or_insert_with(|| {
+                Arc::new(Slot {
+                    ticking: AtomicBool::new(false),
+                    scope: AsyncMutex::new(Scope::new()),
+                })
+            })
             .clone()
     }
 
@@ -390,10 +418,12 @@ impl Server {
                     let m = s.pull(&p.user, scope.clone(), since, &queries, &pending)?;
                     s.reply_in(sc, &p.user, &scope, m, permit)
                 };
-                if !matches!(spawn_blocking(pulled).await, Ok(Ok(()))) {
-                    break;
+                match spawn_blocking(pulled).await {
+                    Ok(Ok(())) => continue,
+                    Ok(Err(e)) => closing(&peer, &e),
+                    Err(_) => {}
                 }
-                continue;
+                break;
             }
             let Some((scope, _)) = route(&req) else {
                 permit.send(encode(&denied(String::new(), "already welcomed")));
@@ -432,7 +462,11 @@ impl Server {
                         scopes.insert(name, sc);
                     }
                 }
-                _ => break,
+                Ok(Err(e)) => {
+                    closing(&peer, &e);
+                    break;
+                }
+                Err(_) => break,
             }
         }
         writer.abort();

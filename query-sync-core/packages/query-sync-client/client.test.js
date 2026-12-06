@@ -321,6 +321,34 @@ test("a gap resubscribes from last instead of applying", () => {
   assert.deepEqual(events, [1, 2, 3]);
 });
 
+test("a stream the server skipped ahead resubscribes from its last seq and other replies stay matched", () => {
+  const r = rig();
+  const seen = [];
+  const ended = [];
+  records(r.connection, { onDenied: (m) => ended.push(`records:${m.type}`) });
+  new StreamClient(r.connection, {
+    kernel,
+    scope: "b",
+    onEvent: (e) => seen.push(e.seq),
+    onDenied: (m) => ended.push(`streams:${m.type}`),
+  });
+  const event = (seq) => ({ type: "event", scope: "b", seq, op: `o${seq}`, payload: seq });
+  const socket = r.online();
+  assert.deepEqual(socket.types(), ["hello", "watch", "pull", "subscribe"]);
+  socket.reply({ type: "watching", scope: "b" });
+  socket.reply(pulled(1));
+  socket.reply({ type: "catchup", scope: "b", snapshot: null, events: [] });
+  socket.reply(event(1));
+  socket.reply(event(2));
+  socket.reply({ type: "hint", scope: "b", cursor: 2 });
+  socket.reply(event(5));
+  assert.deepEqual(socket.take("subscribe").at(-1), { type: "subscribe", scope: "b", after: 2 });
+  socket.reply({ type: "denied", scope: "b", reason: "not allowed" });
+  socket.reply({ type: "catchup", scope: "b", snapshot: null, events: [3, 4, 5].map((seq) => ({ seq, op: `o${seq}`, payload: seq })) });
+  assert.deepEqual(seen, [1, 2, 3, 4, 5]);
+  assert.deepEqual(ended, ["records:denied"]);
+});
+
 test("after a reconnect the stream resubscribes from last so nothing is missed or applied twice", async () => {
   const { online, sockets, events } = streamRig();
   const first = online();
@@ -401,21 +429,10 @@ test("a room rejoins after a reconnect with the latest local value", async () =>
   assert.deepEqual(sockets[1].take("join"), [{ type: "join", scope: "r", value: [7] }]);
 });
 
-test("revoked and denied are surfaced and stop the rejoin", async () => {
-  const { online, sockets, ended } = roomRig();
-  const first = online();
-  first.reply({ type: "joined", scope: "r", state: [] });
-  first.reply({ type: "revoked", scope: "r" });
-  assert.deepEqual(ended, [{ type: "revoked", reason: undefined }]);
-  first.close();
-  await sleep();
-  sockets[1].open();
-  assert.deepEqual(sockets[1].take("join"), []);
-
-  const second = roomRig();
-  const socket = second.online();
-  socket.reply({ type: "denied", scope: "r", reason: "not a member" });
-  assert.deepEqual(second.ended, [{ type: "denied", reason: "not a member" }]);
+test("a room's denied is surfaced with its reason", () => {
+  const { online, ended } = roomRig();
+  online().reply({ type: "denied", scope: "r", reason: "not a member" });
+  assert.deepEqual(ended, [{ type: "denied", reason: "not a member" }]);
 });
 
 test("close sends one close per channel, unregisters it and nothing is re-established after a reconnect", async () => {

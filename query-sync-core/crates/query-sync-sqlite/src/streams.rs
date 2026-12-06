@@ -40,6 +40,7 @@ pub(crate) fn read(
     scope: &str,
     after: u64,
     limit: usize,
+    bytes: usize,
 ) -> Result<Catchup<Vec<u8>, Vec<u8>>> {
     let snapshot = tx
         .prepare_cached(
@@ -53,9 +54,8 @@ pub(crate) fn read(
         })
         .optional()?;
     let after = snapshot.as_ref().map_or(after, |s| s.seq);
-    let mut events = events_between(tx, scope, after, u64::MAX, (limit as u64).saturating_add(1))?;
-    let more = events.len() > limit;
-    events.truncate(limit);
+    let (upto, more) = page_end(tx, scope, after, limit, bytes)?;
+    let events = events_between(tx, scope, after, upto)?;
     Ok(Catchup {
         snapshot,
         events,
@@ -79,7 +79,7 @@ pub(crate) fn compact(
     };
     let upto = upto.min(head);
     if upto > from {
-        let events = events_between(tx, scope, from, upto, u64::MAX)?;
+        let events = events_between(tx, scope, from, upto)?;
         let state = fold(prev, &events);
         tx.prepare_cached("UPDATE stream_scopes SET snap_seq = ?2, snap = ?3 WHERE scope = ?1")?
             .execute(params![scope, upto, state])?;
@@ -91,18 +91,39 @@ pub(crate) fn compact(
     Ok(())
 }
 
+fn page_end(
+    tx: &Connection,
+    scope: &str,
+    after: u64,
+    limit: usize,
+    bytes: usize,
+) -> Result<(u64, bool)> {
+    let mut st = tx.prepare_cached(
+        "SELECT seq, length(payload) FROM stream_events WHERE scope = ?1 AND seq > ?2 ORDER BY seq",
+    )?;
+    let mut rows = st.query(params![scope, sql(after)])?;
+    let (mut upto, mut n, mut used) = (after, 0, 0usize);
+    while let Some(r) = rows.next()? {
+        let (seq, len): (u64, usize) = (r.get(0)?, r.get(1)?);
+        if n == limit || (n > 0 && used.saturating_add(len) > bytes) {
+            return Ok((upto, true));
+        }
+        (upto, n, used) = (seq, n + 1, used.saturating_add(len));
+    }
+    Ok((upto, false))
+}
+
 fn events_between(
     conn: &Connection,
     scope: &str,
     after: u64,
     upto: u64,
-    limit: u64,
 ) -> Result<Vec<Event<Vec<u8>>>> {
     let mut stmt = conn.prepare_cached(
         "SELECT seq, op, payload FROM stream_events
-         WHERE scope = ?1 AND seq > ?2 AND seq <= ?3 ORDER BY seq LIMIT ?4",
+         WHERE scope = ?1 AND seq > ?2 AND seq <= ?3 ORDER BY seq",
     )?;
-    let rows = stmt.query_map(params![scope, sql(after), sql(upto), sql(limit)], |r| {
+    let rows = stmt.query_map(params![scope, sql(after), sql(upto)], |r| {
         Ok(Event {
             seq: r.get(0)?,
             op: r.get(1)?,

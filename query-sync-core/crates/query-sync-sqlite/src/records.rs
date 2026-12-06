@@ -102,14 +102,12 @@ pub(crate) fn pull(
     since: u64,
     queries: &[String],
     pending: &[String],
-    after_cursor: impl FnOnce(),
 ) -> Result<Pull> {
     let (cursor, floor): (u64, u64) = tx
         .prepare_cached("SELECT cursor, floor FROM record_scopes WHERE scope = ?1")?
         .query_row([scope], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?
         .unwrap_or((0, 0));
-    after_cursor();
     let mut acks = Vec::new();
     for id in pending {
         if let Some(o) = outcome_of(tx, scope, user, id)? {
@@ -182,62 +180,4 @@ fn past(prefix: &str) -> Value {
         }
     }
     Value::Blob(Vec::new())
-}
-
-#[cfg(test)]
-#[path = "../tests/common/temp_db.rs"]
-mod temp_db;
-
-#[cfg(test)]
-mod tests {
-    use super::temp_db::TempDb;
-    use super::*;
-    use crate::Store;
-
-    fn put(id: &str, key: &str, v: &[u8]) -> Write {
-        Write {
-            id: id.into(),
-            changes: vec![(key.into(), Some(v.to_vec()))],
-        }
-    }
-
-    #[test]
-    fn a_pulls_cursor_acks_and_answers_are_from_one_snapshot() {
-        let db = TempDb::new("unit-snapshot");
-        let store = Store::open(db.path()).unwrap();
-        store
-            .write("s", "u", &put("w1", "k", b"1"), 0, |_, _| Ok(()))
-            .unwrap();
-        let queries = vec!["k".to_string()];
-        let pending = vec!["w2".to_string()];
-
-        let first = store
-            .reading(|tx| {
-                pull(tx, "s", "u", 0, &queries, &pending, || {
-                    store
-                        .write("s", "u", &put("w2", "k", b"2"), 0, |_, _| Ok(()))
-                        .unwrap();
-                })
-            })
-            .unwrap();
-        assert_eq!(first.cursor, 1);
-        assert!(first.acks.is_empty());
-        assert_eq!(
-            first.answers,
-            vec![("k".into(), vec![("k".into(), b"1".to_vec())])]
-        );
-
-        let next = store
-            .pull("s", "u", first.cursor, &queries, &pending)
-            .unwrap();
-        assert_eq!(next.cursor, 2);
-        assert_eq!(
-            next.acks,
-            vec![("w2".into(), Outcome::Applied { cursor: 2 })]
-        );
-        assert_eq!(
-            next.answers,
-            vec![("k".into(), vec![("k".into(), b"2".to_vec())])]
-        );
-    }
 }

@@ -170,6 +170,19 @@ fn cursor(m: &Message) -> u64 {
     }
 }
 
+fn applied(m: &Message) {
+    assert!(
+        matches!(
+            m,
+            Message::Pushed {
+                outcome: Outcome::Applied { .. },
+                ..
+            }
+        ),
+        "{m:?}"
+    );
+}
+
 fn answer(m: &Message) -> Vec<(String, Value)> {
     match m {
         Message::Pulled { answers, .. } => answers.iter().flat_map(|(_, a)| a.clone()).collect(),
@@ -440,6 +453,35 @@ async fn a_join_gets_current_room_state() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_stale_room_update_cannot_overwrite_a_newer_one() {
+    let env = start("stale", "hall", &["ann", "bob"]).await;
+    let mut ann = env.client("ann").await;
+    ann.ask(join("hall", json!(0))).await;
+    let mut bob = env.client("bob").await;
+    bob.ask(join("hall", json!(0))).await;
+    let mut seen = Vec::new();
+    for (counter, value) in [(2, 2), (1, 1), (3, 3)] {
+        let update = Request::Update {
+            scope: "hall".into(),
+            counter,
+            value: json!(value),
+        };
+        bob.send(update).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    while seen.last() != Some(&json!(3)) {
+        let (changed, _) = room_of(&ann.until(|m| matches!(m, Message::Room { .. })).await);
+        seen.extend(
+            changed
+                .into_iter()
+                .filter(|(p, _)| p == "bob")
+                .map(|(_, v)| v),
+        );
+    }
+    assert!(!seen.contains(&json!(1)), "{seen:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_disconnect_is_seen_by_the_others_as_a_leave() {
     let env = start("leave", "hall", &["ann", "bob"]).await;
     let mut ann = env.client("ann").await;
@@ -510,13 +552,7 @@ async fn a_non_members_push_is_denied_and_not_remembered() {
     let mut app = env.client(APP).await;
     app.ask(push("s", "admit-eve", "members/eve", Some(json!(true))))
         .await;
-    assert!(matches!(
-        eve.ask(push("s", "w-eve", "doc/x", Some(json!(1)))).await,
-        Message::Pushed {
-            outcome: Outcome::Applied { .. },
-            ..
-        }
-    ));
+    applied(&eve.ask(push("s", "w-eve", "doc/x", Some(json!(1)))).await);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -535,22 +571,12 @@ async fn only_the_app_writes_membership_by_default() {
             }
         ));
     }
-    assert!(matches!(
-        ann.ask(push("s", "doc", "doc/x", Some(json!(1)))).await,
-        Message::Pushed {
-            outcome: Outcome::Applied { .. },
-            ..
-        }
-    ));
+    applied(&ann.ask(push("s", "doc", "doc/x", Some(json!(1)))).await);
     let mut app = env.client(APP).await;
-    assert!(matches!(
-        app.ask(push("s", "app-add-eve", "members/eve", Some(json!(true))))
+    applied(
+        &app.ask(push("s", "app-add-eve", "members/eve", Some(json!(true))))
             .await,
-        Message::Pushed {
-            outcome: Outcome::Applied { .. },
-            ..
-        }
-    ));
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -653,13 +679,7 @@ async fn admit(env: &Env, scope: &str, users: &[String]) {
             changes,
         })
         .await;
-    assert!(matches!(
-        admitted,
-        Message::Pushed {
-            outcome: Outcome::Applied { .. },
-            ..
-        }
-    ));
+    applied(&admitted);
 }
 
 fn names(prefix: &str, n: usize) -> Vec<String> {
@@ -689,13 +709,7 @@ async fn concurrent_writers_on_several_scopes_lose_no_update() {
                 for i in 0..N {
                     let key = format!("doc/{w}-{i}");
                     let pushed = c.ask(push(&scope, &key, &key, Some(json!(i)))).await;
-                    assert!(matches!(
-                        pushed,
-                        Message::Pushed {
-                            outcome: Outcome::Applied { .. },
-                            ..
-                        }
-                    ));
+                    applied(&pushed);
                     seqs.push(seq(&c.ask(append(&scope, &key)).await));
                 }
                 (scope, seqs)
@@ -736,6 +750,135 @@ async fn concurrent_writers_on_several_scopes_lose_no_update() {
     }
 }
 
+async fn follow(
+    c: &mut Client,
+    scope: &str,
+    seen: &mut Vec<u64>,
+    total: u64,
+    waiting: u32,
+) -> bool {
+    let mut waiting = waiting;
+    while let Some(m) = c.recv().await {
+        let last = seen.last().copied().unwrap_or(0);
+        match m {
+            Message::Catchup { events, more, .. } => {
+                waiting -= 1;
+                seen.extend(events.iter().map(|e| e.seq).filter(|&s| s > last));
+                if more && waiting == 0 {
+                    c.send(subscribe(scope, seen.last().copied().unwrap_or(0)))
+                        .await;
+                    waiting += 1;
+                }
+            }
+            Message::Event { event, .. } if waiting == 0 && event.seq == last + 1 => {
+                seen.push(event.seq)
+            }
+            Message::Event { event, .. } if waiting == 0 && event.seq > last + 1 => {
+                c.send(subscribe(scope, last)).await;
+                waiting += 1;
+            }
+            _ => {}
+        }
+        if seen.last().copied().unwrap_or(0) >= total {
+            return true;
+        }
+    }
+    false
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_catch_up_of_large_events_comes_in_pages_within_the_byte_budget_without_gap_or_duplicate()
+{
+    const N: u64 = 30;
+    const PAGE_BYTES: usize = 1 << 20;
+    let env = start("page-bytes", "s", &["ann", "bob"]).await;
+    let mut ann = env.client("ann").await;
+    let big = "x".repeat(200 * 1024);
+    for i in 0..N {
+        ann.ask(Request::Append {
+            scope: "s".into(),
+            op: format!("o{i}"),
+            payload: json!([i, big]),
+        })
+        .await;
+    }
+    let mut bob = env.client("bob").await;
+    let (mut seen, mut pages) = (Vec::new(), 0);
+    let mut more = true;
+    while more {
+        let after = seen.last().copied().unwrap_or(0);
+        let Message::Catchup {
+            events, more: m, ..
+        } = bob.ask(subscribe("s", after)).await
+        else {
+            panic!("no catchup");
+        };
+        let bytes: usize = events
+            .iter()
+            .map(|e| serde_json::to_vec(&e.payload).unwrap().len())
+            .sum();
+        assert!(events.len() == 1 || bytes <= PAGE_BYTES, "{bytes}");
+        seen.extend(events.iter().map(|e| e.seq));
+        (more, pages) = (m, pages + 1);
+    }
+    assert_eq!(seen, (1..=N).collect::<Vec<_>>());
+    assert!(pages > 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_stream_subscriber_keeps_its_room_session_and_watch_and_catches_up_without_gap_or_duplicate(
+) {
+    const N: u64 = 800;
+    let env = start("slow-sub", "s", &["ann", "bob"]).await;
+    let mut ann = env.client("ann").await;
+    ann.ask(join("s", json!(0))).await;
+    let mut bob = env.client("bob").await;
+    bob.ask(watch("s")).await;
+    bob.ask(join("s", json!(0))).await;
+    assert!(matches!(
+        bob.ask(subscribe("s", 0)).await,
+        Message::Catchup { .. }
+    ));
+
+    let big = "x".repeat(16 * 1024);
+    for i in 0..N {
+        let payload = json!([i, big]);
+        let op = format!("o{i}");
+        ann.ask(Request::Append {
+            scope: "s".into(),
+            op,
+            payload,
+        })
+        .await;
+        if i % 20 == 0 {
+            assert!(env.server.backlog().await <= 2 * QUEUE);
+        }
+    }
+
+    let mut seen = Vec::new();
+    assert!(follow(&mut bob, "s", &mut seen, N, 0).await);
+    assert_eq!(seen, (1..=N).collect::<Vec<_>>());
+
+    let c = cursor(&ann.ask(push("s", "w1", "doc/x", Some(json!(1)))).await);
+    bob.until(|m| {
+        m == &Message::Hint {
+            scope: "s".into(),
+            cursor: c,
+        }
+    })
+    .await;
+    bob.send(Request::Update {
+        scope: "s".into(),
+        counter: 1,
+        value: json!("still here"),
+    })
+    .await;
+    ann.until(|m| {
+        matches!(m, Message::Room { changed, .. } if changed.iter().any(|(p, v)| p == "bob" && v == &json!("still here")))
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_subscriber_that_joins_during_a_burst_of_appends_sees_no_gap_and_no_duplicate() {
     const WRITERS: usize = 4;
@@ -769,20 +912,8 @@ async fn a_subscriber_that_joins_during_a_burst_of_appends_sees_no_gap_and_no_du
                 let mut c = env.client(&r).await;
                 c.send(subscribe("feed", seen.last().copied().unwrap_or(0)))
                     .await;
-                while let Some(m) = c.recv().await {
-                    match m {
-                        Message::Catchup { events, more, .. } => {
-                            seen.extend(events.iter().map(|e| e.seq));
-                            if more {
-                                c.send(subscribe("feed", seen.last().copied().unwrap_or(0)))
-                                    .await;
-                            }
-                        }
-                        m => seen.push(seq(&m)),
-                    }
-                    if seen.last().copied().unwrap_or(0) >= total {
-                        return (r, seen);
-                    }
+                if follow(&mut c, "feed", &mut seen, total, 1).await {
+                    return (r, seen);
                 }
             }
         }));
@@ -859,13 +990,7 @@ async fn a_revoked_member_receives_nothing_committed_after_the_revocation_under_
                 None,
             ))
             .await;
-        assert!(matches!(
-            revoked,
-            Message::Pushed {
-                outcome: Outcome::Applied { .. },
-                ..
-            }
-        ));
+        applied(&revoked);
     }
     for l in listening {
         l.await.unwrap();
@@ -963,13 +1088,7 @@ async fn a_scope_stuck_behind_a_slow_write_does_not_delay_room_delivery_in_anoth
         .expect("room delivery in b while a waits on the store");
 
     db.execute_batch("COMMIT").unwrap();
-    assert!(matches!(
-        ann.next().await,
-        Message::Pushed {
-            outcome: Outcome::Applied { .. },
-            ..
-        }
-    ));
+    applied(&ann.next().await);
 }
 
 fn reason(m: &Message) -> &str {
@@ -991,14 +1110,10 @@ async fn a_connection_is_limited_to_max_scopes_memberships_and_nothing_else_coun
     }
     let mut app = env.client(APP).await;
     for i in 0..MAX_SCOPES + 50 {
-        assert!(matches!(
-            app.ask(push(&format!("p{i}"), "w", "doc/x", Some(json!(i))))
+        applied(
+            &app.ask(push(&format!("p{i}"), "w", "doc/x", Some(json!(i))))
                 .await,
-            Message::Pushed {
-                outcome: Outcome::Applied { .. },
-                ..
-            }
-        ));
+        );
     }
     app.ask(push("s", "admit-eve", "members/eve", Some(json!(true))))
         .await;
