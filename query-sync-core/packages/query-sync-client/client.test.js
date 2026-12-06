@@ -346,7 +346,9 @@ test("a stream the server skipped ahead resubscribes from its last seq and other
   socket.reply({ type: "denied", scope: "b", reason: "not allowed" });
   socket.reply({ type: "catchup", scope: "b", snapshot: null, events: [3, 4, 5].map((seq) => ({ seq, op: `o${seq}`, payload: seq })) });
   assert.deepEqual(seen, [1, 2, 3, 4, 5]);
-  assert.deepEqual(ended, ["records:denied"]);
+  assert.deepEqual(ended, []);
+  socket.reply({ type: "hint", scope: "b", cursor: 3 });
+  assert.equal(socket.take("pull").length, 3);
 });
 
 test("after a reconnect the stream resubscribes from last so nothing is missed or applied twice", async () => {
@@ -511,6 +513,36 @@ test("after revoked or denied a channel drops itself and is not re-established",
   await sleep();
   r.sockets[1].open();
   assert.deepEqual(r.sockets[1].types(), ["hello"]);
+});
+
+test("a denied append rejects that append and the subscription keeps applying events", async () => {
+  const { online, stream, events } = streamRig();
+  const socket = online();
+  socket.reply({ type: "catchup", scope: "s", events: [], more: false });
+  const appended = stream.append("x");
+  socket.reply({ type: "denied", scope: "s", reason: "not allowed" });
+  await assert.rejects(appended, /denied/);
+  socket.reply(ev(1));
+  assert.deepEqual(events, [1]);
+  assert.equal(stream.connection.channels.size, 1);
+});
+
+test("a denied push is that write's refusal, a denied pull fails only that pull, and the watch stays", async () => {
+  const r = rig();
+  const refused = [];
+  const denied = [];
+  const recs = records(r.connection, { onRefused: (w) => refused.push([w.id, w.reason]), onDenied: (m) => denied.push(m) });
+  const socket = r.online();
+  socket.reply({ type: "watching", scope: "b" });
+  const id = recs.push([["doc/x", 1]]);
+  const settled = recs.settled(id);
+  socket.reply({ type: "denied", scope: "b", reason: "not allowed" });
+  socket.reply({ type: "denied", scope: "b", reason: "not allowed" });
+  assert.deepEqual(refused, [["w1", "not allowed"]]);
+  assert.deepEqual(await settled, { refused: { reason: "not allowed" } });
+  assert.deepEqual([denied, recs.outbox, r.connection.channels.size], [[], [], 1]);
+  socket.reply({ type: "hint", scope: "b", cursor: 3 });
+  assert.equal(socket.take("pull").length, 2);
 });
 
 test("a pulled that arrives after revoked is dropped", () => {

@@ -75,7 +75,7 @@ export class Connection {
   send(request) {
     if (!this.up) return false;
     if (request.type !== "update") {
-      this.expected.push({ kind: REQUEST_OWNER[request.type] ?? request.kind, scope: request.scope });
+      this.expected.push({ kind: REQUEST_OWNER[request.type] ?? request.kind, scope: request.scope, request });
     }
     this.ws.send(JSON.stringify(request));
     return true;
@@ -100,7 +100,7 @@ export class Connection {
       const head = this.expected[0];
       if (head?.scope === msg.scope) {
         this.expected.shift();
-        this.channels.get(`${head.kind}:${head.scope}`)?.handle(msg);
+        this.channels.get(`${head.kind}:${head.scope}`)?.handle(msg, head.request);
       } else {
         this.inScope(msg.scope).forEach((channel) => channel.handle(msg));
       }

@@ -67,7 +67,7 @@ export class StreamClient {
     return offer !== "gap";
   }
 
-  handle(msg) {
+  handle(msg, request) {
     if (msg.type === "appended") {
       this.ops.get(msg.op)?.resolve(msg.seq);
       this.ops.delete(msg.op);
@@ -81,6 +81,9 @@ export class StreamClient {
       if (whole && msg.more && this.waiting === 0) this.subscribe();
     } else if (msg.type === "event") {
       if (this.waiting === 0) this.apply(msg);
+    } else if (msg.type === "denied" && request?.type === "append") {
+      this.ops.get(request.op)?.reject(new Error(`append ${request.op} denied: ${msg.reason}`));
+      this.ops.delete(request.op);
     } else {
       this.waiting = 0;
       this.end();
