@@ -1,10 +1,13 @@
+#[path = "../../query-sync-sqlite/tests/common/temp_db.rs"]
+mod temp_db;
+
 use futures_util::{SinkExt, StreamExt};
 use query_sync_server::wire::{Message, Outcome, Request};
 use query_sync_server::{members, mint, now_ms, Server, APP, QUEUE, ROOM_TIMEOUT_MS};
 use serde_json::{json, Value};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+use temp_db::TempDb;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::Message as Frame;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
@@ -16,26 +19,20 @@ type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 struct Env {
     server: Arc<Server>,
     url: String,
-    db: PathBuf,
-}
-
-impl Drop for Env {
-    fn drop(&mut self) {
-        for suffix in ["", "-wal", "-shm"] {
-            let mut p = self.db.clone().into_os_string();
-            p.push(suffix);
-            let _ = std::fs::remove_file(p);
-        }
-    }
+    _db: TempDb,
 }
 
 async fn start(name: &str, scope: &str, users: &[&str]) -> Env {
-    let db = std::env::temp_dir().join(format!("qss-server-{}-{name}.db", std::process::id()));
-    let server = Server::new(&db, SECRET.to_vec(), members).unwrap();
+    let db = TempDb::new(&format!("server-{name}"));
+    let server = Server::new(db.path(), SECRET.to_vec(), members).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}", listener.local_addr().unwrap());
     tokio::spawn(server.clone().run(listener));
-    let env = Env { server, url, db };
+    let env = Env {
+        server,
+        url,
+        _db: db,
+    };
     let mut app = env.client(APP).await;
     let changes = users
         .iter()
