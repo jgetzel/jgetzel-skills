@@ -34,6 +34,7 @@ pub const PING_MS: u64 = 10_000;
 pub const ROOM_TIMEOUT_MS: u64 = 30_000;
 pub const READ_BUFFER: usize = 4 * 1024;
 pub const MAX_MESSAGE: usize = 1 << 20;
+pub const MAX_SCOPES: usize = 256;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Action<'a> {
@@ -339,20 +340,24 @@ impl Server {
                 permit.send(encode(&denied(String::new(), "already welcomed")));
                 continue;
             };
-            let sc = match scopes.get(scope) {
-                Some(sc) => sc.clone(),
-                None => {
-                    let sc = self.scope(scope);
-                    scopes.insert(scope.clone(), sc.clone());
-                    sc
+            let (sc, new) = match scopes.get(scope) {
+                Some(sc) => (sc.clone(), None),
+                None if scopes.len() >= MAX_SCOPES => {
+                    permit.send(encode(&denied(scope.clone(), "too many scopes")));
+                    continue;
                 }
+                None => (self.scope(scope), Some(scope.clone())),
             };
-            let (s, p) = (self.clone(), peer.clone());
-            if !matches!(
-                spawn_blocking(move || s.handle(&p, &mut sc.blocking_lock(), req, permit)).await,
-                Ok(Ok(()))
-            ) {
-                break;
+            let (s, p, shared) = (self.clone(), peer.clone(), sc.clone());
+            match spawn_blocking(move || s.handle(&p, &mut shared.blocking_lock(), req, permit))
+                .await
+            {
+                Ok(Ok(allowed)) => {
+                    if let Some(name) = new.filter(|_| allowed) {
+                        scopes.insert(name, sc);
+                    }
+                }
+                _ => break,
             }
         }
         writer.abort();
@@ -395,7 +400,7 @@ impl Server {
         sc: &mut Scope,
         req: Request,
         reply: OwnedPermit<Utf8Bytes>,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         let user = &peer.user[..];
         let now = now_ms();
         let gate = match &req {
@@ -410,7 +415,7 @@ impl Server {
         if let Some((scope, gate)) = gate {
             if !self.allowed(&self.store, &mut sc.decisions, user, scope, gate)? {
                 reply.send(encode(&denied(scope.clone(), "not allowed")));
-                return Ok(());
+                return Ok(false);
             }
         }
         let msg = match req {
@@ -432,10 +437,10 @@ impl Server {
             Request::Join { scope, value } => rooms::join(sc, peer, scope, value, now),
             Request::Update { counter, value, .. } => {
                 rooms::update(sc, peer, counter, value, now);
-                return Ok(());
+                return Ok(true);
             }
         };
         reply.send(encode(&msg));
-        Ok(())
+        Ok(true)
     }
 }

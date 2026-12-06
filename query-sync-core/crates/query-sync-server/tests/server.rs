@@ -4,7 +4,8 @@ mod temp_db;
 use futures_util::{SinkExt, StreamExt};
 use query_sync_server::wire::{Message, Outcome, Request};
 use query_sync_server::{
-    members, mint, now_ms, Action, Policy, Server, APP, MAX_MESSAGE, QUEUE, ROOM_TIMEOUT_MS,
+    members, mint, now_ms, Action, Policy, Server, APP, MAX_MESSAGE, MAX_SCOPES, QUEUE,
+    ROOM_TIMEOUT_MS,
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -922,5 +923,46 @@ async fn a_scope_stuck_behind_a_slow_write_does_not_delay_room_delivery_in_anoth
             outcome: Outcome::Applied { .. },
             ..
         }
+    ));
+}
+
+fn reason(m: &Message) -> &str {
+    match m {
+        Message::Denied { reason, .. } => reason,
+        m => panic!("not denied: {m:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_is_limited_to_max_scopes_and_denied_requests_do_not_count() {
+    let env = start("max-scopes", "s", &[]).await;
+    let mut eve = env.client("eve").await;
+    for i in 0..MAX_SCOPES + 50 {
+        assert_eq!(
+            reason(&eve.ask(pull(&format!("x{i}"), 0, &[])).await),
+            "not allowed"
+        );
+    }
+    let mut app = env.client(APP).await;
+    app.ask(push("s", "admit-eve", "members/eve", Some(json!(true))))
+        .await;
+    assert!(matches!(
+        eve.ask(pull("s", 0, &[])).await,
+        Message::Pulled { .. }
+    ));
+
+    for i in 1..MAX_SCOPES {
+        assert!(matches!(
+            app.ask(pull(&format!("y{i}"), 0, &[])).await,
+            Message::Pulled { .. }
+        ));
+    }
+    assert_eq!(
+        reason(&app.ask(pull("one-too-many", 0, &[])).await),
+        "too many scopes"
+    );
+    assert!(matches!(
+        app.ask(pull("s", 0, &[])).await,
+        Message::Pulled { .. }
     ));
 }
