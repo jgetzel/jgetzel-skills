@@ -477,9 +477,16 @@ async fn a_silent_participant_expires_on_timeout() {
     ann.ask(join("hall", json!(0))).await;
     let mut bob = env.client("bob").await;
     bob.ask(join("hall", json!(0))).await;
-    env.server.tick(now_ms() + ROOM_TIMEOUT_MS + 1000).await;
+    let server = env.server.clone();
+    let ticker = tokio::spawn(async move {
+        loop {
+            server.tick(now_ms() + ROOM_TIMEOUT_MS + 1000).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
     bob.until(|m| matches!(m, Message::Room { left, .. } if left.contains(&"ann".to_string())))
         .await;
+    ticker.abort();
 }
 
 async fn refused(url: &str, token: String) {
@@ -878,4 +885,42 @@ async fn a_revoked_member_receives_nothing_committed_after_the_revocation_under_
     for l in load {
         l.await.unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scope_stuck_behind_a_slow_write_does_not_delay_room_delivery_in_another_scope() {
+    let env = start("stuck", "a", &["ann", "bob", "carl"]).await;
+    admit(&env, "b", &["bob".into(), "carl".into()]).await;
+    let mut bob = env.client("bob").await;
+    bob.ask(join("b", json!(0))).await;
+    let mut carl = env.client("carl").await;
+    carl.ask(join("b", json!(0))).await;
+    let mut ann = env.client("ann").await;
+
+    let db = rusqlite::Connection::open(env._db.path()).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    ann.send(push("a", "stuck", "doc/x", Some(json!(1)))).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    carl.send(Request::Update {
+        scope: "b".into(),
+        counter: 1,
+        value: json!("moved"),
+    })
+    .await;
+    let moved = bob.until(
+        |m| matches!(m, Message::Room { changed, .. } if changed.contains(&("carl".into(), json!("moved")))),
+    );
+    tokio::time::timeout(Duration::from_secs(1), moved)
+        .await
+        .expect("room delivery in b while a waits on the store");
+
+    db.execute_batch("COMMIT").unwrap();
+    assert!(matches!(
+        ann.next().await,
+        Message::Pushed {
+            outcome: Outcome::Applied { .. },
+            ..
+        }
+    ));
 }
