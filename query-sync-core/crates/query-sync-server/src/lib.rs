@@ -11,7 +11,6 @@ use query_sync_sqlite::Store;
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::ops::Deref;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -139,8 +138,8 @@ struct Scope {
     tail: Option<(u64, Utf8Bytes)>,
 }
 
-impl Scope {
-    fn new() -> Scope {
+impl Default for Scope {
+    fn default() -> Scope {
         Scope {
             room: Room::new(ROOM_TIMEOUT_MS),
             members: HashMap::new(),
@@ -148,7 +147,9 @@ impl Scope {
             tail: None,
         }
     }
+}
 
+impl Scope {
     fn member(&mut self, peer: &Arc<Peer>) -> &mut Member {
         self.members.entry(peer.id).or_insert_with(|| Member {
             peer: peer.clone(),
@@ -192,17 +193,10 @@ impl Scope {
     }
 }
 
+#[derive(Default)]
 struct Slot {
     ticking: AtomicBool,
     scope: AsyncMutex<Scope>,
-}
-
-impl Deref for Slot {
-    type Target = AsyncMutex<Scope>;
-
-    fn deref(&self) -> &AsyncMutex<Scope> {
-        &self.scope
-    }
 }
 
 type Shared = Arc<Slot>;
@@ -308,15 +302,7 @@ impl Server {
 
     fn scope(&self, scope: &str) -> Shared {
         let mut scopes = self.scopes.lock().unwrap();
-        scopes
-            .entry(scope.to_string())
-            .or_insert_with(|| {
-                Arc::new(Slot {
-                    ticking: AtomicBool::new(false),
-                    scope: AsyncMutex::new(Scope::new()),
-                })
-            })
-            .clone()
+        scopes.entry(scope.to_string()).or_default().clone()
     }
 
     pub async fn tick(&self, now_ms: u64) {
@@ -324,21 +310,22 @@ impl Server {
             if !sc.ticking.swap(true, Ordering::AcqRel) {
                 tokio::spawn(async move {
                     let _ticking = Ticking(&sc.ticking);
-                    let mut sc = sc.lock().await;
+                    let mut sc = sc.scope.lock().await;
                     streams::resend(&mut sc);
                     rooms::tick(&scope, &mut sc, now_ms);
                 });
             }
         }
         let mut scopes = self.scopes.lock().unwrap();
-        scopes
-            .retain(|_, sc| Arc::strong_count(sc) > 1 || sc.try_lock().is_ok_and(|sc| !sc.idle()));
+        scopes.retain(|_, sc| {
+            Arc::strong_count(sc) > 1 || sc.scope.try_lock().is_ok_and(|sc| !sc.idle())
+        });
     }
 
     pub async fn backlog(&self) -> usize {
         let mut peers = HashMap::new();
         for (_, sc) in self.shared() {
-            for m in sc.lock().await.members.values() {
+            for m in sc.scope.lock().await.members.values() {
                 peers.insert(m.peer.id, m.peer.clone());
             }
         }
@@ -406,7 +393,13 @@ impl Server {
                         value,
                     }) => {
                         if let Some(sc) = scopes.get(&scope) {
-                            rooms::update(&mut *sc.lock().await, &peer, counter, value, now_ms());
+                            rooms::update(
+                                &mut *sc.scope.lock().await,
+                                &peer,
+                                counter,
+                                value,
+                                now_ms(),
+                            );
                         }
                         continue;
                     }
@@ -415,7 +408,7 @@ impl Server {
                 },
                 Some(Ok(Frame::Pong(_))) => {
                     for sc in scopes.values() {
-                        rooms::heartbeat(&mut *sc.lock().await, &peer, now_ms());
+                        rooms::heartbeat(&mut *sc.scope.lock().await, &peer, now_ms());
                     }
                     continue;
                 }
@@ -427,7 +420,7 @@ impl Server {
             };
             if let Request::Close { scope, kind } = req {
                 let remains = match scopes.get(&scope) {
-                    Some(sc) => sc.lock().await.close(peer.id, kind),
+                    Some(sc) => sc.scope.lock().await.close(peer.id, kind),
                     None => false,
                 };
                 if !remains {
@@ -466,7 +459,7 @@ impl Server {
             if joins && !scopes.contains_key(scope) && scopes.len() >= MAX_SCOPES {
                 let mut gone = Vec::new();
                 for (name, sc) in &scopes {
-                    if !sc.lock().await.members.contains_key(&peer.id) {
+                    if !sc.scope.lock().await.members.contains_key(&peer.id) {
                         gone.push(name.clone());
                     }
                 }
@@ -484,8 +477,10 @@ impl Server {
                 None => (self.scope(scope), Some(scope.clone())),
             };
             let (s, p, shared) = (self.clone(), peer.clone(), sc.clone());
-            match spawn_blocking(move || s.handle(&p, &mut shared.blocking_lock(), req, permit))
-                .await
+            match spawn_blocking(move || {
+                s.handle(&p, &mut shared.scope.blocking_lock(), req, permit)
+            })
+            .await
             {
                 Ok(Ok(allowed)) => {
                     if let Some(name) = new.filter(|_| allowed) {
@@ -501,7 +496,7 @@ impl Server {
         }
         writer.abort();
         for sc in scopes.values() {
-            sc.lock().await.end(peer.id);
+            sc.scope.lock().await.end(peer.id);
         }
     }
 
@@ -583,7 +578,7 @@ mod tests {
             tx,
             writer: tokio::spawn(async {}).abort_handle(),
         });
-        let mut g = sc.lock().await;
+        let mut g = sc.scope.lock().await;
         rooms::join(&mut g, &peer, "hall".into(), json!(0), 0);
         rooms::update(&mut g, &peer, 1, json!(1), 0);
         drop(g);
@@ -593,7 +588,7 @@ mod tests {
     #[tokio::test]
     async fn a_scope_busy_at_the_tick_instant_is_drained_by_that_tick_once_free() {
         let (server, sc, mut rx) = hall().await;
-        let busy = sc.lock().await;
+        let busy = sc.scope.lock().await;
         server.tick(0).await;
         tokio::time::sleep(Duration::from_millis(5)).await;
         assert!(rx.try_recv().is_err());
@@ -616,11 +611,11 @@ mod tests {
         .await;
         assert!(!sc.ticking.load(Ordering::Acquire));
         sc.ticking.store(true, Ordering::Release);
-        let busy = sc.lock().await;
+        let busy = sc.scope.lock().await;
         let s = sc.clone();
         let pending = tokio::spawn(async move {
             let _ticking = Ticking(&s.ticking);
-            let _ = s.lock().await;
+            let _ = s.scope.lock().await;
         });
         tokio::task::yield_now().await;
         pending.abort();
@@ -632,7 +627,7 @@ mod tests {
     #[tokio::test]
     async fn a_busy_scope_has_at_most_one_pending_tick() {
         let (server, sc, mut rx) = hall().await;
-        let busy = sc.lock().await;
+        let busy = sc.scope.lock().await;
         for _ in 0..10 {
             server.tick(0).await;
         }

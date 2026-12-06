@@ -80,7 +80,7 @@ mod tests {
             tx,
             writer: tokio::spawn(async {}).abort_handle(),
         });
-        let mut sc = Scope::new();
+        let mut sc = Scope::default();
         let s = || "s".to_string();
         sc.member(&peer).sub = Some(Sub::Live(0));
         for op in ["o1", "o2", "o3", "o1"] {
