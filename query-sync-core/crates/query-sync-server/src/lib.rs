@@ -24,7 +24,7 @@ pub use token::{mint, verify};
 
 pub const APP: &str = "@app";
 pub const QUEUE: usize = 64;
-pub const TICK_MS: u64 = 50;
+pub const TICK_MS: u64 = 20;
 pub const PING_MS: u64 = 10_000;
 pub const ROOM_TIMEOUT_MS: u64 = 30_000;
 
