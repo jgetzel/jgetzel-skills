@@ -5,6 +5,21 @@ use rusqlite::{params, Connection, OptionalExtension, Result};
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+pub(crate) fn reading<T>(tx: &Connection, scope: &str, f: impl FnOnce(Get) -> T) -> Result<T> {
+    let failed = RefCell::new(None);
+    let get = |k: &str| {
+        value(tx, scope, k).unwrap_or_else(|e| {
+            failed.replace(Some(e));
+            None
+        })
+    };
+    let out = f(&get);
+    match failed.into_inner() {
+        Some(e) => Err(e),
+        None => Ok(out),
+    }
+}
+
 pub(crate) fn write(
     tx: &Connection,
     scope: &str,
@@ -16,18 +31,7 @@ pub(crate) fn write(
     if let Some(o) = outcome_of(tx, scope, user, &w.id)? {
         return Ok(o);
     }
-    let failed = RefCell::new(None);
-    let get = |k: &str| {
-        value(tx, scope, k).unwrap_or_else(|e| {
-            failed.replace(Some(e));
-            None
-        })
-    };
-    let checked = check(w, &get);
-    if let Some(e) = failed.into_inner() {
-        return Err(e);
-    }
-    Ok(match checked {
+    Ok(match reading(tx, scope, |get| check(w, get))? {
         Err(reason) => {
             tx.prepare_cached(
                 "INSERT INTO record_dedup (scope, user, id, refused, at_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
