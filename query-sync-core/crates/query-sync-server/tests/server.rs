@@ -366,6 +366,7 @@ async fn revocation_ends_live_subscriptions_and_the_room_session_and_refuses_cat
         bob.until(|m| !matches!(m, Message::Room { .. })).await,
         Message::Revoked { scope: "s".into() }
     );
+    ann.left_soon("bob").await;
 
     ann.ask(append("s", "after")).await;
     ann.ask(push("s", "w-after", "doc/x", Some(json!(1)))).await;
@@ -386,8 +387,6 @@ async fn revocation_ends_live_subscriptions_and_the_room_session_and_refuses_cat
     assert!(matches!(bob.next().await, Message::Denied { .. }));
     bob.send(watch("s")).await;
     assert!(matches!(bob.next().await, Message::Denied { .. }));
-
-    ann.left_soon("bob").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
