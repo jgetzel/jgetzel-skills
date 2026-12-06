@@ -108,6 +108,19 @@ impl Client {
         }
     }
 
+    async fn recv(&mut self) -> Option<Message> {
+        loop {
+            match tokio::time::timeout(Duration::from_secs(10), self.0.next())
+                .await
+                .expect("a message within 10 s")
+            {
+                Some(Ok(Frame::Text(t))) => return Some(serde_json::from_str(&t).unwrap()),
+                Some(Ok(Frame::Close(_))) | Some(Err(_)) | None => return None,
+                Some(Ok(_)) => {}
+            }
+        }
+    }
+
     async fn until(&mut self, f: impl Fn(&Message) -> bool) -> Message {
         loop {
             let m = self.next().await;
@@ -788,15 +801,23 @@ async fn a_subscriber_that_joins_during_a_burst_of_appends_sees_no_gap_and_no_du
         let env = env.clone();
         readers.push(tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(3 * i as u64)).await;
-            let mut c = env.client(&r).await;
-            let mut seen = match c.ask(subscribe("feed", 0)).await {
-                Message::Catchup { events, .. } => events.iter().map(|e| e.seq).collect::<Vec<_>>(),
-                m => panic!("{m:?}"),
-            };
-            while seen.last().copied().unwrap_or(0) < total {
-                seen.push(seq(&c.next().await));
+            let mut seen: Vec<u64> = Vec::new();
+            loop {
+                let mut c = env.client(&r).await;
+                c.send(subscribe("feed", seen.last().copied().unwrap_or(0)))
+                    .await;
+                while let Some(m) = c.recv().await {
+                    match m {
+                        Message::Catchup { events, .. } => {
+                            seen.extend(events.iter().map(|e| e.seq))
+                        }
+                        m => seen.push(seq(&m)),
+                    }
+                    if seen.last().copied().unwrap_or(0) >= total {
+                        return (r, seen);
+                    }
+                }
             }
-            (r, seen)
         }));
     }
     for w in writers {
