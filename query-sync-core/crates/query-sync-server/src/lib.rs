@@ -7,7 +7,7 @@ pub mod wire;
 use futures_util::{SinkExt, StreamExt};
 use query_sync_core::records::Write;
 use query_sync_core::room::{Reader, Room};
-use query_sync_sqlite::{records::Store as Records, stream::Store as Streams};
+use query_sync_sqlite::Store;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -127,8 +127,7 @@ impl Scope {
 }
 
 struct State {
-    records: Records,
-    streams: Streams,
+    store: Store,
     scopes: HashMap<String, Scope>,
 }
 
@@ -168,8 +167,7 @@ impl Server {
             secret,
             policy,
             state: Mutex::new(State {
-                records: Records::open(db)?,
-                streams: Streams::open(db)?,
+                store: Store::open(db)?,
                 scopes: HashMap::new(),
             }),
             next: AtomicU64::new(0),
@@ -309,7 +307,7 @@ impl Server {
         }
     }
 
-    fn allowed(&self, records: &Records, user: &str, scope: &str, action: Action) -> bool {
+    fn allowed(&self, records: &Store, user: &str, scope: &str, action: Action) -> bool {
         (self.policy)(user, scope, action, &|k| {
             records.get(scope, k).ok().flatten()
         })
@@ -330,7 +328,7 @@ impl Server {
             Request::Join { scope, .. } => Some((scope, Action::Join)),
         };
         if let Some((scope, action)) = gate {
-            if !self.allowed(&st.records, user, scope, action) {
+            if !self.allowed(&st.store, user, scope, action) {
                 reply.send(encode(&denied(scope.clone(), "not allowed")));
                 return;
             }

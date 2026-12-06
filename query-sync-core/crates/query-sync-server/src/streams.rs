@@ -10,7 +10,7 @@ pub(crate) fn append(
     payload: Value,
     now: u64,
 ) -> Message {
-    match st.streams.append(&scope, &op, &bytes(&payload), now) {
+    match st.store.append(&scope, &op, &bytes(&payload), now) {
         Err(e) => denied(scope, e),
         Ok(seq) => {
             let event = Message::Event {
@@ -28,7 +28,7 @@ pub(crate) fn append(
 }
 
 pub(crate) fn subscribe(st: &mut State, peer: &Arc<Peer>, scope: String, after: u64) -> Message {
-    match st.streams.read(&scope, after) {
+    match st.store.read(&scope, after) {
         Err(e) => denied(scope, e),
         Ok(c) => {
             let last = c

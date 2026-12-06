@@ -1,8 +1,11 @@
-pub mod records;
-pub mod stream;
+mod records;
+mod stream;
 
-use rusqlite::{Connection, Result};
-use std::path::Path;
+use query_sync_core::records::{Outcome, Pull, Write};
+use query_sync_core::stream::{Catchup, Event};
+use rusqlite::{Connection, Result, TransactionBehavior};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 const SCHEMA: &str = "
@@ -47,10 +50,103 @@ CREATE TABLE IF NOT EXISTS stream_ops (
 ) WITHOUT ROWID;
 ";
 
-fn open(path: &Path) -> Result<Connection> {
+pub type Check<'a> = &'a dyn Fn(&str) -> Option<Vec<u8>>;
+
+pub struct Store {
+    path: PathBuf,
+    writer: Mutex<Connection>,
+    readers: Mutex<Vec<Connection>>,
+}
+
+impl Store {
+    pub fn open(path: impl AsRef<Path>) -> Result<Store> {
+        let path = path.as_ref().to_path_buf();
+        let writer = connect(&path)?;
+        writer.execute_batch(SCHEMA)?;
+        Ok(Store {
+            path,
+            writer: Mutex::new(writer),
+            readers: Mutex::new(Vec::new()),
+        })
+    }
+
+    pub fn write(
+        &self,
+        scope: &str,
+        w: &Write,
+        check: impl FnOnce(&Write, Check) -> std::result::Result<(), String>,
+    ) -> Result<Outcome> {
+        self.writing(|tx| records::write(tx, scope, w, check))
+    }
+
+    pub fn get(&self, scope: &str, key: &str) -> Result<Option<Vec<u8>>> {
+        self.pooled(|conn| records::value(conn, scope, key))
+    }
+
+    pub fn pull(
+        &self,
+        scope: &str,
+        since: u64,
+        queries: &[String],
+        pending: &[String],
+    ) -> Result<Pull> {
+        self.reading(|tx| records::pull(tx, scope, since, queries, pending, || {}))
+    }
+
+    pub fn append(&self, scope: &str, op: &str, payload: &[u8], now_ms: u64) -> Result<u64> {
+        self.writing(|tx| stream::append(tx, scope, op, payload, now_ms))
+    }
+
+    pub fn read(&self, scope: &str, after: u64) -> Result<Catchup<Vec<u8>, Vec<u8>>> {
+        self.reading(|tx| stream::read(tx, scope, after))
+    }
+
+    pub fn compact(
+        &self,
+        scope: &str,
+        upto: u64,
+        forget_before_ms: u64,
+        fold: impl FnOnce(Option<Vec<u8>>, &[Event<Vec<u8>>]) -> Vec<u8>,
+    ) -> Result<()> {
+        self.writing(|tx| stream::compact(tx, scope, upto, forget_before_ms, fold))
+    }
+
+    fn writing<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let mut conn = lock(&self.writer);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let out = f(&tx)?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    fn reading<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        self.pooled(|conn| {
+            let tx = conn.transaction()?;
+            let out = f(&tx)?;
+            tx.commit()?;
+            Ok(out)
+        })
+    }
+
+    fn pooled<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+        let pooled = lock(&self.readers).pop();
+        let mut conn = match pooled {
+            Some(conn) => conn,
+            None => connect(&self.path)?,
+        };
+        let out = f(&mut conn);
+        lock(&self.readers).push(conn);
+        out
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn connect(path: &Path) -> Result<Connection> {
     let conn = Connection::open(path)?;
     conn.busy_timeout(Duration::from_secs(5))?;
-    conn.execute_batch(SCHEMA)?;
     Ok(conn)
 }
 
