@@ -231,6 +231,13 @@ fn denied(scope: String, reason: impl ToString) -> Message {
     }
 }
 
+fn closing(peer: &Peer, e: &Error) {
+    eprintln!(
+        "query-sync-server: closing connection {} after a store error: {e}",
+        peer.id
+    );
+}
+
 fn route(req: &Request) -> Option<(&String, Gate)> {
     match req {
         Request::Hello { .. } | Request::Update { .. } | Request::Close { .. } => None,
@@ -411,10 +418,12 @@ impl Server {
                     let m = s.pull(&p.user, scope.clone(), since, &queries, &pending)?;
                     s.reply_in(sc, &p.user, &scope, m, permit)
                 };
-                if !matches!(spawn_blocking(pulled).await, Ok(Ok(()))) {
-                    break;
+                match spawn_blocking(pulled).await {
+                    Ok(Ok(())) => continue,
+                    Ok(Err(e)) => closing(&peer, &e),
+                    Err(_) => {}
                 }
-                continue;
+                break;
             }
             let Some((scope, _)) = route(&req) else {
                 permit.send(encode(&denied(String::new(), "already welcomed")));
@@ -453,7 +462,11 @@ impl Server {
                         scopes.insert(name, sc);
                     }
                 }
-                _ => break,
+                Ok(Err(e)) => {
+                    closing(&peer, &e);
+                    break;
+                }
+                Err(_) => break,
             }
         }
         writer.abort();

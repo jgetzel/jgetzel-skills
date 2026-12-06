@@ -59,7 +59,10 @@ impl Server {
                 match checks {
                     Ok(c) if c.iter().all(|ok| *ok) => None,
                     Ok(_) => Some((m.peer.id, true)),
-                    Err(_) => Some((m.peer.id, false)),
+                    Err(e) => {
+                        crate::closing(&m.peer, &e);
+                        Some((m.peer.id, false))
+                    }
                 }
             })
             .collect();
