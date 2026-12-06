@@ -170,6 +170,19 @@ fn cursor(m: &Message) -> u64 {
     }
 }
 
+fn applied(m: &Message) {
+    assert!(
+        matches!(
+            m,
+            Message::Pushed {
+                outcome: Outcome::Applied { .. },
+                ..
+            }
+        ),
+        "{m:?}"
+    );
+}
+
 fn answer(m: &Message) -> Vec<(String, Value)> {
     match m {
         Message::Pulled { answers, .. } => answers.iter().flat_map(|(_, a)| a.clone()).collect(),
@@ -539,13 +552,7 @@ async fn a_non_members_push_is_denied_and_not_remembered() {
     let mut app = env.client(APP).await;
     app.ask(push("s", "admit-eve", "members/eve", Some(json!(true))))
         .await;
-    assert!(matches!(
-        eve.ask(push("s", "w-eve", "doc/x", Some(json!(1)))).await,
-        Message::Pushed {
-            outcome: Outcome::Applied { .. },
-            ..
-        }
-    ));
+    applied(&eve.ask(push("s", "w-eve", "doc/x", Some(json!(1)))).await);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -564,22 +571,12 @@ async fn only_the_app_writes_membership_by_default() {
             }
         ));
     }
-    assert!(matches!(
-        ann.ask(push("s", "doc", "doc/x", Some(json!(1)))).await,
-        Message::Pushed {
-            outcome: Outcome::Applied { .. },
-            ..
-        }
-    ));
+    applied(&ann.ask(push("s", "doc", "doc/x", Some(json!(1)))).await);
     let mut app = env.client(APP).await;
-    assert!(matches!(
-        app.ask(push("s", "app-add-eve", "members/eve", Some(json!(true))))
+    applied(
+        &app.ask(push("s", "app-add-eve", "members/eve", Some(json!(true))))
             .await,
-        Message::Pushed {
-            outcome: Outcome::Applied { .. },
-            ..
-        }
-    ));
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -682,13 +679,7 @@ async fn admit(env: &Env, scope: &str, users: &[String]) {
             changes,
         })
         .await;
-    assert!(matches!(
-        admitted,
-        Message::Pushed {
-            outcome: Outcome::Applied { .. },
-            ..
-        }
-    ));
+    applied(&admitted);
 }
 
 fn names(prefix: &str, n: usize) -> Vec<String> {
@@ -718,13 +709,7 @@ async fn concurrent_writers_on_several_scopes_lose_no_update() {
                 for i in 0..N {
                     let key = format!("doc/{w}-{i}");
                     let pushed = c.ask(push(&scope, &key, &key, Some(json!(i)))).await;
-                    assert!(matches!(
-                        pushed,
-                        Message::Pushed {
-                            outcome: Outcome::Applied { .. },
-                            ..
-                        }
-                    ));
+                    applied(&pushed);
                     seqs.push(seq(&c.ask(append(&scope, &key)).await));
                 }
                 (scope, seqs)
@@ -888,13 +873,7 @@ async fn a_revoked_member_receives_nothing_committed_after_the_revocation_under_
                 None,
             ))
             .await;
-        assert!(matches!(
-            revoked,
-            Message::Pushed {
-                outcome: Outcome::Applied { .. },
-                ..
-            }
-        ));
+        applied(&revoked);
     }
     for l in listening {
         l.await.unwrap();
@@ -992,13 +971,7 @@ async fn a_scope_stuck_behind_a_slow_write_does_not_delay_room_delivery_in_anoth
         .expect("room delivery in b while a waits on the store");
 
     db.execute_batch("COMMIT").unwrap();
-    assert!(matches!(
-        ann.next().await,
-        Message::Pushed {
-            outcome: Outcome::Applied { .. },
-            ..
-        }
-    ));
+    applied(&ann.next().await);
 }
 
 fn reason(m: &Message) -> &str {
@@ -1020,14 +993,10 @@ async fn a_connection_is_limited_to_max_scopes_memberships_and_nothing_else_coun
     }
     let mut app = env.client(APP).await;
     for i in 0..MAX_SCOPES + 50 {
-        assert!(matches!(
-            app.ask(push(&format!("p{i}"), "w", "doc/x", Some(json!(i))))
+        applied(
+            &app.ask(push(&format!("p{i}"), "w", "doc/x", Some(json!(i))))
                 .await,
-            Message::Pushed {
-                outcome: Outcome::Applied { .. },
-                ..
-            }
-        ));
+        );
     }
     app.ask(push("s", "admit-eve", "members/eve", Some(json!(true))))
         .await;
