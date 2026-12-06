@@ -23,6 +23,12 @@ export class RoomClient {
 
   closed() {}
 
+  close() {
+    this.ended = true;
+    this.connection.unregister(this);
+    this.connection.send({ type: "close", scope: this.scope, kind: this.kind });
+  }
+
   update(value) {
     this.value = value;
     if (this.ended || !this.connection.up) return;
@@ -39,6 +45,7 @@ export class RoomClient {
       this.onChange(this.participants);
     } else {
       this.ended = true;
+      this.connection.unregister(this);
       this.onEnded({ type: msg.type, reason: msg.reason });
     }
   }

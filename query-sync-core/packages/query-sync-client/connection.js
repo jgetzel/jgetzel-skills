@@ -1,4 +1,4 @@
-const REPLIES = new Set(["welcome", "pushed", "pulled", "watching", "appended", "catchup", "joined", "denied"]);
+const REPLIES = new Set(["welcome", "pushed", "pulled", "watching", "appended", "catchup", "joined", "closed", "denied"]);
 const OWNER = {
   pushed: "records",
   pulled: "records",
@@ -67,10 +67,15 @@ export class Connection {
     if (this.up) channel.reopen();
   }
 
+  unregister(channel) {
+    const key = `${channel.kind}:${channel.scope}`;
+    if (this.channels.get(key) === channel) this.channels.delete(key);
+  }
+
   send(request) {
     if (!this.up) return false;
     if (request.type !== "update") {
-      this.expected.push({ kind: REQUEST_OWNER[request.type], scope: request.scope });
+      this.expected.push({ kind: REQUEST_OWNER[request.type] ?? request.kind, scope: request.scope });
     }
     this.ws.send(JSON.stringify(request));
     return true;

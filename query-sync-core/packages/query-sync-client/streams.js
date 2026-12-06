@@ -29,8 +29,8 @@ export class StreamClient {
   }
 
   append(payload, op = this.newId()) {
-    return new Promise((resolve) => {
-      this.ops.set(op, { payload, resolve });
+    return new Promise((resolve, reject) => {
+      this.ops.set(op, { payload, resolve, reject });
       this.sendAppend(op);
     });
   }
@@ -47,6 +47,17 @@ export class StreamClient {
 
   closed() {
     this.waiting = 0;
+  }
+
+  close() {
+    this.end();
+    this.connection.send({ type: "close", scope: this.scope, kind: this.kind });
+  }
+
+  end() {
+    this.connection.unregister(this);
+    for (const { reject } of this.ops.values()) reject(new Error(`stream ${this.scope} closed`));
+    this.ops.clear();
   }
 
   apply(event) {
@@ -72,6 +83,7 @@ export class StreamClient {
       if (this.waiting === 0) this.apply(msg);
     } else {
       this.waiting = 0;
+      this.end();
       this.onDenied(msg);
     }
   }

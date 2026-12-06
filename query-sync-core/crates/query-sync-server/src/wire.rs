@@ -40,6 +40,18 @@ pub enum Request {
         counter: u64,
         value: Value,
     },
+    Close {
+        scope: String,
+        kind: Kind,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Records,
+    Streams,
+    Rooms,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -114,6 +126,10 @@ pub enum Message {
     },
     Revoked {
         scope: String,
+    },
+    Closed {
+        scope: String,
+        kind: Kind,
     },
     Denied {
         scope: String,
@@ -230,6 +246,16 @@ mod tests {
             },
             r#"{"type":"update","scope":"board","counter":4,"value":[3,4]}"#,
         );
+        for (kind, name) in [
+            (Kind::Records, "records"),
+            (Kind::Streams, "streams"),
+            (Kind::Rooms, "rooms"),
+        ] {
+            pins(
+                Request::Close { scope: s(), kind },
+                &format!(r#"{{"type":"close","scope":"board","kind":"{name}"}}"#),
+            );
+        }
     }
 
     #[test]
@@ -350,6 +376,13 @@ mod tests {
         pins(
             Message::Revoked { scope: s() },
             r#"{"type":"revoked","scope":"board"}"#,
+        );
+        pins(
+            Message::Closed {
+                scope: s(),
+                kind: Kind::Rooms,
+            },
+            r#"{"type":"closed","scope":"board","kind":"rooms"}"#,
         );
         pins(
             Message::Denied {
