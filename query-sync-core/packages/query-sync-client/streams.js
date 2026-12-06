@@ -23,7 +23,7 @@ export class StreamClient {
   }
 
   subscribe() {
-    if (this.connection.send({ type: "subscribe", scope: this.scope, after: Number(this.reader.last) })) {
+    if (this.connection.send(this, { type: "subscribe", scope: this.scope, after: Number(this.reader.last) })) {
       this.waiting++;
     }
   }
@@ -37,7 +37,7 @@ export class StreamClient {
   }
 
   sendAppend(op) {
-    this.connection.send({ type: "append", scope: this.scope, op, payload: this.ops.get(op).payload });
+    this.connection.send(this, { type: "append", scope: this.scope, op, payload: this.ops.get(op).payload });
   }
 
   reopen() {
@@ -52,7 +52,7 @@ export class StreamClient {
 
   close() {
     this.end();
-    this.connection.send({ type: "close", scope: this.scope, kind: this.kind });
+    this.connection.send(this, { type: "close", scope: this.scope, kind: this.kind });
   }
 
   end() {

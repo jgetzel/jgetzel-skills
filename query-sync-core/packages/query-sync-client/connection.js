@@ -1,23 +1,4 @@
-const REPLIES = new Set(["welcome", "pushed", "pulled", "watching", "appended", "catchup", "joined", "closed", "denied"]);
-const OWNER = {
-  pushed: "records",
-  pulled: "records",
-  watching: "records",
-  hint: "records",
-  appended: "streams",
-  catchup: "streams",
-  event: "streams",
-  joined: "rooms",
-  room: "rooms",
-};
-const REQUEST_OWNER = {
-  push: "records",
-  pull: "records",
-  watch: "records",
-  append: "streams",
-  subscribe: "streams",
-  join: "rooms",
-};
+const PUSHED = { hint: "records", event: "streams", room: "rooms" };
 
 const noop = () => {};
 
@@ -42,7 +23,7 @@ export class Connection {
     ws.onopen = () => {
       this.up = true;
       this.onStatus(true);
-      this.send({ type: "hello", token: this.token });
+      this.send(null, { type: "hello", token: this.token });
       for (const channel of this.channels.values()) channel.reopen();
     };
     ws.onmessage = (event) => this.receive(JSON.parse(event.data));
@@ -72,41 +53,28 @@ export class Connection {
     if (this.channels.get(key) === channel) this.channels.delete(key);
   }
 
-  send(request) {
+  send(channel, request) {
     if (!this.up) return false;
-    if (request.type !== "update") {
-      this.expected.push({ kind: REQUEST_OWNER[request.type] ?? request.kind, scope: request.scope, request });
-    }
+    if (request.type !== "update") this.expected.push({ kind: channel?.kind, request });
     this.ws.send(JSON.stringify(request));
     return true;
   }
 
-  inScope(scope) {
-    return [...this.channels.values()].filter((channel) => channel.scope === scope);
-  }
-
   receive(msg) {
+    if (msg.type === "revoked") {
+      for (const channel of [...this.channels.values()]) if (channel.scope === msg.scope) channel.handle(msg);
+      return;
+    }
+    if (PUSHED[msg.type]) {
+      this.channels.get(`${PUSHED[msg.type]}:${msg.scope}`)?.handle(msg);
+      return;
+    }
+    const head = this.expected.shift();
     if (msg.type === "welcome") {
       this.attempt = 0;
       this.user = msg.user;
-      this.expected.shift();
       return;
     }
-    if (msg.type === "revoked") {
-      this.inScope(msg.scope).forEach((channel) => channel.handle(msg));
-      return;
-    }
-    if (msg.type === "denied") {
-      const head = this.expected[0];
-      if (head?.scope === msg.scope) {
-        this.expected.shift();
-        this.channels.get(`${head.kind}:${head.scope}`)?.handle(msg, head.request);
-      } else {
-        this.inScope(msg.scope).forEach((channel) => channel.handle(msg));
-      }
-      return;
-    }
-    if (REPLIES.has(msg.type)) this.expected.shift();
-    this.channels.get(`${OWNER[msg.type]}:${msg.scope}`)?.handle(msg);
+    this.channels.get(`${head?.kind}:${msg.scope}`)?.handle(msg, head?.request);
   }
 }
