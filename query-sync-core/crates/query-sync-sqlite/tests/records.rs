@@ -3,7 +3,7 @@ mod common;
 use common::{Rng, TempDb};
 use query_sync_core::records::{Outcome, Records, Write};
 use query_sync_core::{lays, receive, Pend};
-use query_sync_sqlite::records::Store;
+use query_sync_sqlite::Store;
 use std::collections::HashMap;
 
 fn put(id: &str, key: &str, v: &str) -> Write {
@@ -32,7 +32,7 @@ fn one(key: &str, v: &str) -> Vec<(String, Vec<u8>)> {
 #[test]
 fn a_retry_after_a_lost_ack_is_applied_once_with_the_same_outcome() {
     let db = TempDb::new("retry");
-    let mut s = Store::open(db.path()).unwrap();
+    let s = Store::open(db.path()).unwrap();
     let first = s.write("space", &put("w1", "title", "A"), accept).unwrap();
     s.write("space", &put("w2", "title", "B"), accept).unwrap();
     let retry = s.write("space", &put("w1", "title", "A"), accept).unwrap();
@@ -46,7 +46,7 @@ fn a_retry_after_a_lost_ack_is_applied_once_with_the_same_outcome() {
 #[test]
 fn a_retried_refusal_is_refused_again() {
     let db = TempDb::new("refusal");
-    let mut s = Store::open(db.path()).unwrap();
+    let s = Store::open(db.path()).unwrap();
     let first = s.write("space", &put("w1", "title", "A"), refuse).unwrap();
     let retry = s.write("space", &put("w1", "title", "A"), accept).unwrap();
     assert_eq!(
@@ -68,8 +68,8 @@ fn a_retried_refusal_is_refused_again() {
 fn a_second_user_sees_the_first_users_change() {
     let db = TempDb::new("two-users");
     let path = db.path();
-    let mut alice = Store::open(path).unwrap();
-    let mut bob = Store::open(path).unwrap();
+    let alice = Store::open(path).unwrap();
+    let bob = Store::open(path).unwrap();
     let q = strs(&["layout/"]);
     let bob_cursor = bob.pull("space", 0, &q, &[]).unwrap().cursor;
     let hint = alice
@@ -86,7 +86,7 @@ fn a_second_user_sees_the_first_users_change() {
 #[test]
 fn scopes_have_their_own_cursors_and_records() {
     let db = TempDb::new("scopes");
-    let mut s = Store::open(db.path()).unwrap();
+    let s = Store::open(db.path()).unwrap();
     s.write("one", &put("w1", "k", "1"), accept).unwrap();
     assert_eq!(
         s.write("two", &put("w1", "k", "2"), accept).unwrap(),
@@ -101,11 +101,11 @@ fn a_restart_preserves_applied_writes_cursor_and_deduplication() {
     let db = TempDb::new("restart");
     let path = db.path();
     {
-        let mut s = Store::open(path).unwrap();
+        let s = Store::open(path).unwrap();
         s.write("space", &put("w1", "title", "A"), accept).unwrap();
         s.write("space", &put("w2", "title", "B"), refuse).unwrap();
     }
-    let mut s = Store::open(path).unwrap();
+    let s = Store::open(path).unwrap();
     assert_eq!(
         s.write("space", &put("w1", "title", "Z"), accept).unwrap(),
         Outcome::Applied { cursor: 1 }
@@ -128,7 +128,7 @@ fn a_restart_preserves_applied_writes_cursor_and_deduplication() {
 #[test]
 fn changes_a_b_c_between_pulls_yield_c_once() {
     let db = TempDb::new("abc");
-    let mut s = Store::open(db.path()).unwrap();
+    let s = Store::open(db.path()).unwrap();
     let q = strs(&["title"]);
     let c = s.pull("space", 0, &q, &[]).unwrap().cursor;
     for (id, v) in [("w1", "A"), ("w2", "B"), ("w3", "C")] {
@@ -141,7 +141,7 @@ fn changes_a_b_c_between_pulls_yield_c_once() {
 #[test]
 fn an_unchanged_query_is_not_reanswered() {
     let db = TempDb::new("unchanged");
-    let mut s = Store::open(db.path()).unwrap();
+    let s = Store::open(db.path()).unwrap();
     s.write("space", &put("w1", "perm/alice", "editor"), accept)
         .unwrap();
     let q = strs(&["perm/", "layout/"]);
@@ -164,7 +164,7 @@ fn an_unchanged_query_is_not_reanswered() {
 #[test]
 fn the_pending_overlay_disappears_exactly_when_an_answer_includes_the_write() {
     let db = TempDb::new("overlay");
-    let mut s = Store::open(db.path()).unwrap();
+    let s = Store::open(db.path()).unwrap();
     let q = strs(&["layout/"]);
     let ids: HashMap<&str, u32> = HashMap::from([("w1", 1)]);
     let done = |acks: &[(String, Outcome)]| -> Vec<u32> {

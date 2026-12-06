@@ -7,7 +7,7 @@ pub mod wire;
 use futures_util::{SinkExt, StreamExt};
 use query_sync_core::records::Write;
 use query_sync_core::room::{Reader, Room};
-use query_sync_sqlite::{records::Store as Records, stream::Store as Streams};
+use query_sync_sqlite::Store;
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -160,8 +160,7 @@ impl Scope {
 }
 
 struct State {
-    records: Records,
-    streams: Streams,
+    store: Store,
     scopes: HashMap<String, Scope>,
 }
 
@@ -208,8 +207,7 @@ impl Server {
             secret,
             policy,
             state: Mutex::new(State {
-                records: Records::open(db)?,
-                streams: Streams::open(db)?,
+                store: Store::open(db)?,
                 scopes: HashMap::new(),
             }),
             next: AtomicU64::new(0),
@@ -352,7 +350,7 @@ impl Server {
 
     fn allowed(
         &self,
-        records: &Records,
+        records: &Store,
         decisions: &mut Decisions,
         user: &str,
         scope: &str,
@@ -399,7 +397,9 @@ impl Server {
         };
         if let Some((scope, gate)) = gate {
             let State {
-                records, scopes, ..
+                store: records,
+                scopes,
+                ..
             } = &mut *st;
             let decisions = &mut scopes
                 .entry(scope.clone())
