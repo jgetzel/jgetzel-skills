@@ -150,12 +150,11 @@ impl Scope {
     }
 
     fn end(&mut self, c: u64) -> Option<Arc<Peer>> {
-        let m = self.members.remove(&c)?;
-        if let Some(r) = m.viewer {
-            self.room.close(r);
-            self.room.leave(&m.peer.user, &c.to_string());
+        let peer = self.members.get(&c)?.peer.clone();
+        for kind in [Kind::Records, Kind::Streams, Kind::Rooms] {
+            self.close(c, kind);
         }
-        Some(m.peer)
+        Some(peer)
     }
 
     fn close(&mut self, c: u64, kind: Kind) -> bool {
