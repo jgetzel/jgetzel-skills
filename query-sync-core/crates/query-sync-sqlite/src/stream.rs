@@ -11,47 +11,38 @@ pub(crate) fn append(
     now_ms: u64,
 ) -> Result<u64> {
     let known: Option<u64> = tx
-        .query_row(
-            "SELECT seq FROM stream_ops WHERE scope = ?1 AND op = ?2",
-            params![scope, op],
-            |r| r.get(0),
-        )
+        .prepare_cached("SELECT seq FROM stream_ops WHERE scope = ?1 AND op = ?2")?
+        .query_row(params![scope, op], |r| r.get(0))
         .optional()?;
     if let Some(seq) = known {
         return Ok(seq);
     }
-    tx.execute(
-        "INSERT OR IGNORE INTO stream_scopes (scope, head, snap_seq) VALUES (?1, 0, 0)",
-        params![scope],
-    )?;
-    let seq: u64 = tx.query_row(
-        "UPDATE stream_scopes SET head = head + 1 WHERE scope = ?1 RETURNING head",
-        params![scope],
-        |r| r.get(0),
-    )?;
-    tx.execute(
+    let seq: u64 = tx
+        .prepare_cached(
+            "INSERT INTO stream_scopes (scope, head, snap_seq) VALUES (?1, 1, 0)
+         ON CONFLICT (scope) DO UPDATE SET head = head + 1 RETURNING head",
+        )?
+        .query_row(params![scope], |r| r.get(0))?;
+    tx.prepare_cached(
         "INSERT INTO stream_events (scope, seq, op, payload) VALUES (?1, ?2, ?3, ?4)",
-        params![scope, seq, op, payload],
-    )?;
-    tx.execute(
-        "INSERT INTO stream_ops (scope, op, seq, at_ms) VALUES (?1, ?2, ?3, ?4)",
-        params![scope, op, seq, sql(now_ms)],
-    )?;
+    )?
+    .execute(params![scope, seq, op, payload])?;
+    tx.prepare_cached("INSERT INTO stream_ops (scope, op, seq, at_ms) VALUES (?1, ?2, ?3, ?4)")?
+        .execute(params![scope, op, seq, sql(now_ms)])?;
     Ok(seq)
 }
 
 pub(crate) fn read(tx: &Connection, scope: &str, after: u64) -> Result<Catchup<Vec<u8>, Vec<u8>>> {
     let snapshot = tx
-        .query_row(
+        .prepare_cached(
             "SELECT snap_seq, snap FROM stream_scopes WHERE scope = ?1 AND snap_seq > ?2",
-            params![scope, sql(after)],
-            |r| {
-                Ok(Snapshot {
-                    seq: r.get(0)?,
-                    state: r.get(1)?,
-                })
-            },
-        )
+        )?
+        .query_row(params![scope, sql(after)], |r| {
+            Ok(Snapshot {
+                seq: r.get(0)?,
+                state: r.get(1)?,
+            })
+        })
         .optional()?;
     let after = snapshot.as_ref().map_or(after, |s| s.seq);
     let events = events_between(tx, scope, after, u64::MAX)?;
@@ -66,11 +57,8 @@ pub(crate) fn compact(
     fold: impl FnOnce(Option<Vec<u8>>, &[Event<Vec<u8>>]) -> Vec<u8>,
 ) -> Result<()> {
     let row: Option<(u64, u64, Option<Vec<u8>>)> = tx
-        .query_row(
-            "SELECT head, snap_seq, snap FROM stream_scopes WHERE scope = ?1",
-            params![scope],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
+        .prepare_cached("SELECT head, snap_seq, snap FROM stream_scopes WHERE scope = ?1")?
+        .query_row(params![scope], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .optional()?;
     let Some((head, from, prev)) = row else {
         return Ok(());
@@ -79,19 +67,13 @@ pub(crate) fn compact(
     if upto > from {
         let events = events_between(tx, scope, from, upto)?;
         let state = fold(prev, &events);
-        tx.execute(
-            "UPDATE stream_scopes SET snap_seq = ?2, snap = ?3 WHERE scope = ?1",
-            params![scope, upto, state],
-        )?;
-        tx.execute(
-            "DELETE FROM stream_events WHERE scope = ?1 AND seq <= ?2",
-            params![scope, upto],
-        )?;
+        tx.prepare_cached("UPDATE stream_scopes SET snap_seq = ?2, snap = ?3 WHERE scope = ?1")?
+            .execute(params![scope, upto, state])?;
+        tx.prepare_cached("DELETE FROM stream_events WHERE scope = ?1 AND seq <= ?2")?
+            .execute(params![scope, upto])?;
     }
-    tx.execute(
-        "DELETE FROM stream_ops WHERE scope = ?1 AND seq <= ?2 AND at_ms < ?3",
-        params![scope, upto.max(from), sql(forget_before_ms)],
-    )?;
+    tx.prepare_cached("DELETE FROM stream_ops WHERE scope = ?1 AND seq <= ?2 AND at_ms < ?3")?
+        .execute(params![scope, upto.max(from), sql(forget_before_ms)])?;
     Ok(())
 }
 

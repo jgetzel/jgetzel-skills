@@ -26,30 +26,28 @@ pub(crate) fn write(
     }
     Ok(match checked {
         Err(reason) => {
-            tx.execute(
+            tx.prepare_cached(
                 "INSERT INTO record_writes (scope, id, refused) VALUES (?1, ?2, ?3)",
-                params![scope, w.id, reason],
-            )?;
+            )?
+            .execute(params![scope, w.id, reason])?;
             Outcome::Refused { reason }
         }
         Ok(()) => {
-            let cursor: u64 = tx.query_row(
-                "INSERT INTO record_scopes (scope, cursor) VALUES (?1, 1)
+            let cursor: u64 = tx
+                .prepare_cached(
+                    "INSERT INTO record_scopes (scope, cursor) VALUES (?1, 1)
                  ON CONFLICT (scope) DO UPDATE SET cursor = cursor + 1 RETURNING cursor",
-                [scope],
-                |r| r.get(0),
+                )?
+                .query_row([scope], |r| r.get(0))?;
+            let mut put = tx.prepare_cached(
+                "INSERT INTO records (scope, key, cursor, value) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (scope, key) DO UPDATE SET cursor = excluded.cursor, value = excluded.value",
             )?;
             for (k, v) in &w.changes {
-                tx.execute(
-                    "INSERT INTO records (scope, key, cursor, value) VALUES (?1, ?2, ?3, ?4)
-                     ON CONFLICT (scope, key) DO UPDATE SET cursor = excluded.cursor, value = excluded.value",
-                    params![scope, k, cursor, v],
-                )?;
+                put.execute(params![scope, k, cursor, v])?;
             }
-            tx.execute(
-                "INSERT INTO record_writes (scope, id, cursor) VALUES (?1, ?2, ?3)",
-                params![scope, w.id, cursor],
-            )?;
+            tx.prepare_cached("INSERT INTO record_writes (scope, id, cursor) VALUES (?1, ?2, ?3)")?
+                .execute(params![scope, w.id, cursor])?;
             Outcome::Applied { cursor }
         }
     })
@@ -64,11 +62,8 @@ pub(crate) fn pull(
     after_cursor: impl FnOnce(),
 ) -> Result<Pull> {
     let cursor: u64 = tx
-        .query_row(
-            "SELECT cursor FROM record_scopes WHERE scope = ?1",
-            [scope],
-            |r| r.get(0),
-        )
+        .prepare_cached("SELECT cursor FROM record_scopes WHERE scope = ?1")?
+        .query_row([scope], |r| r.get(0))
         .optional()?
         .unwrap_or(0);
     after_cursor();
@@ -93,26 +88,20 @@ pub(crate) fn pull(
 }
 
 fn outcome_of(conn: &Connection, scope: &str, id: &str) -> Result<Option<Outcome>> {
-    conn.query_row(
-        "SELECT cursor, refused FROM record_writes WHERE scope = ?1 AND id = ?2",
-        [scope, id],
-        |r| {
+    conn.prepare_cached("SELECT cursor, refused FROM record_writes WHERE scope = ?1 AND id = ?2")?
+        .query_row([scope, id], |r| {
             Ok(match r.get::<_, Option<u64>>(0)? {
                 Some(cursor) => Outcome::Applied { cursor },
                 None => Outcome::Refused { reason: r.get(1)? },
             })
-        },
-    )
-    .optional()
+        })
+        .optional()
 }
 
 pub(crate) fn value(conn: &Connection, scope: &str, key: &str) -> Result<Option<Vec<u8>>> {
     Ok(conn
-        .query_row(
-            "SELECT value FROM records WHERE scope = ?1 AND key = ?2",
-            [scope, key],
-            |r| r.get::<_, Option<Vec<u8>>>(0),
-        )
+        .prepare_cached("SELECT value FROM records WHERE scope = ?1 AND key = ?2")?
+        .query_row([scope, key], |r| r.get::<_, Option<Vec<u8>>>(0))
         .optional()?
         .flatten())
 }
