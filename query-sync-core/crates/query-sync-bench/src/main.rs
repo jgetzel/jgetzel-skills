@@ -85,7 +85,24 @@ impl Child {
             .unwrap()
             .split(':')
             .fold(0.0, |a, x| a * 60.0 + x.parse::<f64>().unwrap());
-        (cpu, fields.next().unwrap().parse().unwrap())
+        let rss = fields.next().unwrap().parse().unwrap();
+        (cpu, self.footprint_kb().unwrap_or(rss))
+    }
+
+    fn footprint_kb(&self) -> Option<u64> {
+        let pid = self.proc.id().to_string();
+        let out = Command::new("footprint").args(["-p", &pid]).output().ok()?;
+        let out = String::from_utf8(out.stdout).ok()?;
+        let mut fields = out.split("Footprint: ").nth(1)?.split_whitespace();
+        let n: f64 = fields.next()?.parse().ok()?;
+        let kb = match fields.next()? {
+            "B" => n / 1024.0,
+            "KB" => n,
+            "MB" => n * 1024.0,
+            "GB" => n * 1024.0 * 1024.0,
+            _ => return None,
+        };
+        Some(kb as u64)
     }
 }
 
@@ -404,13 +421,13 @@ async fn rooms(a: &Args) {
             ms(pct(&lat, 99))
         );
     }
-    let (cpu1, rss) = server.usage();
+    let (cpu1, mem) = server.usage();
     let (fast, slow_seen) = seen.split_at(n as usize);
     let mut lat: Vec<u64> = fast.iter().flat_map(|s| s.latencies.clone()).collect();
     lat.sort_unstable();
     let sent = n * sends;
     println!(
-        "n={n} r={hz} t={secs} slow={slow} sent={sent} expected={} received={} p50_ms={:.1} p99_ms={:.1} max_ms={:.1} fast_newest={} slow_received={} slow_newest={} slow_drain_ms={} cpu_s={:.2} rss_mb={:.1}{load_stats}",
+        "n={n} r={hz} t={secs} slow={slow} sent={sent} expected={} received={} p50_ms={:.1} p99_ms={:.1} max_ms={:.1} fast_newest={} slow_received={} slow_newest={} slow_drain_ms={} cpu_s={:.2} mem_mb={:.1}{load_stats}",
         sent * n,
         fast.iter().map(|s| s.received).sum::<u64>(),
         ms(pct(&lat, 50)),
@@ -421,7 +438,7 @@ async fn rooms(a: &Args) {
         u8::from(slow_seen.iter().all(|s| s.newest)),
         slow_seen.iter().map(|s| s.drain_ms).max().unwrap_or(0),
         cpu1 - cpu0,
-        rss as f64 / 1024.0,
+        mem as f64 / 1024.0,
     );
 }
 
@@ -585,6 +602,27 @@ async fn records(a: &Args) {
     );
 }
 
+async fn conns(a: &Args) {
+    let m = a.get("m", 1000);
+    let server = Child::start();
+    let settle = Duration::from_millis(500);
+    sleep(settle).await;
+    let (_, before) = server.usage();
+    let start = Instant::now();
+    let open = clients(&server.url, &names("c", m)).await;
+    let connect = start.elapsed();
+    sleep(settle).await;
+    let (_, after) = server.usage();
+    println!(
+        "m={m} connect_ms={:.0} mem_before_mb={:.1} mem_after_mb={:.1} per_conn_kb={:.1}",
+        connect.as_secs_f64() * 1000.0,
+        before as f64 / 1024.0,
+        after as f64 / 1024.0,
+        after.saturating_sub(before) as f64 / m as f64,
+    );
+    drop(open);
+}
+
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -596,6 +634,7 @@ async fn main() {
         ("rooms", _) => rooms(&Args::parse(rest)).await,
         ("streams", _) => streams(&Args::parse(rest)).await,
         ("records", _) => records(&Args::parse(rest)).await,
+        ("conns", _) => conns(&Args::parse(rest)).await,
         _ => usage(),
     }
 }
