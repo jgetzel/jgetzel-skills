@@ -786,6 +786,45 @@ async fn follow(
     false
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_catch_up_of_large_events_comes_in_pages_within_the_byte_budget_without_gap_or_duplicate()
+{
+    const N: u64 = 30;
+    const PAGE_BYTES: usize = 1 << 20;
+    let env = start("page-bytes", "s", &["ann", "bob"]).await;
+    let mut ann = env.client("ann").await;
+    let big = "x".repeat(200 * 1024);
+    for i in 0..N {
+        ann.ask(Request::Append {
+            scope: "s".into(),
+            op: format!("o{i}"),
+            payload: json!([i, big]),
+        })
+        .await;
+    }
+    let mut bob = env.client("bob").await;
+    let (mut seen, mut pages) = (Vec::new(), 0);
+    let mut more = true;
+    while more {
+        let after = seen.last().copied().unwrap_or(0);
+        let Message::Catchup {
+            events, more: m, ..
+        } = bob.ask(subscribe("s", after)).await
+        else {
+            panic!("no catchup");
+        };
+        let bytes: usize = events
+            .iter()
+            .map(|e| serde_json::to_vec(&e.payload).unwrap().len())
+            .sum();
+        assert!(events.len() == 1 || bytes <= PAGE_BYTES, "{bytes}");
+        seen.extend(events.iter().map(|e| e.seq));
+        (more, pages) = (m, pages + 1);
+    }
+    assert_eq!(seen, (1..=N).collect::<Vec<_>>());
+    assert!(pages > 1);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_slow_stream_subscriber_keeps_its_room_session_and_watch_and_catches_up_without_gap_or_duplicate(
 ) {

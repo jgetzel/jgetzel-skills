@@ -54,12 +54,25 @@ impl<P: Clone, S: Clone> Log<P, S> {
         });
         self.head
     }
-    pub fn read(&self, after: u64, limit: usize) -> Catchup<P, S> {
+    pub fn read(
+        &self,
+        after: u64,
+        limit: usize,
+        bytes: usize,
+        weigh: impl Fn(&P) -> usize,
+    ) -> Catchup<P, S> {
         let snapshot = self.snapshot.as_ref().filter(|s| after < s.seq).cloned();
         let after = snapshot.as_ref().map_or(after, |s| s.seq);
-        let mut tail = self.events.iter().filter(|e| e.seq > after);
-        let events = tail.by_ref().take(limit).cloned().collect();
-        let more = tail.next().is_some();
+        let mut tail = self.events.iter().filter(|e| e.seq > after).peekable();
+        let (mut events, mut used) = (Vec::new(), 0usize);
+        while let Some(e) = tail.next_if(|e| {
+            events.len() < limit
+                && (events.is_empty() || used.saturating_add(weigh(&e.payload)) <= bytes)
+        }) {
+            used = used.saturating_add(weigh(&e.payload));
+            events.push(e.clone());
+        }
+        let more = tail.peek().is_some();
         Catchup {
             snapshot,
             events,

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use tokio_tungstenite::tungstenite::Utf8Bytes;
 
 const PAGE: usize = 1000;
+const PAGE_BYTES: usize = 1 << 20;
 
 pub(crate) fn append(
     store: &Store,
@@ -35,7 +36,7 @@ pub(crate) fn subscribe(
     scope: String,
     after: u64,
 ) -> Result<Message, Error> {
-    let c = store.read(&scope, after, PAGE)?;
+    let c = store.read(&scope, after, PAGE, PAGE_BYTES)?;
     if c.more {
         if let Some(m) = sc.members.get_mut(&peer.id) {
             m.sub = None;
