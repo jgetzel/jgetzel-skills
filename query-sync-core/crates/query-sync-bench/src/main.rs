@@ -1,0 +1,324 @@
+use futures_util::{SinkExt, StreamExt};
+use query_sync_server::wire::{Message, Outcome, Request};
+use query_sync_server::{members, mint, now_ms, Server, APP};
+use serde_json::json;
+use std::collections::HashMap;
+use std::io::BufRead;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Barrier;
+use tokio::time::{sleep, timeout_at};
+use tokio_tungstenite::tungstenite::Message as Frame;
+use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
+
+const SECRET: &[u8] = b"bench secret";
+const ROOM: &str = "room";
+const SLOW_READ: Duration = Duration::from_millis(200);
+const GRACE: Duration = Duration::from_secs(10);
+
+type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+struct Args(HashMap<String, String>);
+
+impl Args {
+    fn parse(args: &[String]) -> Args {
+        let pairs = args.chunks(2).map(|p| match p {
+            [k, v] if k.starts_with("--") => (k[2..].to_string(), v.clone()),
+            _ => usage(),
+        });
+        Args(pairs.collect())
+    }
+
+    fn get(&self, key: &str, default: u64) -> u64 {
+        self.0
+            .get(key)
+            .map_or(default, |v| v.parse().unwrap_or_else(|_| usage()))
+    }
+}
+
+fn usage() -> ! {
+    eprintln!("usage: query-sync-bench rooms|streams|records|conns [--key value]...");
+    std::process::exit(2)
+}
+
+struct Child {
+    proc: std::process::Child,
+    url: String,
+    db: PathBuf,
+}
+
+impl Child {
+    fn start() -> Child {
+        let db = std::env::temp_dir().join(format!("qsc-bench-{}.db", std::process::id()));
+        let mut proc = Command::new(std::env::current_exe().unwrap())
+            .arg("serve")
+            .arg(&db)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut addr = String::new();
+        std::io::BufReader::new(proc.stdout.take().unwrap())
+            .read_line(&mut addr)
+            .unwrap();
+        Child {
+            proc,
+            url: format!("ws://{}", addr.trim()),
+            db,
+        }
+    }
+
+    fn usage(&self) -> (f64, u64) {
+        let out = Command::new("ps")
+            .args(["-o", "time=,rss=", "-p", &self.proc.id().to_string()])
+            .output()
+            .unwrap();
+        let out = String::from_utf8(out.stdout).unwrap();
+        let mut fields = out.split_whitespace();
+        let cpu = fields
+            .next()
+            .unwrap()
+            .split(':')
+            .fold(0.0, |a, x| a * 60.0 + x.parse::<f64>().unwrap());
+        (cpu, fields.next().unwrap().parse().unwrap())
+    }
+}
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        let _ = self.proc.kill();
+        let _ = self.proc.wait();
+        for suffix in ["", "-wal", "-shm"] {
+            let mut p = self.db.clone().into_os_string();
+            p.push(suffix);
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+async fn serve(db: &str) {
+    let server = Server::new(db.as_ref(), SECRET.to_vec(), members).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    println!("{}", listener.local_addr().unwrap());
+    server.run(listener).await
+}
+
+fn text(r: &Request) -> Frame {
+    Frame::Text(serde_json::to_string(r).unwrap().into())
+}
+
+async fn recv(ws: &mut Ws) -> Message {
+    loop {
+        if let Frame::Text(t) = ws.next().await.expect("open").expect("a frame") {
+            return serde_json::from_str(&t).unwrap();
+        }
+    }
+}
+
+async fn ask(ws: &mut Ws, r: &Request) -> Message {
+    ws.send(text(r)).await.unwrap();
+    let m = recv(ws).await;
+    assert!(
+        !matches!(
+            m,
+            Message::Denied { .. }
+                | Message::Pushed {
+                    outcome: Outcome::Refused { .. },
+                    ..
+                }
+        ),
+        "{m:?}"
+    );
+    m
+}
+
+async fn client(url: &str, user: &str) -> Ws {
+    let (mut ws, _) = connect_async(url).await.unwrap();
+    let token = mint(SECRET, user, now_ms() / 1000 + 3600);
+    ws.send(text(&Request::Hello { token })).await.unwrap();
+    let m = recv(&mut ws).await;
+    assert!(matches!(m, Message::Welcome { .. }), "{m:?}");
+    ws
+}
+
+async fn seed(url: &str, scope: &str, users: &[String]) {
+    let mut app = client(url, APP).await;
+    let changes = users
+        .iter()
+        .map(|u| (format!("members/{u}"), Some(json!(true))))
+        .collect();
+    let id = format!("seed-{scope}");
+    let scope = scope.into();
+    ask(&mut app, &Request::Push { scope, id, changes }).await;
+}
+
+fn ms(us: u64) -> f64 {
+    us as f64 / 1000.0
+}
+
+fn pct(sorted: &[u64], p: usize) -> u64 {
+    sorted
+        .get(sorted.len().saturating_sub(1) * p / 100)
+        .copied()
+        .unwrap_or(0)
+}
+
+#[derive(Default)]
+struct Seen {
+    latencies: Vec<u64>,
+    received: u64,
+    newest: bool,
+    drain_ms: u128,
+}
+
+struct Participant {
+    url: String,
+    me: String,
+    fast: u64,
+    sends: u64,
+    period: Duration,
+    phase: Duration,
+    secs: u64,
+    slow: bool,
+    base: Instant,
+    go: Arc<Barrier>,
+}
+
+async fn participant(p: Participant) -> Seen {
+    let mut ws = client(&p.url, &p.me).await;
+    let join = Request::Join {
+        scope: ROOM.into(),
+        value: json!([0, 0]),
+    };
+    let joined = ask(&mut ws, &join).await;
+    assert!(matches!(joined, Message::Joined { .. }), "{joined:?}");
+    p.go.wait().await;
+    let end = Instant::now() + Duration::from_secs(p.secs);
+    let (mut sink, mut stream) = ws.split();
+    let (sends, period, phase, base) = (p.sends, p.period, p.phase, p.base);
+    let mine = if p.slow { 0 } else { sends };
+    let sender = tokio::spawn(async move {
+        sleep(phase).await;
+        let mut tick = tokio::time::interval(period);
+        for counter in 1..=mine {
+            tick.tick().await;
+            let value = json!([counter, base.elapsed().as_micros() as u64]);
+            let update = Request::Update {
+                scope: ROOM.into(),
+                counter,
+                value,
+            };
+            sink.send(text(&update)).await.unwrap();
+        }
+        sink
+    });
+    let fast: Vec<String> = (0..p.fast).map(|i| format!("p{i}")).collect();
+    let mut last: HashMap<String, u64> = HashMap::new();
+    let mut seen = Seen::default();
+    let deadline = (end + GRACE).into();
+    loop {
+        if p.slow && Instant::now() < end {
+            sleep(SLOW_READ).await;
+        }
+        let Ok(Some(Ok(frame))) = timeout_at(deadline, stream.next()).await else {
+            break;
+        };
+        let Frame::Text(t) = frame else { continue };
+        let Message::Room { changed, .. } = serde_json::from_str(&t).unwrap() else {
+            continue;
+        };
+        let now = base.elapsed().as_micros() as u64;
+        for (who, v) in changed {
+            let (counter, at) = (v[0].as_u64().unwrap(), v[1].as_u64().unwrap());
+            if counter > 0 {
+                seen.received += 1;
+                seen.latencies.push(now.saturating_sub(at));
+            }
+            last.insert(who, counter);
+        }
+        if fast.iter().all(|f| last.get(f) == Some(&sends)) {
+            seen.newest = true;
+            seen.drain_ms = Instant::now().saturating_duration_since(end).as_millis();
+            break;
+        }
+    }
+    drop(sender.await.unwrap());
+    seen
+}
+
+async fn rooms(a: &Args) {
+    let (n, hz, secs, slow) = (
+        a.get("n", 100),
+        a.get("r", 15),
+        a.get("t", 10),
+        a.get("slow", 0),
+    );
+    let server = Child::start();
+    let users: Vec<String> = (0..n)
+        .map(|i| format!("p{i}"))
+        .chain((0..slow).map(|i| format!("s{i}")))
+        .collect();
+    seed(&server.url, ROOM, &users).await;
+    let (cpu0, _) = server.usage();
+    let period = Duration::from_secs_f64(1.0 / hz as f64);
+    let sends = secs * hz;
+    let go = Arc::new(Barrier::new(users.len()));
+    let base = Instant::now();
+    let tasks: Vec<_> = users
+        .iter()
+        .enumerate()
+        .map(|(i, me)| {
+            let is_slow = i as u64 >= n;
+            tokio::spawn(participant(Participant {
+                url: server.url.clone(),
+                me: me.clone(),
+                fast: n,
+                sends,
+                period,
+                phase: period * i as u32 / users.len() as u32,
+                secs,
+                slow: is_slow,
+                base,
+                go: go.clone(),
+            }))
+        })
+        .collect();
+    let mut seen = Vec::new();
+    for t in tasks {
+        seen.push(t.await.unwrap());
+    }
+    let (cpu1, rss) = server.usage();
+    let (fast, slow_seen) = seen.split_at(n as usize);
+    let mut lat: Vec<u64> = fast.iter().flat_map(|s| s.latencies.clone()).collect();
+    lat.sort_unstable();
+    let sent = n * sends;
+    println!(
+        "n={n} r={hz} t={secs} slow={slow} sent={sent} expected={} received={} p50_ms={:.1} p99_ms={:.1} max_ms={:.1} fast_newest={} slow_received={} slow_newest={} slow_drain_ms={} cpu_s={:.2} rss_mb={:.1}",
+        sent * n,
+        fast.iter().map(|s| s.received).sum::<u64>(),
+        ms(pct(&lat, 50)),
+        ms(pct(&lat, 99)),
+        ms(pct(&lat, 100)),
+        u8::from(fast.iter().all(|s| s.newest)),
+        slow_seen.iter().map(|s| s.received).sum::<u64>(),
+        u8::from(slow_seen.iter().all(|s| s.newest)),
+        slow_seen.iter().map(|s| s.drain_ms).max().unwrap_or(0),
+        cpu1 - cpu0,
+        rss as f64 / 1024.0,
+    );
+}
+
+#[tokio::main]
+async fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some((cmd, rest)) = args.split_first() else {
+        usage()
+    };
+    match (cmd.as_str(), rest) {
+        ("serve", [db]) => serve(db).await,
+        ("rooms", _) => rooms(&Args::parse(rest)).await,
+        _ => usage(),
+    }
+}
