@@ -10,7 +10,7 @@ pub(crate) fn append(
     payload: Value,
     now: u64,
 ) -> Result<Message, Error> {
-    let seq = st.streams.append(&scope, &op, &bytes(&payload), now)?;
+    let seq = st.store.append(&scope, &op, &bytes(&payload), now)?;
     let event = Message::Event {
         scope: scope.clone(),
         event: Event {
@@ -29,7 +29,7 @@ pub(crate) fn subscribe(
     scope: String,
     after: u64,
 ) -> Result<Message, Error> {
-    let c = st.streams.read(&scope, after)?;
+    let c = st.store.read(&scope, after)?;
     let last = c
         .events
         .last()
