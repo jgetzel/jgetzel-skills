@@ -6,15 +6,10 @@ use tokio_tungstenite::tungstenite::Utf8Bytes;
 
 impl Server {
     pub async fn tick(&self, now_ms: u64) {
-        let ticks: Vec<_> = self
-            .shared()
-            .into_iter()
-            .map(|(scope, sc)| {
-                tokio::spawn(async move { tick(&scope, &mut *sc.lock().await, now_ms) })
-            })
-            .collect();
-        for t in ticks {
-            let _ = t.await;
+        for (scope, sc) in self.shared() {
+            if let Ok(mut sc) = sc.try_lock_owned() {
+                tokio::spawn(async move { tick(&scope, &mut sc, now_ms) });
+            }
         }
         let mut scopes = self.scopes.lock().unwrap();
         scopes

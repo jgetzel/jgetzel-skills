@@ -4,7 +4,8 @@ mod temp_db;
 use futures_util::{SinkExt, StreamExt};
 use query_sync_server::wire::{Message, Outcome, Request};
 use query_sync_server::{
-    members, mint, now_ms, Action, Policy, Server, APP, MAX_MESSAGE, QUEUE, ROOM_TIMEOUT_MS,
+    members, mint, now_ms, Action, Policy, Server, APP, MAX_MESSAGE, MAX_SCOPES, QUEUE,
+    ROOM_TIMEOUT_MS,
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -477,9 +478,16 @@ async fn a_silent_participant_expires_on_timeout() {
     ann.ask(join("hall", json!(0))).await;
     let mut bob = env.client("bob").await;
     bob.ask(join("hall", json!(0))).await;
-    env.server.tick(now_ms() + ROOM_TIMEOUT_MS + 1000).await;
+    let server = env.server.clone();
+    let ticker = tokio::spawn(async move {
+        loop {
+            server.tick(now_ms() + ROOM_TIMEOUT_MS + 1000).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
     bob.until(|m| matches!(m, Message::Room { left, .. } if left.contains(&"ann".to_string())))
         .await;
+    ticker.abort();
 }
 
 async fn refused(url: &str, token: String) {
@@ -600,7 +608,7 @@ async fn a_store_error_closes_the_connection_instead_of_answering_denied() {
     ann.send(append("s", "o1")).await;
     closed(&mut ann).await;
 
-    db.execute_batch("DROP TABLE record_writes").unwrap();
+    db.execute_batch("DROP TABLE record_dedup").unwrap();
     let mut ann = env.client("ann").await;
     ann.send(push("s", "w1", "doc/x", Some(json!(1)))).await;
     closed(&mut ann).await;
@@ -936,4 +944,98 @@ async fn a_long_catch_up_arrives_complete_in_order_without_gap_or_duplicate_whil
         assert!(pages >= 3, "{r} read {pages} pages");
         assert_eq!(seen, (1..=total).collect::<Vec<_>>(), "{r}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scope_stuck_behind_a_slow_write_does_not_delay_room_delivery_in_another_scope() {
+    let env = start("stuck", "a", &["ann", "bob", "carl"]).await;
+    admit(&env, "b", &["bob".into(), "carl".into()]).await;
+    let mut bob = env.client("bob").await;
+    bob.ask(join("b", json!(0))).await;
+    let mut carl = env.client("carl").await;
+    carl.ask(join("b", json!(0))).await;
+    let mut ann = env.client("ann").await;
+
+    let db = rusqlite::Connection::open(env._db.path()).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    ann.send(push("a", "stuck", "doc/x", Some(json!(1)))).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    carl.send(Request::Update {
+        scope: "b".into(),
+        counter: 1,
+        value: json!("moved"),
+    })
+    .await;
+    let moved = bob.until(
+        |m| matches!(m, Message::Room { changed, .. } if changed.contains(&("carl".into(), json!("moved")))),
+    );
+    tokio::time::timeout(Duration::from_secs(1), moved)
+        .await
+        .expect("room delivery in b while a waits on the store");
+
+    db.execute_batch("COMMIT").unwrap();
+    assert!(matches!(
+        ann.next().await,
+        Message::Pushed {
+            outcome: Outcome::Applied { .. },
+            ..
+        }
+    ));
+}
+
+fn reason(m: &Message) -> &str {
+    match m {
+        Message::Denied { reason, .. } => reason,
+        m => panic!("not denied: {m:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_is_limited_to_max_scopes_memberships_and_nothing_else_counts() {
+    let env = start("max-scopes", "s", &[]).await;
+    let mut eve = env.client("eve").await;
+    for i in 0..MAX_SCOPES + 50 {
+        assert_eq!(
+            reason(&eve.ask(join(&format!("x{i}"), json!(0))).await),
+            "not allowed"
+        );
+    }
+    let mut app = env.client(APP).await;
+    for i in 0..MAX_SCOPES + 50 {
+        assert!(matches!(
+            app.ask(push(&format!("p{i}"), "w", "doc/x", Some(json!(i))))
+                .await,
+            Message::Pushed {
+                outcome: Outcome::Applied { .. },
+                ..
+            }
+        ));
+    }
+    app.ask(push("s", "admit-eve", "members/eve", Some(json!(true))))
+        .await;
+    assert!(matches!(
+        eve.ask(join("s", json!(0))).await,
+        Message::Joined { .. }
+    ));
+
+    for i in 0..MAX_SCOPES {
+        assert!(matches!(
+            app.ask(watch(&format!("y{i}"))).await,
+            Message::Watching { .. }
+        ));
+    }
+    assert_eq!(
+        reason(&app.ask(watch("one-too-many")).await),
+        "too many scopes"
+    );
+    assert!(matches!(
+        app.ask(push("one-too-many", "w", "doc/x", Some(json!(1))))
+            .await,
+        Message::Pushed { .. }
+    ));
+    assert!(matches!(
+        app.ask(watch("y0")).await,
+        Message::Watching { .. }
+    ));
 }
