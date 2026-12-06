@@ -1,4 +1,6 @@
 mod common;
+#[path = "../../../tests/writes/mod.rs"]
+mod writes;
 
 use common::{Rng, TempDb};
 use query_sync_core::records::{Outcome, Pull, Write};
@@ -8,6 +10,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
+use writes::accept;
 
 const SCOPES: [&str; 3] = ["s0", "s1", "s2"];
 const WRITERS: usize = 4;
@@ -18,10 +21,6 @@ fn put(id: &str) -> Write {
         id: id.into(),
         changes: vec![(format!("w/{id}"), Some(id.as_bytes().to_vec()))],
     }
-}
-
-fn accept(_: &Write, _: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<(), String> {
-    Ok(())
 }
 
 fn cursor(o: Outcome) -> u64 {
@@ -46,13 +45,18 @@ fn writer(store: &Store, t: usize) -> Written {
         let rs = i % SCOPES.len();
         let c = cursor(store.write(SCOPES[rs], "u", &put(&id), 0, accept).unwrap());
         let es = (i + 1) % SCOPES.len();
-        let seq = store.append(SCOPES[es], &id, id.as_bytes(), 0).unwrap();
+        let seq = store
+            .append(SCOPES[es], "u", &id, id.as_bytes(), 0)
+            .unwrap();
         if i % 10 == 9 {
             let (_, old, oc) = &w.records[i - 3];
             let again = store.write(SCOPES[rs], "u", &put(old), 0, accept).unwrap();
             assert_eq!(again, Outcome::Applied { cursor: *oc });
             let (_, old, os) = &w.events[i - 3];
-            assert_eq!(store.append(SCOPES[es], old, b"retry", 0).unwrap(), *os);
+            assert_eq!(
+                store.append(SCOPES[es], "u", old, b"retry", 0).unwrap(),
+                *os
+            );
         }
         w.records.push((rs, id.clone(), c));
         w.events.push((es, id, seq));
@@ -83,7 +87,7 @@ fn reader(store: &Store, seed: u64, done: &AtomicUsize) -> Seen {
                 .unwrap();
             pulls.push((s, pending, p));
         } else {
-            reads.push((s, store.read(SCOPES[s], 0).unwrap()));
+            reads.push((s, store.read(SCOPES[s], 0, usize::MAX).unwrap()));
         }
     }
     (pulls, reads)

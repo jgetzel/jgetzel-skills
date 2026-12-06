@@ -6,13 +6,14 @@ use crate::sql;
 pub(crate) fn append(
     tx: &Connection,
     scope: &str,
+    user: &str,
     op: &str,
     payload: &[u8],
     now_ms: u64,
 ) -> Result<u64> {
     let known: Option<u64> = tx
-        .prepare_cached("SELECT seq FROM stream_ops WHERE scope = ?1 AND op = ?2")?
-        .query_row(params![scope, op], |r| r.get(0))
+        .prepare_cached("SELECT seq FROM stream_dedup WHERE scope = ?1 AND user = ?2 AND op = ?3")?
+        .query_row(params![scope, user, op], |r| r.get(0))
         .optional()?;
     if let Some(seq) = known {
         return Ok(seq);
@@ -27,12 +28,19 @@ pub(crate) fn append(
         "INSERT INTO stream_events (scope, seq, op, payload) VALUES (?1, ?2, ?3, ?4)",
     )?
     .execute(params![scope, seq, op, payload])?;
-    tx.prepare_cached("INSERT INTO stream_ops (scope, op, seq, at_ms) VALUES (?1, ?2, ?3, ?4)")?
-        .execute(params![scope, op, seq, sql(now_ms)])?;
+    tx.prepare_cached(
+        "INSERT INTO stream_dedup (scope, user, op, seq, at_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?
+    .execute(params![scope, user, op, seq, sql(now_ms)])?;
     Ok(seq)
 }
 
-pub(crate) fn read(tx: &Connection, scope: &str, after: u64) -> Result<Catchup<Vec<u8>, Vec<u8>>> {
+pub(crate) fn read(
+    tx: &Connection,
+    scope: &str,
+    after: u64,
+    limit: usize,
+) -> Result<Catchup<Vec<u8>, Vec<u8>>> {
     let snapshot = tx
         .prepare_cached(
             "SELECT snap_seq, snap FROM stream_scopes WHERE scope = ?1 AND snap_seq > ?2",
@@ -45,8 +53,14 @@ pub(crate) fn read(tx: &Connection, scope: &str, after: u64) -> Result<Catchup<V
         })
         .optional()?;
     let after = snapshot.as_ref().map_or(after, |s| s.seq);
-    let events = events_between(tx, scope, after, u64::MAX)?;
-    Ok(Catchup { snapshot, events })
+    let mut events = events_between(tx, scope, after, u64::MAX, (limit as u64).saturating_add(1))?;
+    let more = events.len() > limit;
+    events.truncate(limit);
+    Ok(Catchup {
+        snapshot,
+        events,
+        more,
+    })
 }
 
 pub(crate) fn compact(
@@ -65,14 +79,14 @@ pub(crate) fn compact(
     };
     let upto = upto.min(head);
     if upto > from {
-        let events = events_between(tx, scope, from, upto)?;
+        let events = events_between(tx, scope, from, upto, u64::MAX)?;
         let state = fold(prev, &events);
         tx.prepare_cached("UPDATE stream_scopes SET snap_seq = ?2, snap = ?3 WHERE scope = ?1")?
             .execute(params![scope, upto, state])?;
         tx.prepare_cached("DELETE FROM stream_events WHERE scope = ?1 AND seq <= ?2")?
             .execute(params![scope, upto])?;
     }
-    tx.prepare_cached("DELETE FROM stream_ops WHERE scope = ?1 AND seq <= ?2 AND at_ms < ?3")?
+    tx.prepare_cached("DELETE FROM stream_dedup WHERE scope = ?1 AND seq <= ?2 AND at_ms < ?3")?
         .execute(params![scope, upto.max(from), sql(forget_before_ms)])?;
     Ok(())
 }
@@ -82,12 +96,13 @@ fn events_between(
     scope: &str,
     after: u64,
     upto: u64,
+    limit: u64,
 ) -> Result<Vec<Event<Vec<u8>>>> {
     let mut stmt = conn.prepare_cached(
         "SELECT seq, op, payload FROM stream_events
-         WHERE scope = ?1 AND seq > ?2 AND seq <= ?3 ORDER BY seq",
+         WHERE scope = ?1 AND seq > ?2 AND seq <= ?3 ORDER BY seq LIMIT ?4",
     )?;
-    let rows = stmt.query_map(params![scope, sql(after), sql(upto)], |r| {
+    let rows = stmt.query_map(params![scope, sql(after), sql(upto), sql(limit)], |r| {
         Ok(Event {
             seq: r.get(0)?,
             op: r.get(1)?,

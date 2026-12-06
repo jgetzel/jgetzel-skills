@@ -1,30 +1,10 @@
 mod rng;
+mod writes;
 
 use query_sync_core::records::{Answer, Outcome, Records, Write};
 use rng::Rng;
 use std::collections::BTreeMap;
-
-fn put(id: &str, key: &str, v: &str) -> Write {
-    Write {
-        id: id.into(),
-        changes: vec![(key.into(), Some(v.as_bytes().to_vec()))],
-    }
-}
-
-fn accept(_: &Write, _: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<(), String> {
-    Ok(())
-}
-
-fn strs(v: &[&str]) -> Vec<String> {
-    v.iter().map(|s| s.to_string()).collect()
-}
-
-fn del(id: &str, key: &str) -> Write {
-    Write {
-        id: id.into(),
-        changes: vec![(key.into(), None)],
-    }
-}
+use writes::{accept, del, put, strs};
 
 #[test]
 fn a_retry_after_a_lost_ack_is_applied_once_with_the_same_outcome() {

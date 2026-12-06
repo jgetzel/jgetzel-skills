@@ -1,5 +1,5 @@
 mod records;
-mod stream;
+mod streams;
 
 use query_sync_core::records::{Outcome, Pull, Write};
 use query_sync_core::stream::{Catchup, Event};
@@ -45,12 +45,14 @@ CREATE TABLE IF NOT EXISTS stream_events (
     payload BLOB NOT NULL,
     PRIMARY KEY (scope, seq)
 ) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS stream_ops (
+DROP TABLE IF EXISTS stream_ops;
+CREATE TABLE IF NOT EXISTS stream_dedup (
     scope TEXT NOT NULL,
+    user TEXT NOT NULL,
     op TEXT NOT NULL,
     seq INTEGER NOT NULL,
     at_ms INTEGER NOT NULL,
-    PRIMARY KEY (scope, op)
+    PRIMARY KEY (scope, user, op)
 ) WITHOUT ROWID;
 ";
 
@@ -125,12 +127,36 @@ impl Store {
         self.reading(|tx| records::pull(tx, scope, user, since, queries, pending, || {}))
     }
 
-    pub fn append(&self, scope: &str, op: &str, payload: &[u8], now_ms: u64) -> Result<u64> {
-        self.writing(|tx| stream::append(tx, scope, op, payload, now_ms))
+    pub fn pull_if(
+        &self,
+        scope: &str,
+        user: &str,
+        since: u64,
+        queries: &[String],
+        pending: &[String],
+        allowed: impl FnOnce(Get) -> bool,
+    ) -> Result<Option<Pull>> {
+        self.reading(|tx| {
+            if !records::reading(tx, scope, allowed)? {
+                return Ok(None);
+            }
+            records::pull(tx, scope, user, since, queries, pending, || {}).map(Some)
+        })
     }
 
-    pub fn read(&self, scope: &str, after: u64) -> Result<Catchup<Vec<u8>, Vec<u8>>> {
-        self.reading(|tx| stream::read(tx, scope, after))
+    pub fn append(
+        &self,
+        scope: &str,
+        user: &str,
+        op: &str,
+        payload: &[u8],
+        now_ms: u64,
+    ) -> Result<u64> {
+        self.writing(|tx| streams::append(tx, scope, user, op, payload, now_ms))
+    }
+
+    pub fn read(&self, scope: &str, after: u64, limit: usize) -> Result<Catchup<Vec<u8>, Vec<u8>>> {
+        self.reading(|tx| streams::read(tx, scope, after, limit))
     }
 
     pub fn compact(
@@ -140,7 +166,7 @@ impl Store {
         forget_before_ms: u64,
         fold: impl FnOnce(Option<Vec<u8>>, &[Event<Vec<u8>>]) -> Vec<u8>,
     ) -> Result<()> {
-        self.writing(|tx| stream::compact(tx, scope, upto, forget_before_ms, fold))
+        self.writing(|tx| streams::compact(tx, scope, upto, forget_before_ms, fold))
     }
 
     fn writing<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
