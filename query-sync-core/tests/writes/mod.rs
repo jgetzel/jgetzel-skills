@@ -9,6 +9,13 @@ pub fn put(id: &str, key: &str, v: &str) -> Write {
     }
 }
 
+pub fn del(id: &str, key: &str) -> Write {
+    Write {
+        id: id.into(),
+        changes: vec![(key.into(), None)],
+    }
+}
+
 pub fn accept(_: &Write, _: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<(), String> {
     Ok(())
 }

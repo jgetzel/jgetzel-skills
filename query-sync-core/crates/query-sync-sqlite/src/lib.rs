@@ -125,6 +125,23 @@ impl Store {
         self.reading(|tx| records::pull(tx, scope, user, since, queries, pending, || {}))
     }
 
+    pub fn pull_if(
+        &self,
+        scope: &str,
+        user: &str,
+        since: u64,
+        queries: &[String],
+        pending: &[String],
+        allowed: impl FnOnce(Get) -> bool,
+    ) -> Result<Option<Pull>> {
+        self.reading(|tx| {
+            if !records::reading(tx, scope, allowed)? {
+                return Ok(None);
+            }
+            records::pull(tx, scope, user, since, queries, pending, || {}).map(Some)
+        })
+    }
+
     pub fn append(&self, scope: &str, op: &str, payload: &[u8], now_ms: u64) -> Result<u64> {
         self.writing(|tx| streams::append(tx, scope, op, payload, now_ms))
     }

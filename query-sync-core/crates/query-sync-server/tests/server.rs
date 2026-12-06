@@ -1035,3 +1035,53 @@ async fn a_connection_is_limited_to_max_scopes_memberships_and_nothing_else_coun
         Message::Watching { .. }
     ));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pull_racing_its_revocation_returns_nothing_committed_after_it() {
+    let env = Arc::new(start("pull-race", "s", &["bob"]).await);
+    let mut app = env.client(APP).await;
+    for round in 0..20 {
+        if round > 0 {
+            let id = format!("admit-{round}");
+            app.ask(push("s", &id, "members/bob", Some(json!(true))))
+                .await;
+        }
+        let mut pullers = Vec::new();
+        for _ in 0..4 {
+            let mut bob = env.client("bob").await;
+            pullers.push(tokio::spawn(async move {
+                let mut seen = Vec::new();
+                loop {
+                    match bob.ask(pull("s", 0, &[])).await {
+                        m @ Message::Pulled { .. } => seen.push(m),
+                        m => return (m, seen),
+                    }
+                }
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let revoke = format!("revoke-{round}");
+        let revoked = cursor(&app.ask(push("s", &revoke, "members/bob", None)).await);
+        let secret = format!("doc/secret-{round}");
+        app.ask(push(
+            "s",
+            &format!("secret-{round}"),
+            &secret,
+            Some(json!(round)),
+        ))
+        .await;
+        for p in pullers {
+            let (last, seen) = p.await.unwrap();
+            assert!(matches!(last, Message::Denied { .. }), "{last:?}");
+            for m in &seen {
+                assert!(cursor(m) < revoked, "round {round}: {m:?}");
+                let Message::Pulled { answers, .. } = m else {
+                    unreachable!()
+                };
+                assert!(answers
+                    .iter()
+                    .all(|(_, a)| a.iter().all(|(k, _)| k != &secret)));
+            }
+        }
+    }
+}

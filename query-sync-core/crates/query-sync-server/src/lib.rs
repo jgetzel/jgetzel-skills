@@ -347,6 +347,22 @@ impl Server {
             let Ok(permit) = tx.clone().reserve_owned().await else {
                 break;
             };
+            if let Request::Pull {
+                scope,
+                since,
+                queries,
+                pending,
+            } = req
+            {
+                let (s, p) = (self.clone(), peer.clone());
+                match spawn_blocking(move || s.pull(&p.user, scope, since, &queries, &pending))
+                    .await
+                {
+                    Ok(Ok(m)) => permit.send(encode(&m)),
+                    _ => break,
+                };
+                continue;
+            }
             let Some((scope, _)) = route(&req) else {
                 permit.send(encode(&denied(String::new(), "already welcomed")));
                 continue;
@@ -427,12 +443,7 @@ impl Server {
         let msg = match req {
             Request::Hello { .. } => denied(String::new(), "already welcomed"),
             Request::Push { scope, id, changes } => self.push(sc, user, scope, id, changes)?,
-            Request::Pull {
-                scope,
-                since,
-                queries,
-                pending,
-            } => records::pull(&self.store, user, scope, since, &queries, &pending)?,
+            Request::Pull { .. } => unreachable!(),
             Request::Watch { scope } => records::watch(sc, peer, scope),
             Request::Append { scope, op, payload } => {
                 streams::append(&self.store, sc, scope, op, payload, now)?

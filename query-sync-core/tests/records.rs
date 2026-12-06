@@ -4,14 +4,7 @@ mod writes;
 use query_sync_core::records::{Answer, Outcome, Records, Write};
 use rng::Rng;
 use std::collections::BTreeMap;
-use writes::{accept, put, strs};
-
-fn del(id: &str, key: &str) -> Write {
-    Write {
-        id: id.into(),
-        changes: vec![(key.into(), None)],
-    }
-}
+use writes::{accept, del, put, strs};
 
 #[test]
 fn a_retry_after_a_lost_ack_is_applied_once_with_the_same_outcome() {

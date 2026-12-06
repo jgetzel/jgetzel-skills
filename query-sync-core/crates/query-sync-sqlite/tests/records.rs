@@ -7,7 +7,7 @@ use query_sync_core::records::{Outcome, Records, Write};
 use query_sync_core::{lays, receive, Pend};
 use query_sync_sqlite::Store;
 use std::collections::HashMap;
-use writes::{accept, put, strs};
+use writes::{accept, del, put, strs};
 
 fn refuse(_: &Write, _: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<(), String> {
     Err("locked".into())
@@ -418,4 +418,28 @@ fn forgetting_more_than_one_chunk_matches_the_model() {
             write(&s, m, scope, "u0", &format!("w{i}"), 5_000, &mut rng);
         }
     }
+}
+
+#[test]
+fn a_gated_pull_decides_and_reads_from_one_snapshot() {
+    let db = TempDb::new("gated-pull");
+    let s = Store::open(db.path()).unwrap();
+    s.write("space", "@app", &put("m", "members/bob", "1"), 0, accept)
+        .unwrap();
+    let member = |get: &dyn Fn(&str) -> Option<Vec<u8>>| get("members/bob").is_some();
+    let q = strs(&["doc/"]);
+    let p = s
+        .pull_if("space", "bob", 0, &q, &[], |get| {
+            let allowed = member(get);
+            s.write("space", "@app", &del("r", "members/bob"), 0, accept)
+                .unwrap();
+            s.write("space", "@app", &put("x", "doc/secret", "s"), 0, accept)
+                .unwrap();
+            allowed
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(p.cursor, 1);
+    assert_eq!(p.answers, vec![("doc/".into(), vec![])]);
+    assert_eq!(s.pull_if("space", "bob", 0, &q, &[], member).unwrap(), None);
 }
