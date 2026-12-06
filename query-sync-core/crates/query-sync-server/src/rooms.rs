@@ -1,6 +1,5 @@
 use crate::wire::Message;
 use crate::{encode, Peer, Scope};
-use query_sync_core::rooms::Drain;
 use serde_json::Value;
 use std::sync::Arc;
 use tokio_tungstenite::tungstenite::Utf8Bytes;
@@ -8,13 +7,13 @@ use tokio_tungstenite::tungstenite::Utf8Bytes;
 pub(crate) fn tick(scope: &str, sc: &mut Scope, now_ms: u64) {
     let Scope { room, members, .. } = sc;
     room.expire(now_ms);
-    let mut sent: Vec<(Arc<Drain<Value>>, Utf8Bytes)> = Vec::new();
+    let mut sent: Vec<(Arc<_>, Utf8Bytes)> = Vec::new();
     for m in members.values() {
         let Some(r) = m.viewer else { continue };
         let Ok(permit) = m.peer.tx.try_reserve() else {
             continue;
         };
-        let d = room.drain_shared(r);
+        let d = room.drain(r);
         if d.changed.is_empty() && d.left.is_empty() {
             continue;
         }

@@ -26,7 +26,7 @@ struct Cursor {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Viewer(u64);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Drain<V> {
     pub changed: Vec<(String, V)>,
     pub left: Vec<String>,
@@ -160,18 +160,7 @@ impl<V: Clone> Room<V> {
         self.viewers.remove(&viewer);
     }
 
-    pub fn pending_len(&self, viewer: Viewer) -> usize {
-        self.viewers.get(&viewer).map_or(0, |c| {
-            let d = self.pending(c);
-            d.changed.len() + d.left.len()
-        })
-    }
-
-    pub fn drain(&mut self, viewer: Viewer) -> Drain<V> {
-        Arc::unwrap_or_clone(self.drain_shared(viewer))
-    }
-
-    pub fn drain_shared(&mut self, viewer: Viewer) -> Arc<Drain<V>> {
+    pub fn drain(&mut self, viewer: Viewer) -> Arc<Drain<V>> {
         if self.shared_generation != self.generation {
             self.shared.clear();
             self.shared_generation = self.generation;
