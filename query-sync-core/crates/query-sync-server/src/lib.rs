@@ -6,7 +6,7 @@ pub mod wire;
 
 use futures_util::{SinkExt, StreamExt};
 use query_sync_core::records::Write;
-use query_sync_core::room::{Reader, Room};
+use query_sync_core::rooms::{Room, Viewer};
 use query_sync_sqlite::Store;
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
@@ -84,7 +84,7 @@ struct Member {
     peer: Arc<Peer>,
     watch: bool,
     sub: Option<u64>,
-    reader: Option<Reader>,
+    viewer: Option<Viewer>,
 }
 
 impl Member {
@@ -92,7 +92,7 @@ impl Member {
         [
             self.watch.then_some(Gate::Pull),
             self.sub.map(|_| Gate::Subscribe),
-            self.reader.map(|_| Gate::Join),
+            self.viewer.map(|_| Gate::Join),
         ]
         .into_iter()
         .flatten()
@@ -145,13 +145,13 @@ impl Scope {
             peer: peer.clone(),
             watch: false,
             sub: None,
-            reader: None,
+            viewer: None,
         })
     }
 
     fn end(&mut self, c: u64) -> Option<Arc<Peer>> {
         let m = self.members.remove(&c)?;
-        if let Some(r) = m.reader {
+        if let Some(r) = m.viewer {
             self.room.close(r);
             self.room.leave(&m.peer.user, &c.to_string());
         }
@@ -166,13 +166,13 @@ impl Scope {
             Kind::Records => m.watch = false,
             Kind::Streams => m.sub = None,
             Kind::Rooms => {
-                if let Some(r) = m.reader.take() {
+                if let Some(r) = m.viewer.take() {
                     self.room.close(r);
                     self.room.leave(&m.peer.user, &c.to_string());
                 }
             }
         }
-        if m.watch || m.sub.is_some() || m.reader.is_some() {
+        if m.watch || m.sub.is_some() || m.viewer.is_some() {
             return true;
         }
         self.members.remove(&c);

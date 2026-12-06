@@ -14,7 +14,7 @@ struct Pending {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct Reader(u64);
+pub struct Viewer(u64);
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Drain<V> {
@@ -25,8 +25,8 @@ pub struct Drain<V> {
 pub struct Room<V> {
     timeout_ms: u64,
     people: HashMap<String, Entry<V>>,
-    readers: HashMap<Reader, Pending>,
-    next_reader: u64,
+    viewers: HashMap<Viewer, Pending>,
+    next_viewer: u64,
 }
 
 impl<V: Clone> Room<V> {
@@ -34,8 +34,8 @@ impl<V: Clone> Room<V> {
         Room {
             timeout_ms,
             people: HashMap::new(),
-            readers: HashMap::new(),
-            next_reader: 0,
+            viewers: HashMap::new(),
+            next_viewer: 0,
         }
     }
 
@@ -125,11 +125,11 @@ impl<V: Clone> Room<V> {
         gone
     }
 
-    pub fn open(&mut self) -> (Reader, Vec<(String, V)>) {
-        let r = Reader(self.next_reader);
-        self.next_reader += 1;
+    pub fn open(&mut self) -> (Viewer, Vec<(String, V)>) {
+        let r = Viewer(self.next_viewer);
+        self.next_viewer += 1;
         let known = self.people.keys().cloned().collect();
-        self.readers.insert(
+        self.viewers.insert(
             r,
             Pending {
                 known,
@@ -139,20 +139,20 @@ impl<V: Clone> Room<V> {
         (r, self.snapshot())
     }
 
-    pub fn close(&mut self, reader: Reader) {
-        self.readers.remove(&reader);
+    pub fn close(&mut self, viewer: Viewer) {
+        self.viewers.remove(&viewer);
     }
 
-    pub fn pending_len(&self, reader: Reader) -> usize {
-        self.readers.get(&reader).map_or(0, |p| p.dirty.len())
+    pub fn pending_len(&self, viewer: Viewer) -> usize {
+        self.viewers.get(&viewer).map_or(0, |p| p.dirty.len())
     }
 
-    pub fn drain(&mut self, reader: Reader) -> Drain<V> {
+    pub fn drain(&mut self, viewer: Viewer) -> Drain<V> {
         let mut out = Drain {
             changed: Vec::new(),
             left: Vec::new(),
         };
-        let Some(p) = self.readers.get_mut(&reader) else {
+        let Some(p) = self.viewers.get_mut(&viewer) else {
             return out;
         };
         for k in p.dirty.drain() {
@@ -171,14 +171,14 @@ impl<V: Clone> Room<V> {
     }
 
     fn mark_changed(&mut self, participant: &str) {
-        for p in self.readers.values_mut() {
+        for p in self.viewers.values_mut() {
             p.dirty.insert(participant.into());
         }
     }
 
     fn remove(&mut self, participant: &str) {
         self.people.remove(participant);
-        for p in self.readers.values_mut() {
+        for p in self.viewers.values_mut() {
             if p.known.contains(participant) {
                 p.dirty.insert(participant.into());
             } else {

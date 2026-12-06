@@ -1,6 +1,6 @@
 mod rng;
 
-use query_sync_core::stream::{Catchup, Event, Log, Offer, Reader};
+use query_sync_core::streams::{Catchup, Event, Log, Offer, Reader};
 use rng::Rng;
 
 type L = Log<u32, Vec<u32>>;

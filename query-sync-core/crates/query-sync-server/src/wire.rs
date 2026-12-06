@@ -1,4 +1,4 @@
-use query_sync_core::{records, stream};
+use query_sync_core::{records, streams};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -154,8 +154,8 @@ impl From<records::Outcome> for Outcome {
     }
 }
 
-impl From<stream::Event<Vec<u8>>> for Event {
-    fn from(e: stream::Event<Vec<u8>>) -> Event {
+impl From<streams::Event<Vec<u8>>> for Event {
+    fn from(e: streams::Event<Vec<u8>>) -> Event {
         Event {
             seq: e.seq,
             op: e.op,
@@ -164,8 +164,8 @@ impl From<stream::Event<Vec<u8>>> for Event {
     }
 }
 
-impl From<stream::Snapshot<Vec<u8>>> for Snapshot {
-    fn from(s: stream::Snapshot<Vec<u8>>) -> Snapshot {
+impl From<streams::Snapshot<Vec<u8>>> for Snapshot {
+    fn from(s: streams::Snapshot<Vec<u8>>) -> Snapshot {
         Snapshot {
             seq: s.seq,
             state: value(&s.state),

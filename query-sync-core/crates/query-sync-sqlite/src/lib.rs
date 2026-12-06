@@ -2,7 +2,7 @@ mod records;
 mod streams;
 
 use query_sync_core::records::{Outcome, Pull, Write};
-use query_sync_core::stream::{Catchup, Event};
+use query_sync_core::streams::{Catchup, Event};
 use rusqlite::{Connection, Result, TransactionBehavior};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};

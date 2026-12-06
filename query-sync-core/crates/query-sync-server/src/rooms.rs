@@ -22,7 +22,7 @@ fn tick(scope: &str, sc: &mut Scope, now_ms: u64) {
     room.expire(now_ms);
     let mut last: Option<(Message, Utf8Bytes)> = None;
     for m in members.values() {
-        let Some(r) = m.reader else { continue };
+        let Some(r) = m.viewer else { continue };
         let Ok(permit) = m.peer.tx.try_reserve() else {
             continue;
         };
@@ -51,7 +51,7 @@ fn tick(scope: &str, sc: &mut Scope, now_ms: u64) {
 }
 
 pub(crate) fn heartbeat(sc: &mut Scope, peer: &Peer, now: u64) {
-    if sc.members.get(&peer.id).is_some_and(|m| m.reader.is_some()) {
+    if sc.members.get(&peer.id).is_some_and(|m| m.viewer.is_some()) {
         sc.room.heartbeat(&peer.user, &peer.id.to_string(), now);
     }
 }
@@ -64,9 +64,9 @@ pub(crate) fn join(
     now: u64,
 ) -> Message {
     sc.room.join(&peer.user, &peer.id.to_string(), value, now);
-    if sc.member(peer).reader.is_none() {
+    if sc.member(peer).viewer.is_none() {
         let r = sc.room.open().0;
-        sc.member(peer).reader = Some(r);
+        sc.member(peer).viewer = Some(r);
     }
     Message::Joined {
         scope,
@@ -75,7 +75,7 @@ pub(crate) fn join(
 }
 
 pub(crate) fn update(sc: &mut Scope, peer: &Peer, counter: u64, value: Value, now: u64) {
-    if sc.members.get(&peer.id).is_some_and(|m| m.reader.is_some()) {
+    if sc.members.get(&peer.id).is_some_and(|m| m.viewer.is_some()) {
         sc.room
             .update(&peer.user, &peer.id.to_string(), counter, value, now);
     }

@@ -4,7 +4,7 @@ mod writes;
 
 use common::{Rng, TempDb};
 use query_sync_core::records::{Outcome, Pull, Write};
-use query_sync_core::stream::Catchup;
+use query_sync_core::streams::Catchup;
 use query_sync_sqlite::Store;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};

@@ -1,4 +1,4 @@
-use q::stream::{Offer, Reader};
+use q::streams::{Offer, Reader};
 use q::Pend;
 use query_sync_core as q;
 
