@@ -259,19 +259,19 @@ fn the_model_and_the_store_agree_on_random_operations() {
                     let got = store.write(scope, &w, guarded).unwrap();
                     assert_eq!(
                         got,
-                        model.write(&w, guarded),
+                        model.write("u", &w, 0, guarded),
                         "seed {seed} step {step} {w:?}"
                     );
                 }
                 5..=8 => {
-                    let cursor = model.pull(0, &[], &[]).cursor;
+                    let cursor = model.pull("u", 0, &[], &[]).cursor;
                     let since = rng.below(cursor + 3);
                     let queries = rng.some(QUERIES);
                     let pending = rng.some(IDS);
                     let got = store.pull(scope, since, &queries, &pending).unwrap();
                     assert_eq!(
                         got,
-                        model.pull(since, &queries, &pending),
+                        model.pull("u", since, &queries, &pending),
                         "seed {seed} step {step}"
                     );
                 }

@@ -29,8 +29,9 @@ pub fn answer_all(since: u64, cursor: u64) -> bool {
 #[derive(Default)]
 pub struct Records {
     cursor: u64,
+    floor: u64,
     rows: BTreeMap<String, (u64, Option<Vec<u8>>)>,
-    writes: HashMap<String, Outcome>,
+    writes: HashMap<(String, String), (Outcome, u64)>,
 }
 
 impl Records {
@@ -40,10 +41,13 @@ impl Records {
 
     pub fn write(
         &mut self,
+        user: &str,
         w: &Write,
+        now_ms: u64,
         check: impl FnOnce(&Write, &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<(), String>,
     ) -> Outcome {
-        if let Some(o) = self.writes.get(&w.id) {
+        let id = (user.to_string(), w.id.clone());
+        if let Some((o, _)) = self.writes.get(&id) {
             return o.clone();
         }
         let outcome = match check(w, &|k| self.get(k)) {
@@ -58,16 +62,31 @@ impl Records {
                 }
             }
         };
-        self.writes.insert(w.id.clone(), outcome.clone());
+        self.writes.insert(id, (outcome.clone(), now_ms));
         outcome
     }
 
-    pub fn pull(&self, since: u64, queries: &[String], pending: &[String]) -> Pull {
+    pub fn forget(&mut self, before_ms: u64) {
+        let floor = &mut self.floor;
+        self.writes.retain(|_, (o, at)| {
+            if let (true, Outcome::Applied { cursor }) = (*at < before_ms, &*o) {
+                *floor = (*floor).max(*cursor);
+            }
+            *at >= before_ms
+        });
+        let floor = self.floor;
+        self.rows.retain(|_, (c, v)| v.is_some() || *c > floor);
+    }
+
+    pub fn pull(&self, user: &str, since: u64, queries: &[String], pending: &[String]) -> Pull {
         let acks = pending
             .iter()
-            .filter_map(|id| self.writes.get(id).map(|o| (id.clone(), o.clone())))
+            .filter_map(|id| {
+                let (o, _) = self.writes.get(&(user.to_string(), id.clone()))?;
+                Some((id.clone(), o.clone()))
+            })
             .collect();
-        let all = answer_all(since, self.cursor);
+        let all = answer_all(since, self.cursor) || since < self.floor;
         let answers = queries
             .iter()
             .filter(|p| all || self.under(p).any(|(_, (c, _))| *c > since))
