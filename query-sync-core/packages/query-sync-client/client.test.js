@@ -505,9 +505,11 @@ test("after revoked or denied a channel drops itself and is not re-established",
   new StreamClient(r.connection, { kernel, scope: "s", onDenied: (m) => seen.push(`streams:${m.type}`) });
   new RoomClient(r.connection, { scope: "b", value: [0], onEnded: (m) => seen.push(`rooms:${m.type}`) });
   const first = r.online();
+  assert.deepEqual(first.types(), ["hello", "watch", "pull", "subscribe", "join"]);
   first.reply({ type: "revoked", scope: "b" });
-  first.reply({ type: "denied", scope: "s", reason: "not allowed" });
+  for (const scope of ["b", "b", "s", "b"]) first.reply({ type: "denied", scope, reason: "not allowed" });
   assert.deepEqual(seen.sort(), ["records:revoked", "rooms:revoked", "streams:denied"]);
+  assert.equal(r.connection.expected.length, 0);
   assert.equal(r.connection.channels.size, 0);
   first.close();
   await sleep();

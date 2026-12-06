@@ -94,7 +94,7 @@ export class RecordsClient {
   }
 
   sendPush(write) {
-    if (this.connection.send({ type: "push", scope: this.scope, id: write.id, changes: write.changes })) {
+    if (this.connection.send(this, { type: "push", scope: this.scope, id: write.id, changes: write.changes })) {
       this.sent.add(write.id);
     }
   }
@@ -111,7 +111,7 @@ export class RecordsClient {
     const queries = partial && since === 0 ? missing : all;
     this.pulling = { full: queries === all };
     if (this.pulling.full) this.stale = false;
-    this.connection.send({
+    this.connection.send(this, {
       type: "pull",
       scope: this.scope,
       since,
@@ -124,7 +124,7 @@ export class RecordsClient {
     this.sent.clear();
     this.pulling = null;
     this.stale = true;
-    this.connection.send({ type: "watch", scope: this.scope });
+    this.connection.send(this, { type: "watch", scope: this.scope });
     this.outbox.forEach((write) => this.sendPush(write));
     this.pump();
   }
@@ -136,7 +136,7 @@ export class RecordsClient {
 
   close() {
     this.end();
-    this.connection.send({ type: "close", scope: this.scope, kind: this.kind });
+    this.connection.send(this, { type: "close", scope: this.scope, kind: this.kind });
   }
 
   end() {

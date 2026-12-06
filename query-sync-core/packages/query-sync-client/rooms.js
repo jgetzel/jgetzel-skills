@@ -18,7 +18,7 @@ export class RoomClient {
   reopen() {
     if (this.ended) return;
     this.counter = 0;
-    this.connection.send({ type: "join", scope: this.scope, value: this.value });
+    this.connection.send(this, { type: "join", scope: this.scope, value: this.value });
   }
 
   closed() {}
@@ -26,13 +26,13 @@ export class RoomClient {
   close() {
     this.ended = true;
     this.connection.unregister(this);
-    this.connection.send({ type: "close", scope: this.scope, kind: this.kind });
+    this.connection.send(this, { type: "close", scope: this.scope, kind: this.kind });
   }
 
   update(value) {
     this.value = value;
     if (this.ended || !this.connection.up) return;
-    this.connection.send({ type: "update", scope: this.scope, counter: ++this.counter, value });
+    this.connection.send(this, { type: "update", scope: this.scope, counter: ++this.counter, value });
   }
 
   handle(msg) {
