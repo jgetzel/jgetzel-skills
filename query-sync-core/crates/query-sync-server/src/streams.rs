@@ -16,16 +16,18 @@ pub(crate) fn append(
     now: u64,
 ) -> Result<Message, Error> {
     let seq = store.append(&scope, user, &op, &bytes(&payload), now)?;
-    let event = Message::Event {
-        scope: scope.clone(),
-        event: Event {
-            seq,
-            op: op.clone(),
-            payload,
-        },
-    };
-    sc.tail = Some((seq, encode(&event)));
-    resend(sc);
+    if sc.tail.as_ref().is_none_or(|(newest, _)| seq > *newest) {
+        let event = Message::Event {
+            scope: scope.clone(),
+            event: Event {
+                seq,
+                op: op.clone(),
+                payload,
+            },
+        };
+        sc.tail = Some((seq, encode(&event)));
+        resend(sc);
+    }
     Ok(Message::Appended { scope, op, seq })
 }
 
@@ -63,5 +65,38 @@ pub(crate) fn resend(sc: &mut Scope) {
         if m.sub.is_some_and(|last| last < *seq) && m.peer.tx.try_send(event.clone()).is_ok() {
             m.sub = Some(*seq);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{members, Server};
+    use serde_json::json;
+    use std::path::Path;
+    use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn a_subscriber_behind_the_newest_event_is_resent_it_after_a_retried_append() {
+        let server = Server::new(Path::new(":memory:"), Vec::new(), members).unwrap();
+        let (tx, mut rx) = mpsc::channel(1);
+        let peer = Arc::new(Peer {
+            id: 0,
+            user: "bob".into(),
+            tx,
+            writer: tokio::spawn(async {}).abort_handle(),
+        });
+        let mut sc = Scope::new();
+        let s = || "s".to_string();
+        sc.member(&peer).sub = Some(0);
+        for op in ["o1", "o2", "o3", "o1"] {
+            append(&server.store, &mut sc, "ann", s(), op.into(), json!(op), 0).unwrap();
+        }
+        assert!(rx.recv().await.unwrap().contains("\"seq\":1"));
+        resend(&mut sc);
+        let nudge = rx
+            .try_recv()
+            .expect("the tick resends the newest event to a subscriber behind it");
+        assert!(nudge.contains("\"seq\":3"), "{nudge}");
     }
 }
