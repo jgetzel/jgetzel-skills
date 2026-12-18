@@ -131,24 +131,6 @@ def test_live_oom_kill (_ : T) : IO Unit := do
   unless r.exitCode ≥ 128 do fail s!"exit {r.exitCode}, wanted a signal death"
   has (out.message.getD "") "0.1G claim"
 
-def tests : List Case := [
-  ("test_each_placeholder", test_each_placeholder),
-  ("test_several_in_a_word", test_several_in_a_word),
-  ("test_doubled_braces_are_literal", test_doubled_braces_are_literal),
-  ("test_other_braces_untouched", test_other_braces_untouched),
-  ("test_unknown_names_are_left_alone", test_unknown_names_are_left_alone),
-  ("test_mem_rounds_down", test_mem_rounds_down),
-  ("test_wrap_everything", test_wrap_everything),
-  ("test_wrap_keeps_dollars_from_systemd", test_wrap_keeps_dollars_from_systemd),
-  ("test_wrap_without_ionice", test_wrap_without_ionice),
-  ("test_wrap_limit_only", test_wrap_limit_only),
-  ("test_wrap_nice_only", test_wrap_nice_only),
-  ("test_wrap_nothing", test_wrap_nothing),
-  ("test_wrap_no_systemd", test_wrap_no_systemd),
-  ("test_unit_name", test_unit_name),
-  ("test_finish_exit", test_finish_exit),
-  ("test_finish_signal_without_oom", test_finish_signal_without_oom),
-  ("test_finish_oom", test_finish_oom),
-  ("test_live_oom_kill", test_live_oom_kill)]
+def tests : List Case := tests%
 
 end Claims.Tests.Wrap

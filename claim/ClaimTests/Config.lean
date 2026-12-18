@@ -183,23 +183,6 @@ def test_load (t : T) : IO Unit := do
   | .error e => eq e s!"{p}:2: unknown key bogus"
   | _ => fail "a file with an unknown key"
 
-def tests : List Case := [
-  ("test_empty_file_is_all_defaults", test_empty_file_is_all_defaults),
-  ("test_every_value_type", test_every_value_type),
-  ("test_sizes_and_durations", test_sizes_and_durations),
-  ("test_arrays_span_lines", test_arrays_span_lines),
-  ("test_comments_and_blanks", test_comments_and_blanks),
-  ("test_string_escapes", test_string_escapes),
-  ("test_machine_tables", test_machine_tables),
-  ("test_error_unknown_key", test_error_unknown_key),
-  ("test_error_wrong_type", test_error_wrong_type),
-  ("test_error_bad_values", test_error_bad_values),
-  ("test_error_syntax", test_error_syntax),
-  ("test_error_duplicates", test_error_duplicates),
-  ("test_defaults", test_defaults),
-  ("test_precedence", test_precedence),
-  ("test_flags_only_turn_nice_and_limit_off", test_flags_only_turn_nice_and_limit_off),
-  ("test_transport_argv", test_transport_argv),
-  ("test_load", test_load)]
+def tests : List Case := tests%
 
 end Claims.Tests.Config

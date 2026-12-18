@@ -39,16 +39,6 @@ private def lsOfDrain : Ls :=
 #guard (parseLs lsOfDrain.text).bind (·.drain) == some 5
 #guard (parseLs { lsOfDrain with drain := none }.text).bind (·.drain) == none
 
-/-- A drain of the world's machine in the background, polling every 100 ms: its world, whose `out` and `err` are its own, and
-its exit code to come. -/
-def bgDrain (w : World) (args : List String) : IO (World × Task (Except IO.Error UInt32)) := do
-  let w ← w.fresh
-  let task ← IO.asTask (Claims.cli w.host (["drain", "here", "--poll", "100ms"] ++ args)) .dedicated
-  return (w, task)
-
-/-- The ledger file's text, "" before there is one. -/
-def ledgerText (w : World) : IO String := return (← slurp (w.dir ++ "/ledger")).getD ""
-
 /-- A process the fake world knows, as a claim's holder. -/
 def holder (w : World) (pid : Nat) (id : String) : IO Unit := do
   w.live.modify (· ++ [(pid, s!"s{pid}")])
@@ -59,7 +49,7 @@ deadline, and the drain is done when the claims end, with no signal sent. The ma
 def test_drain_refuses_new_claims_and_ends_with_the_claims (t : T) : IO Unit := do
   let w ← World.new t
   holder w 4242 "hog"
-  let (d, task) ← bgDrain w ["--deadline", "10m"]
+  let (d, task) ← bg w ["drain", "here", "--poll", "100ms", "--deadline", "10m"]
   until_ do return subIn (← ledgerText w) "drain 1000600\n"
   has (← ledgerText w) "off 1\n"
   let r ← claim w ["run", "--cores", "1", "--", "echo", "ran"]
@@ -94,7 +84,7 @@ def test_drain_term_then_kill_after_the_grace (t : T) : IO Unit := do
     mkdir s!"{w.dir}/jobs/{j}"
     put s!"{w.dir}/jobs/{j}/claim" (c ++ "\n")
     put s!"{w.dir}/jobs/{j}/pid" s!"{p} s{p}\n"
-  let (d, task) ← bgDrain w ["--deadline", "10m", "--grace", "30s"]
+  let (d, task) ← bg w ["drain", "here", "--poll", "100ms", "--deadline", "10m", "--grace", "30s"]
   until_ do return subIn (← ledgerText w) "drain 1000600\n"
   eq (← w.signalled.get) []
   w.now.set 1000601
@@ -126,7 +116,7 @@ def test_drain_term_then_kill_after_the_grace (t : T) : IO Unit := do
 def test_drain_ended_by_on (t : T) : IO Unit := do
   let w ← World.new t
   holder w 4242 "hog"
-  let (d, task) ← bgDrain w ["--deadline", "10m"]
+  let (d, task) ← bg w ["drain", "here", "--poll", "100ms", "--deadline", "10m"]
   until_ do return subIn (← ledgerText w) "off 1\n"
   eq (← claim w ["on", "here"]).code 0
   eq (← Claims.Tests.Cli.ended task) 1
@@ -140,7 +130,7 @@ def test_drain_ended_by_on (t : T) : IO Unit := do
 def test_drain_claims_left_after_kill_are_an_error (t : T) : IO Unit := do
   let w ← World.new t
   holder w 4242 "a"
-  let (d, task) ← bgDrain w ["--deadline", "10m", "--grace", "30s"]
+  let (d, task) ← bg w ["drain", "here", "--poll", "100ms", "--deadline", "10m", "--grace", "30s"]
   until_ do return subIn (← ledgerText w) "drain 1000600\n"
   w.now.set 1000601
   until_ do return (← w.signalled.get).length == 1
@@ -284,16 +274,6 @@ def test_drain_a_remote_machine (t : T) : IO Unit := do
   hasnt (← readF [t.d, "far", "laptop", "claim", "ledger"]) "drain"
   eq (← claim w ["run", "--on", "laptop", "--cores", "1", "--", "true"]).code 0
 
-def tests : List Case := [
-  ("test_drain_refuses_new_claims_and_ends_with_the_claims", test_drain_refuses_new_claims_and_ends_with_the_claims),
-  ("test_drain_term_then_kill_after_the_grace", test_drain_term_then_kill_after_the_grace),
-  ("test_drain_ended_by_on", test_drain_ended_by_on),
-  ("test_drain_claims_left_after_kill_are_an_error", test_drain_claims_left_after_kill_are_an_error),
-  ("test_unhold_with_keep_times_the_claim_at_once", test_unhold_with_keep_times_the_claim_at_once),
-  ("test_drain_ops_stop_and_on", test_drain_ops_stop_and_on),
-  ("test_drain_clock_deadline", test_drain_clock_deadline),
-  ("test_drain_stops_a_foreground_and_a_detached_job", test_drain_stops_a_foreground_and_a_detached_job),
-  ("test_drain_kills_a_job_that_ignores_term", test_drain_kills_a_job_that_ignores_term),
-  ("test_drain_a_remote_machine", test_drain_a_remote_machine)]
+def tests : List Case := tests%
 
 end Claims.Tests.Drain

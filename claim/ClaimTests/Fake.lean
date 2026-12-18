@@ -1,4 +1,5 @@
 import Claims.System
+import Claims.Store
 import ClaimTests.Harness
 
 /-! A world for in-process tests: the real ledger store in the test's dir, a clock, readings, a process table and the
@@ -42,7 +43,7 @@ def World.new (t : T) (name := "claim") (now : Int := 1000000) : IO World := do
            fails := ← IO.mkRef 0, live := ← IO.mkRef [(pid, start)],
            caps := ← IO.mkRef { systemdRun := false, ionice := false },
            spawned := ← IO.mkRef [], signalled := ← IO.mkRef [], out := ← IO.mkRef "", err := ← IO.mkRef "",
-           bin := ((← IO.appPath).parent.getD ".").toString ++ "/claim" }
+           bin := ← Tests.bin }
 
 /-- The same world with its own stdout and stderr. -/
 def World.fresh (w : World) : IO World := return { w with out := ← IO.mkRef "", err := ← IO.mkRef "" }
@@ -52,8 +53,7 @@ def jobVars : List String :=
   ["MAKEFLAGS", "CARGO_BUILD_JOBS", "NIX_BUILD_CORES", "NIX_CONFIG"]
 
 def World.env (w : World) : IO (List (String × Option String)) := do
-  return [("PATH", some (w.home ++ "/bin:" ++ (← IO.getEnv "PATH").getD "")), ("XDG_STATE_HOME", some (w.home ++ "/.state")),
-    ("XDG_CONFIG_HOME", some (w.home ++ "/.config"))] ++ jobVars.map (·, none)
+  return (← envIn w.home) ++ jobVars.map (·, none)
 
 /-- The world's processes as the jobs' records see them: the table the test keeps, a group living while a process of its id does. -/
 def World.procs (w : World) : Jobs.Procs :=
@@ -87,8 +87,8 @@ def World.host (w : World) : Host IO where
   store := System.fileStore w.dir w.procs
   config := some (w.home ++ "/.config/claim/config.toml")
   caps := w.caps.get
-  found cmd := do return (← System.whichIn (w.home ++ "/bin:" ++ (← IO.getEnv "PATH").getD "") cmd).isSome
-  plugins := do System.pluginsIn (w.home ++ "/bin:" ++ (← IO.getEnv "PATH").getD "")
+  found cmd := do return (← System.whichIn (← pathIn w.home) cmd).isSome
+  plugins := do System.pluginsIn (← pathIn w.home)
   exec := System.execFile
   spawn j := do
     w.spawned.modify (· ++ [j.argv])
@@ -136,5 +136,15 @@ def World.host (w : World) : Host IO where
   self := [w.bin]
   dir := w.dir
   cwd := pure w.home
+
+/-- A ledger op here, as another process would make it. -/
+def op (w : World) (args : List String) : IO Ledger.Reply := runOp w.host args
+
+/-- The `ls` lines of a kind (`c` or `q`). -/
+def rows (w : World) (tag : String) : IO (List String) :=
+  return (splitlines (← op w ["ls"]).out).filter (·.startsWith (tag ++ " "))
+
+/-- The ledger file's text, "" before there is one. -/
+def ledgerText (w : World) : IO String := return (← slurp (w.dir ++ "/ledger")).getD ""
 
 end Claims.Tests

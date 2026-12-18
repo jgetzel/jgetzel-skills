@@ -54,19 +54,13 @@ def heldTry : Ledger.Op := .try_ { id := "a", cores := some 1, mem := 0, holder 
 #guard Sample.psStarts "  4242 Wed Dec 17 10:00:00 2026\n17 Thu Dec 18 01:02:03 2026\n" ==
   [(4242, "Wed_Dec_17_10:00:00_2026"), (17, "Thu_Dec_18_01:02:03_2026")]
 
-def op (w : World) (args : List String) : IO Ledger.Reply := runOp w.host args
-
 /-- `try` of `cores` and 1 MiB expecting `est` seconds (`-`: no estimate) as holder `holder`, its one-line answer. -/
 def try_ (w : World) (id cores : String) (est := "-") (holder := "t") (wait := "60") : IO String :=
   return strip (← op w ["try", id, cores, "1024", est, holder, wait, "w", "cmd"]).out
 
-/-- The `ls` lines of a kind (`c` or `q`). -/
-def rows (w : World) (tag : String) : IO (List String) :=
-  return (splitlines (← op w ["ls"]).out).filter (·.startsWith (tag ++ " "))
-
 def lsHead (w : World) : IO String := return (splitlines (← op w ["ls"]).out).headD ""
 
-def ledger (w : World) : IO Ledger := do IO.ofExcept (Ledger.parse ((← slurp (w.dir ++ "/ledger")).getD ""))
+def ledger (w : World) : IO Ledger := do IO.ofExcept (Ledger.parse (← ledgerText w))
 
 /-- Changes the ledger under the lock, as a test's fixture. -/
 def seed (w : World) (f : Ledger → Ledger) : IO Unit :=
@@ -74,7 +68,7 @@ def seed (w : World) (f : Ledger → Ledger) : IO Unit :=
 
 /-- The ledger file's line of claim `id`, "" when there is none. -/
 def claimLine (w : World) (id : String) : IO String :=
-  return ((splitlines ((← slurp (w.dir ++ "/ledger")).getD "")).find? (·.startsWith s!"c {id} ")).getD ""
+  return ((splitlines (← ledgerText w)).find? (·.startsWith s!"c {id} ")).getD ""
 
 def test_store_50_parallel_tries_grant_exactly_4 (t : T) : IO Unit := do
   let w ← World.new t
@@ -390,24 +384,6 @@ def test_store_the_real_host_runs_a_job (t : T) : IO Unit := do
   eq (← readF [t.d, "job"]) (← readF [t.d, "here"])
   eq (← h.spawn { argv := [t.d ++ "/no-such-command"], started := fun _ => pure () }) 127
 
-def tests : List Case := [
-  ("test_store_the_real_host_runs_a_job", test_store_the_real_host_runs_a_job),
-  ("test_store_50_parallel_tries_grant_exactly_4", test_store_50_parallel_tries_grant_exactly_4),
-  ("test_store_50_parallel_exclusive_tries_one_winner", test_store_50_parallel_exclusive_tries_one_winner),
-  ("test_store_an_op_waits_for_the_lock_and_a_killed_holder_frees_it", test_store_an_op_waits_for_the_lock_and_a_killed_holder_frees_it),
-  ("test_store_a_failed_reading_is_retried_then_an_error", test_store_a_failed_reading_is_retried_then_an_error),
-  ("test_store_dead_claims_are_not_counted", test_store_dead_claims_are_not_counted),
-  ("test_store_older_ticket_holds_back_younger", test_store_older_ticket_holds_back_younger),
-  ("test_store_a_ticket_lapses_at_its_own_expiry", test_store_a_ticket_lapses_at_its_own_expiry),
-  ("test_store_never_off_and_bad_size", test_store_never_off_and_bad_size),
-  ("test_store_exclusive_all", test_store_exclusive_all),
-  ("test_store_backfill", test_store_backfill),
-  ("test_store_an_old_claim_without_an_estimate_blocks_only_a_head_that_needs_its_cores", test_store_an_old_claim_without_an_estimate_blocks_only_a_head_that_needs_its_cores),
-  ("test_store_reserve", test_store_reserve),
-  ("test_store_an_exclusive_head_keeps_its_place_through_unclaimed_use_then_yields", test_store_an_exclusive_head_keeps_its_place_through_unclaimed_use_then_yields),
-  ("test_store_hold_adds_a_holder_and_fails_on_a_lapsed_claim", test_store_hold_adds_a_holder_and_fails_on_a_lapsed_claim),
-  ("test_store_hold_t_renews_a_timed_claim_and_fails_on_a_lapsed_one", test_store_hold_t_renews_a_timed_claim_and_fails_on_a_lapsed_one),
-  ("test_store_the_ledger_file", test_store_the_ledger_file),
-  ("test_store_this_machines_readings", test_store_this_machines_readings)]
+def tests : List Case := tests%
 
 end Claims.Tests.Store

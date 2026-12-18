@@ -21,6 +21,8 @@ open Claims Claims.Tests
 def all : List (String × String × (T → IO Unit)) :=
   [("store_spec", Store.tests), ("cli_spec", Cli.tests), ("claims_spec", Spec.tests), ("config_spec", Config.tests), ("json_spec", Claims.Tests.Json.tests), ("wrap_spec", Claims.Tests.Wrap.tests), ("job_spec", Claims.Tests.Job.tests), ("drain_spec", Claims.Tests.Drain.tests), ("plugin_spec", Claims.Tests.Plugin.tests), ("shapes_spec", Claims.Tests.Shapes.tests), ("skill_spec", Claims.Tests.Skill.tests)].flatMap fun (s, cs) => cs.map fun (n, f) => (s, n, f)
 
+#all_tests_in all
+
 def main (args : List String) : IO UInt32 := do
   if let ["--hold-lock", f] := args then
     let h ← IO.FS.Handle.mk f .append

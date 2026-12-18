@@ -51,8 +51,6 @@ def test_skill_is_printed (t : T) : IO Unit := do
   eq (← exists_ (t.d ++ "/.state/claim")) false
   eq (← exists_ (t.d ++ "/.config")) false
 
-def tests : List Case := [
-  ("test_skill_mentions_only_what_the_help_has", test_skill_mentions_only_what_the_help_has),
-  ("test_skill_is_printed", test_skill_is_printed)]
+def tests : List Case := tests%
 
 end Claims.Tests.Skill
