@@ -444,7 +444,7 @@ def runCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 := do
     if detach then
       try detachJob h r.s caps g job (!others) dir keep r.ttl
       catch e => do (leave h id pid keep r.ttl : IO Unit); throw e
-      discard <| (callReply h Via.hereOnly none ["unhold", id, toString pid] : IO _)
+      (leave h id pid keep r.ttl : IO Unit)
       h.out id
       return 0
     let rc ← (runJob h r.s caps g job (!others) dir : IO _)
