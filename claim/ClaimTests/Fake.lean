@@ -88,6 +88,7 @@ def World.host (w : World) : Host IO where
   store := System.fileStore w.dir w.procs
   config := some (w.home ++ "/.config/claim/config.toml")
   caps := w.caps.get
+  peak _ := pure none
   found cmd := do return (← System.whichIn (← pathIn w.home) cmd).isSome
   plugins := do System.pluginsIn (← pathIn w.home)
   exec := System.execFile
@@ -120,7 +121,7 @@ def World.host (w : World) : Host IO where
       if let some st := (← System.procs [pid]).bind (·.lookup pid) then w.live.modify (· ++ [(pid, st)])
       return some pid
     catch _ => return none
-  stream argv emit := do
+  stream argv emit line := do
     let some cmd := argv.head? | return none
     try
       let c ← IO.Process.spawn { cmd, args := argv.tail.toArray, env := (← w.env).toArray, cwd := some w.home,
@@ -130,7 +131,7 @@ def World.host (w : World) : Host IO where
         let b ← c.stdout.read 65536
         if b.isEmpty then break
         emit b
-      w.err.modify (· ++ ((← IO.wait errT).toOption.getD ""))
+      for l in splitlines ((← IO.wait errT).toOption.getD "") do line l
       return some (← c.wait).toNat
     catch _ => return none
   write b := w.out.modify (· ++ (String.fromUTF8? b).getD "")

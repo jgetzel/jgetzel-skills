@@ -39,6 +39,8 @@ Write `{{` and `}}` for a literal brace. Without `--cores` and `--mem` the setti
   little room. Asking for less than it uses slows everyone; asking for more makes you and others wait longer.
 - Memory over the claim is stopped where the machine enforces it (the show says whether it does), with a message:
   ask for more with `--mem` and run it again.
+- Where it enforces memory, run ends with a line on stderr such as `claim: peak 3.1G of the 8.0G claim` (wait says
+  it too, and `wait --json` has `peak_kb`): size the next `--mem` from it.
 - `--cores all` claims the whole machine alone, for timing runs; use it only when others must not disturb the numbers.
 - `--est 10m` says how long the command takes (a bare number is seconds): a short job may then start ahead of older
   waiters it cannot delay.

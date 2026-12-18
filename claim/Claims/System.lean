@@ -75,14 +75,26 @@ def capsLinux : IO Wrap.Caps := do
   let scope ← if noExpand then pure true else succeeds ["systemd-run", "--user", "--scope", "--quiet", "true"]
   return { systemdRun := scope, ionice, noExpand }
 
+/-- Linux: the peak memory (KiB) of the systemd scope `unit` this process runs in, cgroup v2's `memory.peak`; none when
+this process is in another cgroup, or without a reading (cgroup v1, a kernel before 5.19). -/
+def peakLinux (unit : String) : IO (Option Int) := do
+  try
+    let some path := (splitlines (← IO.FS.readFile "/proc/self/cgroup")).findSome? fun l =>
+        if l.startsWith "0::" then some (l.drop 3).toString else none
+      | return none
+    unless path.endsWith ("/" ++ unit) do return none
+    return (parseInt (← IO.FS.readFile s!"/sys/fs/cgroup{path}/memory.peak")).map fun b => (b + 1023) / 1024
+  catch _ => return none
+
 /-- What claim reads one way on Linux and another on macOS: the machine's reading; a column of the process table for these
 pids, the running ones of them (none when the table could not be read); a process's parent, by a lookup made once and asked
-per process; and what the machine offers a job. -/
+per process; what the machine offers a job; and the peak memory of the systemd scope this process runs in. -/
 structure Platform where
   sample : IO (Except String Sample)
   table : Sample.Field → List Nat → IO (Option (List (Nat × String)))
   parents : IO (Nat → IO (Option Nat))
   caps : IO Wrap.Caps
+  peak : String → IO (Option Int)
 
 /-- Linux: /proc, a parent read from its stat when it is asked for. -/
 def linux : Platform where
@@ -90,8 +102,9 @@ def linux : Platform where
   table := statTable
   parents := pure fun p => do return ((← statTable .ppid [p]).bind (·.lookup p)).bind String.toNat?
   caps := capsLinux
+  peak := peakLinux
 
-/-- macOS: `sysctl`, `ps` and `vm_stat`, every parent from one `ps`; no systemd scope, no `ionice`. -/
+/-- macOS: `sysctl`, `ps` and `vm_stat`, every parent from one `ps`; no systemd scope, no `ionice`, no cgroup. -/
 def darwin : Platform where
   sample := sampleDarwin
   table := psTable
@@ -99,6 +112,7 @@ def darwin : Platform where
     let t := (← psColumn .ppid).getD []
     return fun p => pure ((t.lookup p).bind String.toNat?)
   caps := pure { systemdRun := false, ionice := false }
+  peak _ := pure none
 
 /-- This machine's platform. -/
 def platform : Platform := if System.Platform.isOSX then darwin else linux
@@ -256,15 +270,21 @@ def detachArgv (argv : List String) (cwd : String) : IO (Option Nat) := do
     return some c.pid.toNat
   catch _ => return none
 
-/-- Runs an argv, its stdout handed to `emit` as it comes. -/
-def streamArgv (argv : List String) (emit : ByteArray → IO Unit) : IO (Option Int) := do
+/-- Runs an argv, its stdout handed to `emit` as it comes and each line of its stderr to `line` as it comes. -/
+def streamArgv (argv : List String) (emit : ByteArray → IO Unit) (line : String → IO Unit) : IO (Option Int) := do
   let some cmd := argv.head? | return none
   try
-    let c ← IO.Process.spawn { cmd, args := argv.tail.toArray, stdin := .null, stdout := .piped, stderr := .inherit }
+    let c ← IO.Process.spawn { cmd, args := argv.tail.toArray, stdin := .null, stdout := .piped, stderr := .piped }
+    let errs ← IO.asTask (prio := .dedicated) do
+      repeat
+        let l ← c.stderr.getLine
+        if l.isEmpty then break
+        line (String.ofList (l.toList.filter (· != '\n')))
     repeat
       let b ← c.stdout.read 65536
       if b.isEmpty then break
       emit b
+    discard <| IO.wait errs
     return some (← c.wait).toNat
   catch _ => return none
 
@@ -282,6 +302,7 @@ def host (dir : System.FilePath) (config : Option String) (self : List String :=
   store := fileStore dir
   config := config
   caps := platform.caps
+  peak := platform.peak
   found cmd := return (← which cmd).isSome
   plugins := do pluginsIn ((← IO.getEnv "PATH").getD "")
   exec := execFile

@@ -60,6 +60,11 @@ def shquote (s : String) : String :=
 /-- KiB as GiB, one decimal, no unit. -/
 def gi (kb : Int) : String := fixed (Float.ofInt kb / 1048576) 1
 
+/-- KiB as a size with its unit: whole MiB under a GiB (`312M`), else GiB with one decimal (`3.1G`). -/
+def memText (kb : Int) : String :=
+  let m := (kb + 512) / 1024
+  if m < 1024 then s!"{m}M" else s!"{gi kb}G"
+
 /-- A span of seconds as `45s`, `4m` or `2h`. -/
 def span (s : Int) : String := let s := max 0 s; if s < 60 then s!"{s}s" else if s < 3600 then s!"{s / 60}m" else s!"{s / 3600}h"
 

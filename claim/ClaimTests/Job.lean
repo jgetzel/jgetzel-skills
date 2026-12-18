@@ -1,4 +1,5 @@
 import ClaimTests.Cli
+import ClaimTests.Wrap
 
 /-! `claim run`'s job: its holders, the signals `claim run` passes on, runs inside a claim an ancestor holds. The built
 `claim` runs where a test needs a process of its own; its ledger is the world's. -/
@@ -32,6 +33,21 @@ def parentWithClaim (t : T) (w : World) (job : String) :
   eq (← op w ["try", "x", "1", "1024", "-", toString p.pid, "60", "w", "cmd"]).out "ok 1 1024\n"
   put (t.d ++ "/start") ""
   return p
+
+/-- Whether `parent`, the parent of a job that `claim run` (`run`) started, is `claim run` itself or, where the job runs in a
+systemd scope, the `claim peak` that `claim run` started there. -/
+def startedBy (parent run : Nat) : IO Bool := do
+  if parent == run then return true
+  return (← (← System.platform.parents) parent) == some run
+
+/-- `wait --json`'s answer with its `peak_kb` as `_`: a number where the job ran in a systemd scope, else null. -/
+def peakless (s : String) : String :=
+  match s.splitOn "\"peak_kb\":" with
+  | [a, b] => a ++ "\"peak_kb\":_" ++ String.ofList (b.toList.dropWhile fun c => c.isDigit || "nul".contains c)
+  | _ => s
+
+#guard peakless "{\"rc\":0,\"peak_kb\":123}\n" == "{\"rc\":0,\"peak_kb\":_}\n"
+#guard peakless "{\"rc\":0,\"peak_kb\":null}\n" == "{\"rc\":0,\"peak_kb\":_}\n"
 
 /-- The job's pid and its parent's (`claim run`), once the job has written them to `pids`. -/
 def pids (t : T) : IO (Nat × Nat) := do
@@ -122,7 +138,7 @@ def test_run_claim_ends_when_the_job_does_not_start (t : T) : IO Unit := do
   has (← cRow w "c4") "c c4 2 2097152 t1000120 "
   discard <| claim w ["take", "--id", "c5"]
   let r ← claim w ["run", "--claim", "c5", "--dir", "/nonexistent-claim-dir", "--", "true"]
-  eq r.code 1; has r.stderr "/nonexistent-claim-dir: no such directory here"
+  eq r.code 1; eq r.stderr "claim: no such directory /nonexistent-claim-dir; name the job's directory with --dir\n"
   eq (← cRow w "c5") ""
 
 /-- A claim taken lives for its time from its grant, held by no process, and lapses then. -/
@@ -138,7 +154,7 @@ def test_take_lives_for_its_ttl (t : T) : IO Unit := do
   w.now.set 1000061
   eq (← cRow w id) ""
   let j ← claim w ["take", "--json", "--id", "j1"]
-  eq j.stdout "{\"v\":2,\"machine\":\"here\",\"id\":\"j1\",\"cores\":2,\"mem_kb\":2097152,\"expires\":1000961}\n"
+  eq j.stdout "{\"v\":3,\"machine\":\"here\",\"id\":\"j1\",\"cores\":2,\"mem_kb\":2097152,\"expires\":1000961}\n"
   eq (← claim w ["take", "--cores", "9"]).code 255
   eq (← claim w ["take", "--ttl", "0s"]).code 2
   eq (← claim w ["take", "--id", "../x"]).code 2
@@ -162,7 +178,7 @@ def test_take_run_claim_consumes_or_keeps (t : T) : IO Unit := do
   w.now.set 1000121
   eq (← cRow w "c2") ""
   let r ← claim w ["run", "--claim", "c2", "--", "echo", "ran"]
-  eq r.code 255; hasnt r.stdout "ran"; has r.stderr "no claim c2 here"
+  eq r.code 255; hasnt r.stdout "ran"; eq r.stderr "claim: no claim c2 (it ended, or its time ran out)\n"
   eq (← claim w ["run", "--keep", "--", "true"]).code 2
   eq (← claim w ["run", "--claim", "x", "--cores", "2", "--", "true"]).code 2
 
@@ -189,11 +205,11 @@ def test_take_no_wait_states (t : T) : IO Unit := do
   let w ← World.new t
   let r ← claim w ["take", "--no-wait", "--json", "--id", "g1"]
   eq r.code 0
-  eq r.stdout "{\"v\":2,\"state\":\"granted\",\"machine\":\"here\",\"id\":\"g1\",\"cores\":2,\"mem_kb\":2097152,\"expires\":1000900}\n"
+  eq r.stdout "{\"v\":3,\"state\":\"granted\",\"machine\":\"here\",\"id\":\"g1\",\"cores\":2,\"mem_kb\":2097152,\"expires\":1000900}\n"
   discard <| claim w ["drop", "g1"]
   has (← op w ["try", "hog", "8", "1024", "-", "t", "60", "w", "cmd"]).out "ok 8"
   let r ← claim w ["take", "--no-wait", "--json", "--id", "w1"]
-  eq r.code 0; eq r.stdout "{\"v\":2,\"state\":\"waiting\",\"id\":\"w1\"}\n"
+  eq r.code 0; eq r.stdout "{\"v\":3,\"state\":\"waiting\",\"id\":\"w1\"}\n"
   let q ← rows w "q"
   eq (q.map fun l => (words l).take 3) [["q", "w1", "1000000"]]
   w.now.set 1000010
@@ -203,7 +219,7 @@ def test_take_no_wait_states (t : T) : IO Unit := do
   eq (← claim w ["take", "--no-wait", "--id", "w1"]).stdout "here w1\n"
   eq (← rows w "q") []
   let r ← claim w ["take", "--no-wait", "--cores", "9", "--json", "--id", "n1"]
-  eq r.code 255; eq r.stdout "{\"v\":2,\"state\":\"never\",\"id\":\"n1\"}\n"
+  eq r.code 255; eq r.stdout "{\"v\":3,\"state\":\"never\",\"id\":\"n1\"}\n"
   discard <| claim w ["off", "here"]
   let r ← claim w ["take", "--no-wait", "--id", "o1"]
   eq r.code 255; eq r.stdout "off o1\n"
@@ -217,9 +233,9 @@ def test_take_term_to_run_claim_drops_it (t : T) : IO Unit := do
     "trap 'echo term > termed; exit 5' TERM; echo $$ $PPID > pids; while :; do sleep 0.05; done"]
   let (job, cr) ← pids t
   try
-    eq cr p.pid.toNat
+    eq (← startedBy cr p.pid.toNat) true
     until_ do return subIn (← row t k) s!"p{job}@"
-    discard <| t.exec ["kill", "-TERM", toString cr]
+    discard <| t.exec ["kill", "-TERM", toString p.pid]
     eq (← p.wait) 5
     eq (← readF [t.d, "termed"]) "term\n"
     eq (← row t k) ""
@@ -236,7 +252,7 @@ def test_job_term_after_the_job_ended_does_not_end_claim_run (t : T) : IO Unit :
     "echo $$ $PPID > pids; while [ ! -e go ]; do sleep 0.05; done; exit 7"]
   let (job, cr) ← pids t
   try
-    eq cr p.pid.toNat
+    eq (← startedBy cr p.pid.toNat) true
     until_ do return subIn (← row t k) s!"p{job}@"
     let lock ← IO.Process.spawn { cmd := (← IO.appPath).toString, args := #["--hold-lock", w.dir ++ "/lock"], stdin := .null,
                                   stdout := .piped, stderr := .null }
@@ -245,7 +261,7 @@ def test_job_term_after_the_job_ended_does_not_end_claim_run (t : T) : IO Unit :
       put (t.d ++ "/go") ""
       until_ do return !(← running job)
       IO.sleep 300
-      discard <| t.exec ["kill", "-TERM", toString cr]
+      discard <| t.exec ["kill", "-TERM", toString p.pid]
       IO.sleep 300
     finally
       lock.kill
@@ -287,7 +303,7 @@ def test_remote_job_outlives_its_caller (t : T) : IO Unit := do
   discard <| p.wait
   put (t.d ++ "/go") ""
   let r ← claim w ["wait", "--json", id ++ "@laptop"]
-  eq r.code 7; eq r.stdout "{\"v\":2,\"state\":\"exited\",\"rc\":7}\n"
+  eq r.code 7; eq (peakless r.stdout) "{\"v\":3,\"state\":\"exited\",\"rc\":7,\"mem_kb\":1048576,\"peak_kb\":_}\n"
   eq (← claim w ["wait", id ++ "@laptop"]).code 7
 
 /-- A claim on another machine given with `--keep --ttl` stays there timed anew; one that is gone there never runs the job,
@@ -301,9 +317,9 @@ def test_remote_claim_kept_or_gone (t : T) : IO Unit := do
   let some exp := (row.map words).bind (·[6]?) |>.bind String.toInt? | fail s!"no k1 row: {row}"
   if exp < (← realNow) + 1100 then fail s!"k1 timed for less than 20m: {row}"
   let r ← claim w ["run", "--claim", "gone@laptop", "--", "true"]
-  eq r.code 255; has r.stderr "no claim gone here"
+  eq r.code 255; eq r.stderr "claim: laptop: no claim gone (it ended, or its time ran out)\n"
   let r ← claim w ["run", "--claim", "k1@laptop", "--", "no-such-command-claim"]
-  eq r.code 127; has r.stderr "command not found"
+  eq r.code 127; eq r.stderr "claim: laptop: no-such-command-claim: command not found\n"
   hasnt (← ledgerAt [t.d, "far", "laptop", "claim", "ledger"]) "\nc k1 "
   seedFar t "laptop" "k2"
   eq (← claim w ["run", "--claim", "k2@laptop", "--keep", "--", "no-such-command-claim"]).code 127
@@ -318,7 +334,8 @@ def test_remote_claim_ends_when_the_far_side_never_holds_it (t : T) : IO Unit :=
   seedFar t "laptop" "n1"
   put s!"{t.d}/far/laptop/claim/config.toml" "cores = \"many\"\n"
   let r ← claim w ["run", "--claim", "n1@laptop", "--", "true"]
-  eq r.code 1; has r.stderr "laptop: the job did not start"
+  eq r.code 1
+  eq r.stderr s!"claim: laptop: {t.d}/far/laptop/claim/config.toml:1: cores: expected an integer, got a string\n"
   hasnt (← ledgerAt far) "\nc n1 "
   seedFar t "laptop" "n2"
   eq (← claim w ["run", "--claim", "n2@laptop", "--keep", "--", "true"]).code 1
@@ -353,7 +370,7 @@ def test_remote_a_killed_supervisor_is_lost (t : T) : IO Unit := do
     eq (← Jobs.state procs (t.d ++ "/.state/claim") jid) .running
     put (t.d ++ "/go") ""
     eq (← p.wait) 255
-    has (← readF [t.d, "out"]) "{\"v\":2,\"state\":\"lost\",\"rc\":null}\n"
+    has (peakless (← readF [t.d, "out"])) "{\"v\":3,\"state\":\"lost\",\"rc\":null,\"mem_kb\":2097152,\"peak_kb\":_}\n"
     has (← readF [t.d, "out"]) s!"claim: job {jid} was lost"
     eq (← Jobs.state procs (t.d ++ "/.state/claim") jid) .lost
   finally
@@ -391,7 +408,7 @@ def test_remote_a_missing_directory_is_refused (t : T) : IO Unit := do
   farConfig t ["laptop"]
   let r ← claim w ["run", "--on", "laptop", "--dir", "/nonexistent-claim-dir", "--", "true"]
   eq r.code 1
-  has r.stderr "/nonexistent-claim-dir: no such directory here; name the job's directory with --dir"
+  eq r.stderr "claim: laptop: no such directory /nonexistent-claim-dir; name the job's directory with --dir\n"
   hasnt (← ledgerAt [t.d, "far", "laptop", "claim", "ledger"]) "\nc "
   seedFar t "laptop" "f4"
   let r ← claim w ["run", "--claim", "f4@laptop", "--dir", "/", "--", "pwd"]
@@ -422,10 +439,10 @@ def test_detach_then_log_then_wait (t : T) : IO Unit := do
   eq l.stdout s!"hi 1\nsid{sp}\n"
   eq (← claim w ["log", id, "--from", "3"]).stdout s!"1\nsid{sp}\n"
   let r ← claim w ["wait", "--json", id]
-  eq r.code 4; eq r.stdout "{\"v\":2,\"state\":\"exited\",\"rc\":4}\n"
+  eq r.code 4; eq r.stdout "{\"v\":3,\"state\":\"exited\",\"rc\":4,\"mem_kb\":2097152,\"peak_kb\":null}\n"
   eq (← exists_ (w.dir ++ "/jobs/" ++ id)) true
   eq (← claim w ["wait", id]).code 4
-  eq (← claim w ["wait", "--json", id]).stdout "{\"v\":2,\"state\":\"exited\",\"rc\":4}\n"
+  eq (← claim w ["wait", "--json", id]).stdout "{\"v\":3,\"state\":\"exited\",\"rc\":4,\"mem_kb\":2097152,\"peak_kb\":null}\n"
   eq (← claim w ["log", id, "--from", "3"]).stdout s!"1\nsid{sp}\n"
   eq (← claim w ["wait", "nojob"]).code 1
   eq (← claim w ["log", "nojob"]).code 1
@@ -462,6 +479,59 @@ def test_remote_reattaches_after_a_dropped_connection (t : T) : IO Unit := do
   eq r.code 2
   eq r.stdout "abcdefgh\n"
   has r.stderr "laptop: the connection dropped; reattaching"
+
+/-- What another machine says of a run, a wait or a log is said once, after the machine's name, and reads right there: no
+line of its own beside this side's, no "here". -/
+def test_remote_a_far_error_is_said_once_after_the_machine (t : T) : IO Unit := do
+  let w ← World.new t
+  farConfig t ["laptop"]
+  for args in [["wait", "nojob@laptop"], ["log", "nojob@laptop"], ["log", "-f", "nojob@laptop"]] do
+    let r ← claim w args
+    eq r.code 1 s!"{args}"; eq r.stderr "claim: laptop: no job nojob\n"
+  let r ← claim w ["wait", "nojob"]
+  eq r.code 1; eq r.stderr "claim: no job nojob\n"
+  -- a far ledger that does not read: the try's error, once; nothing left there to release
+  eq (← claim w ["cap", "laptop", "--cores", "3"]).code 0
+  put (t.d ++ "/far/laptop/claim/ledger") "not a ledger\n"
+  let .error why := Ledger.parse "not a ledger\n" | fail "the ledger reads"
+  let r ← claim w ["run", "--on", "laptop", "--", "true"]
+  eq r.code 255
+  eq r.stderr (s!"claim: laptop: {why}\nclaim: nothing can run this job: laptop: unreachable. " ++
+    "Lower --cores/--mem, or `claim cap`/`on`.\n")
+  let r ← claim w ["run", "--on", "any", "--", "echo", "ran"]
+  eq r.code 0; eq r.stdout "ran\n"
+  eq ((r.stderr.splitOn why).length) 2
+  has r.stderr "laptop unreachable"
+
+/-- A job's peak memory, written down on its machine, comes back with its end: `wait` says it on stderr against the claim,
+and `wait --json` gives it, here and from another machine. -/
+def test_remote_wait_carries_the_peak (t : T) : IO Unit := do
+  let w ← World.new t
+  farConfig t ["laptop"]
+  for d in [w.dir, t.d ++ "/far/laptop/claim"] do
+    mkdir s!"{d}/jobs/p.1"
+    for (f, c) in [("claim", "p\n"), ("mem", "1048576\n"), ("peak", "308224\n"), ("rc", "0\n"), ("pid", "4000000 sx\n")] do
+      put s!"{d}/jobs/p.1/{f}" c
+  let r ← claim w ["wait", "p.1"]
+  eq r.code 0; eq r.stderr "claim: job p.1: peak 301M of the 1.0G claim\n"
+  let r ← claim w ["wait", "p.1@laptop"]
+  eq r.code 0; eq r.stderr "claim: job p.1@laptop: peak 301M of the 1.0G claim\n"
+  let r ← claim w ["wait", "--json", "p.1@laptop"]
+  eq r.stdout "{\"v\":3,\"state\":\"exited\",\"rc\":0,\"mem_kb\":1048576,\"peak_kb\":308224}\n"
+  eq ((waitAnswer "{\"v\":3,\"state\":\"exited\",\"rc\":0}").map (·.peak)) (some none)
+  eq ((waitAnswer r.stdout).map fun e => (e.mem, e.peak)) (some (some 1048576, some 308224))
+
+/-- A job run on another machine in a systemd scope there says its peak here when it ends, against its claim. -/
+def test_remote_run_says_the_far_peak (t : T) : IO Unit := do
+  if let some why ← Wrap.noScope t then IO.println s!"skipped: {why}"; return
+  let w ← World.new t
+  farConfig t ["laptop"]
+  let r ← claim w ["run", "--on", "laptop", "--cores", "1", "--mem", "1", "--", "sh", "-c", "head -c 50M /dev/zero | tail | wc -c"]
+  eq r.code 0; eq r.stdout "52428800\n"
+  let [line] := splitlines r.stderr | fail s!"stderr: {r.stderr}"
+  has line "claim: job "; has line "@laptop: peak "; has line "M of the 1.0G claim"
+  let some kb := Wrap.peakIn line | fail s!"no peak in {line}"
+  unless 51200 ≤ kb do fail s!"peak {kb} KiB for a job that held 50M"
 
 def tests : List Case := tests%
 

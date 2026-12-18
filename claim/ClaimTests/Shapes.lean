@@ -15,7 +15,7 @@ private def machine (name claims queue drain : String) (draining off : Bool := f
   ",\"reserve_cores\":0,\"reserve_mem_kb\":0,\"total_kb\":16777216}"
 
 /-- `show --json` of `machines`. -/
-private def shown (machines : List String) : String := "{\"v\":2,\"machines\":[" ++ ",".intercalate machines ++ "]}\n"
+private def shown (machines : List String) : String := "{\"v\":3,\"machines\":[" ++ ",".intercalate machines ++ "]}\n"
 
 /-- `claim --json`: every field of a machine, here and a machine that does not answer, each with its name and state. -/
 def test_shapes_show (t : T) : IO Unit := do
@@ -45,52 +45,54 @@ def test_shapes_show_far (t : T) : IO Unit := do
 def test_shapes_take (t : T) : IO Unit := do
   let w ← World.new t
   let j (a : List String) : IO R := claim w ("take" :: "--json" :: a)
-  eq (← j ["--id", "g1", "--cores", "1"]).stdout "{\"v\":2,\"machine\":\"here\",\"id\":\"g1\",\"cores\":1,\"mem_kb\":2097152,\"expires\":1000900}\n"
+  eq (← j ["--id", "g1", "--cores", "1"]).stdout "{\"v\":3,\"machine\":\"here\",\"id\":\"g1\",\"cores\":1,\"mem_kb\":2097152,\"expires\":1000900}\n"
   eq (← j ["--no-wait", "--id", "g2", "--cores", "1", "--ttl", "60s"]).stdout
-    "{\"v\":2,\"state\":\"granted\",\"machine\":\"here\",\"id\":\"g2\",\"cores\":1,\"mem_kb\":2097152,\"expires\":1000060}\n"
+    "{\"v\":3,\"state\":\"granted\",\"machine\":\"here\",\"id\":\"g2\",\"cores\":1,\"mem_kb\":2097152,\"expires\":1000060}\n"
   let r ← j ["--no-wait", "--id", "g3", "--cores", "8"]
-  eq r.code 0; eq r.stdout "{\"v\":2,\"state\":\"waiting\",\"id\":\"g3\"}\n"
+  eq r.code 0; eq r.stdout "{\"v\":3,\"state\":\"waiting\",\"id\":\"g3\"}\n"
   let r ← j ["--no-wait", "--id", "g4", "--cores", "9"]
-  eq r.code 255; eq r.stdout "{\"v\":2,\"state\":\"never\",\"id\":\"g4\"}\n"
+  eq r.code 255; eq r.stdout "{\"v\":3,\"state\":\"never\",\"id\":\"g4\"}\n"
   discard <| op w ["off"]
   let r ← j ["--no-wait", "--id", "g5"]
-  eq r.code 255; eq r.stdout "{\"v\":2,\"state\":\"off\",\"id\":\"g5\"}\n"
+  eq r.code 255; eq r.stdout "{\"v\":3,\"state\":\"off\",\"id\":\"g5\"}\n"
 
 /-- `run --detach --json`: the machine, the claim and the job. -/
 def test_shapes_run_detach (t : T) : IO Unit := do
   let w ← World.new t
   discard <| claim w ["take", "--id", "c1"]
   let r ← claim w ["run", "--claim", "c1", "--keep", "--detach", "--json", "--", "true"]
-  eq r.code 0; eq r.stdout "{\"v\":2,\"machine\":\"here\",\"claim\":\"c1\",\"job\":\"c1.1\"}\n"
+  eq r.code 0; eq r.stdout "{\"v\":3,\"machine\":\"here\",\"claim\":\"c1\",\"job\":\"c1.1\"}\n"
   let r ← claim w ["run", "--claim", "c1", "--keep", "--detach", "--", "true"]
   eq r.stdout "c1.2\n"
   eq (← claim w ["run", "--json", "--", "true"]).code 2
   farConfig t ["laptop"]
   seedFar t "laptop" "f1"
   let r ← claim w ["run", "--claim", "f1@laptop", "--detach", "--json", "--", "true"]
-  eq r.code 0; eq r.stdout "{\"v\":2,\"machine\":\"laptop\",\"claim\":\"f1\",\"job\":\"f1.1\"}\n"
+  eq r.code 0; eq r.stdout "{\"v\":3,\"machine\":\"laptop\",\"claim\":\"f1\",\"job\":\"f1.1\"}\n"
 
-/-- `wait --json`: a job that exited, one the drain stopped, one that was lost. -/
+/-- `wait --json`: a job that exited (with its claim's memory and its peak written down), one the drain stopped, one that was
+lost. -/
 def test_shapes_wait (t : T) : IO Unit := do
   let w ← World.new t
-  for (j, files) in [("done.1", [("rc", "3\n")]), ("drn.1", [("drained", "")]), ("gone.1", [])] do
+  for (j, files) in [("done.1", [("rc", "3\n"), ("mem", "1048576\n"), ("peak", "308224\n")]), ("drn.1", [("drained", "")]),
+      ("gone.1", [])] do
     mkdir s!"{w.dir}/jobs/{j}"
     put s!"{w.dir}/jobs/{j}/pid" "4000000 sx\n"
     for (f, c) in files do put s!"{w.dir}/jobs/{j}/{f}" c
   let r ← claim w ["wait", "--json", "done.1"]
-  eq r.code 3; eq r.stdout "{\"v\":2,\"state\":\"exited\",\"rc\":3}\n"
+  eq r.code 3; eq r.stdout "{\"v\":3,\"state\":\"exited\",\"rc\":3,\"mem_kb\":1048576,\"peak_kb\":308224}\n"
   let r ← claim w ["wait", "--json", "drn.1"]
-  eq r.code 75; eq r.stdout "{\"v\":2,\"state\":\"drained\",\"rc\":75}\n"
+  eq r.code 75; eq r.stdout "{\"v\":3,\"state\":\"drained\",\"rc\":75,\"mem_kb\":null,\"peak_kb\":null}\n"
   let r ← claim w ["wait", "--json", "gone.1"]
-  eq r.code 255; eq r.stdout "{\"v\":2,\"state\":\"lost\",\"rc\":null}\n"
+  eq r.code 255; eq r.stdout "{\"v\":3,\"state\":\"lost\",\"rc\":null,\"mem_kb\":null,\"peak_kb\":null}\n"
 
 /-- `drain --json`, and `version --json` with its text. -/
 def test_shapes_drain_and_version (t : T) : IO Unit := do
   let w ← World.new t
   let r ← claim w ["drain", "here", "--deadline", "10m", "--json"]
   eq r.code 0
-  eq r.stdout "{\"v\":2,\"machine\":\"here\",\"state\":\"drained\",\"deadline\":1000600,\"stopped\":0,\"killed\":0}\n"
-  eq (← claim w ["version", "--json"]).stdout "{\"v\":2,\"version\":\"0.1.0\",\"wire\":4}\n"
+  eq r.stdout "{\"v\":3,\"machine\":\"here\",\"state\":\"drained\",\"deadline\":1000600,\"stopped\":0,\"killed\":0}\n"
+  eq (← claim w ["version", "--json"]).stdout "{\"v\":3,\"version\":\"0.1.0\",\"wire\":4}\n"
   eq (← claim w ["version"]).stdout "claim 0.1.0 (wire 4)\n"
   eq (← claim w ["--version"]).stdout "claim 0.1.0 (wire 4)\n"
   eq (← claim w ["version", "x"]).code 2

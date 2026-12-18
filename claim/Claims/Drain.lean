@@ -163,7 +163,7 @@ def drainCmd (h : Host IO) (i : Invocation) : ExceptT UInt32 IO UInt32 := do
     let buf ← IO.mkRef ByteArray.empty
     let argv := there (["drain", "here", "--wire", toString PROTOCOL, "--as", n, "--json", "--deadline", when_.arg,
       "--grace", s!"{grace}s", "--poll", s!"{pollMs}ms"])
-    let some code ← (h.stream argv fun b => buf.modify (·.append b) : IO _) | die h s!"{m}: the transport did not start"
+    let some code ← (h.stream argv (fun b => buf.modify (·.append b)) h.err : IO _) | die h s!"{m}: the transport did not start"
     if code != 0 then
       die h s!"{m}: the drain ended with exit {code}; the machine stays off, and its deadline is enforced only while the drain runs"
     let text := (String.fromUTF8? (← buf.get)).getD ""
