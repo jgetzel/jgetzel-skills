@@ -1,10 +1,24 @@
 import Claims.Args
 import Claims.Remote
 
-/-! What claim's commands share: dying with an exit code, the exit codes of jobs, and the settings file with the machines it
-names. -/
+/-! What claim's commands share: how a command is invoked, dying with an exit code, the exit codes of jobs, and the
+settings file with the machines it names. -/
 
 namespace Claims
+
+/-- The flags every command takes, wherever they stand before the words it passes on: the settings file and the caller's
+wire. -/
+def GLOBAL : List String := ["--config", "--wire"]
+
+/-- One run of a command, its words read once by what its table entry declares: its positionals, its flags (the global ones
+taken out) and the words it passes on as they are; the settings file `--config` names; and its usage, from its rows in the
+help. -/
+structure Invocation where
+  pos : List String := []
+  flags : Args.Flags := []
+  tail : List String := []
+  config : Option String := none
+  usage : String := ""
 
 /-- Dies with `claim: e`, exit 1. -/
 def die (h : Host IO) (e : String) : ExceptT UInt32 IO α := do h.err s!"claim: {e}"; throw 1
@@ -65,12 +79,5 @@ def File.ref (f : File) (x : String) : Except String (String × Option String) :
 def File.there (f : File) (o : Config.Options) (m : String) : Except String (List String → List String) :=
   let s := Config.resolve f.parsed o (some m)
   s.transportArgv.map fun pre ws => remoteArgv (pre ++ [s.remote]) ws
-
-/-- Refuses a `--wire` other than this claim's, before anything else. -/
-def wireCheck (h : Host IO) (fl : Args.Flags) : ExceptT UInt32 IO Unit := do
-  if let some v := fl.get "--wire" then
-    if v != toString PROTOCOL then
-      h.err s!"claim: the caller speaks wire {v}, this claim speaks wire {PROTOCOL}"
-      throw 2
 
 end Claims

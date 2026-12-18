@@ -31,7 +31,8 @@ SIZING
   Memory over the claim is stopped where the machine enforces it (the show says whether it does), with a message:
   ask for more with --mem and run it again.
   --cores all claims the whole machine alone, for timing runs; use it only when others must not disturb the numbers.
-  --est SECONDS says how long the command takes: a short job may then start ahead of older waiters it cannot delay.
+  --est 10m says how long the command takes (a bare number is seconds): a short job may then start ahead of older
+  waiters it cannot delay.
   While it waits, run says on stderr what it waits for. A default size over the machine's cap is lowered to it.
 
 NESTED RUNS

@@ -6,7 +6,7 @@ import Claims.Acquire
 namespace Claims
 
 /-- The flags of a sized request, as `run` and `take` take them. -/
-def sizeFlags : List String := ["--cores", "--mem", "--est", "--who", "--poll", "--steady", "--config", "--on", "--ttl", "--wire"]
+def sizeFlags : List String := ["--cores", "--mem", "--est", "--who", "--poll", "--steady", "--on", "--ttl"]
 
 /-- A sized request as its flags give it: the settings file, the flags' settings and what they come to here, the size. -/
 structure Request where
@@ -20,25 +20,17 @@ structure Request where
   /-- `--ttl`, in seconds -/
   ttl : Int
 
-def request (h : Host IO) (fl : Args.Flags) : ExceptT UInt32 IO Request := do
-  let cores? ← match fl.get "--cores" with
-    | some c => do pure (some (← orBad h (Args.cores "--cores" c)))
-    | none => pure none
+def request (h : Host IO) (i : Invocation) : ExceptT UInt32 IO Request := do
+  let fl := i.flags
+  let cores? ← orBad h (fl.opt "--cores" Args.cores)
   let whole := cores? == some none
   if whole && fl.has "--mem" then bad h "--mem: not with --cores all (the available memory is claimed)"
-  let est ← match fl.get "--est" with
-    | some s => do pure (some (← orBad h (Args.seconds "--est" s)))
-    | none => pure none
-  let opt (k : String) (p : String → String → Except String Int) : ExceptT UInt32 IO (Option Int) :=
-    match fl.get k with
-    | some x => do pure (some (← orBad h (p k x)))
-    | none => pure none
-  let ttl ← opt "--ttl" Config.secondsOf
-  if ttl.any (· < 1) then bad h "--ttl: at least a second"
+  let est ← orBad h (fl.opt "--est" Args.duration)
+  let ttl ← orBad h (fl.opt "--ttl" Args.duration)
   let o : Config.Options := {
-    cores := cores?.bind id, memKib := ← opt "--mem" Args.sizeKib, pollMs := ← opt "--poll" (Args.durationMs · ·),
-    steadyS := ← opt "--steady" Config.secondsOf, noNice := fl.has "--no-nice", noLimit := fl.has "--no-limit" }
-  let f ← readFile h (fl.get "--config")
+    cores := cores?.bind id, memKib := ← orBad h (fl.opt "--mem" Args.size), pollMs := ← orBad h (fl.opt "--poll" Args.durationMs),
+    steadyS := ← orBad h (fl.opt "--steady" Args.duration0), noNice := fl.has "--no-nice", noLimit := fl.has "--no-limit" }
+  let f ← readFile h i.config
   let s := Config.resolve f.parsed o none
   return { f, o, s, size := if whole then .whole else ⟨some s.cores, s.memKib⟩, est,
            coresFixed := fl.has "--cores", memFixed := fl.has "--mem" || whole, ttl := ttl.getD Ledger.TIMED }

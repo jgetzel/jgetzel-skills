@@ -174,12 +174,6 @@ def viaArgs (ctx : Ctx) (rest : List Char) (e : Except String α) : Except Strin
   | .ok a => .ok a
   | .error m => ctx.fail rest m
 
-/-- A whole number of seconds from a duration, 0 allowed. -/
-def secondsOf (what x : String) : Except String Int :=
-  match Args.durationMs what x (zero := true) with
-  | .ok ms => if ms % 1000 == 0 then .ok (ms / 1000) else .error s!"{what}: not a whole number of seconds: {x}"
-  | .error e => .error e
-
 /-- A top-level `k = v` set in the file. -/
 def setTop (ctx : Ctx) (rest : List Char) (f : Parsed) (k : String) (v : Value) : Except String Parsed :=
   let dup (b : Bool) : Except String Unit := if b then ctx.fail rest s!"duplicate key {k}" else .ok ()
@@ -198,13 +192,13 @@ def setTop (ctx : Ctx) (rest : List Char) (f : Parsed) (k : String) (v : Value) 
     pure { f with cores := some (← viaArgs ctx rest (Args.count k (toString (← asInt ctx rest k v)))) }
   | "mem" => do
     dup f.memKib.isSome
-    pure { f with memKib := some (← viaArgs ctx rest (Args.sizeKib k (← asStr ctx rest k v))) }
+    pure { f with memKib := some (← viaArgs ctx rest (Args.size k (← asStr ctx rest k v))) }
   | "poll" => do
     dup f.pollMs.isSome
     pure { f with pollMs := some (← viaArgs ctx rest (Args.durationMs k (← asStr ctx rest k v))) }
   | "steady" => do
     dup f.steadyS.isSome
-    pure { f with steadyS := some (← viaArgs ctx rest (secondsOf k (← asStr ctx rest k v))) }
+    pure { f with steadyS := some (← viaArgs ctx rest (Args.duration0 k (← asStr ctx rest k v))) }
   | "nice" => do dup f.nice.isSome; pure { f with nice := some (← asBool ctx rest k v) }
   | "limit" => do dup f.limit.isSome; pure { f with limit := some (← asBool ctx rest k v) }
   | _ => ctx.fail rest s!"unknown key {k}"
