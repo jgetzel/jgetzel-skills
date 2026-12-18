@@ -104,12 +104,6 @@ def float (f : Float) : Json := match Num.ofFloat? f with | some n => .num n | n
 /-- An object from its members, in order. -/
 def mkObj (kvs : List (String × Json)) : Json := .obj kvs.toArray
 
-/-- An array from a list. -/
-def mkArr (xs : List Json) : Json := .arr xs.toArray
-
-/-- A string or null. -/
-def strOrNull (s : Option String) : Json := match s with | some s => .str s | none => .null
-
 /-- An integer or null. -/
 def intOrNull (i : Option Int) : Json := match i with | some i => .int i | none => .null
 

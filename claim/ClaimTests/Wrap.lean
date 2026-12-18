@@ -47,7 +47,7 @@ def test_mem_rounds_down (_ : T) : IO Unit := do
 
 def settings (nice limit : Bool) : Config.Settings := { Config.resolve none {} none with nice, limit }
 
-def full : Caps := { systemdRun := true, ionice := true, os := .linux }
+def full : Caps := { systemdRun := true, ionice := true }
 
 def mem : String := toString ((2 * 1048576 + 1023) * 1024)
 
@@ -58,7 +58,7 @@ def job : List String := ["make", "-j4"]
 
 def test_wrap_everything (_ : T) : IO Unit := do
   eq (wrap full (settings true true) g job)
-    { argv := scope ++ ["ionice", "-c3", "nice", "-n", "19"] ++ job, unit := some "claim-c-7.scope", enforced := true }
+    { argv := scope ++ ["ionice", "-c3", "nice", "-n", "19"] ++ job, unit := some "claim-c-7.scope" }
 
 /-- Where systemd-run reads `$` in the job's words unless told not to, it is told not to. -/
 def test_wrap_keeps_dollars_from_systemd (_ : T) : IO Unit := do
@@ -67,26 +67,24 @@ def test_wrap_keeps_dollars_from_systemd (_ : T) : IO Unit := do
 
 def test_wrap_without_ionice (_ : T) : IO Unit := do
   eq (wrap { full with ionice := false } (settings true true) g job)
-    { argv := scope ++ ["nice", "-n", "19"] ++ job, unit := some "claim-c-7.scope", enforced := true }
+    { argv := scope ++ ["nice", "-n", "19"] ++ job, unit := some "claim-c-7.scope" }
 
 def test_wrap_limit_only (_ : T) : IO Unit := do
-  eq (wrap full (settings false true) g job) { argv := scope ++ job, unit := some "claim-c-7.scope", enforced := true }
+  eq (wrap full (settings false true) g job) { argv := scope ++ job, unit := some "claim-c-7.scope" }
 
 def test_wrap_nice_only (_ : T) : IO Unit := do
-  eq (wrap full (settings true false) g job) { argv := ["ionice", "-c3", "nice", "-n", "19"] ++ job, unit := none, enforced := true }
-  eq (wrap { full with ionice := false } (settings true false) g job) { argv := ["nice", "-n", "19"] ++ job, unit := none, enforced := true }
+  eq (wrap full (settings true false) g job) { argv := ["ionice", "-c3", "nice", "-n", "19"] ++ job, unit := none }
+  eq (wrap { full with ionice := false } (settings true false) g job) { argv := ["nice", "-n", "19"] ++ job, unit := none }
 
 def test_wrap_nothing (_ : T) : IO Unit := do
-  eq (wrap full (settings false false) g job) { argv := job, unit := none, enforced := true }
+  eq (wrap full (settings false false) g job) { argv := job, unit := none }
 
 def test_wrap_no_systemd (_ : T) : IO Unit := do
-  let mac : Caps := { systemdRun := false, ionice := false, os := .darwin }
-  eq (wrap mac (settings true true) g job) { argv := ["nice", "-n", "19"] ++ job, unit := none, enforced := false }
-  eq (wrap mac (settings false true) g job) { argv := job, unit := none, enforced := false }
-  eq (wrap { mac with os := .linux, ionice := true } (settings true true) g job)
-    { argv := ["ionice", "-c3", "nice", "-n", "19"] ++ job, unit := none, enforced := false }
-  eq (wrap mac (settings true false) g job).enforced true
-
+  let mac : Caps := { systemdRun := false, ionice := false }
+  eq (wrap mac (settings true true) g job) { argv := ["nice", "-n", "19"] ++ job, unit := none }
+  eq (wrap mac (settings false true) g job) { argv := job, unit := none }
+  eq (wrap { mac with ionice := true } (settings true true) g job)
+    { argv := ["ionice", "-c3", "nice", "-n", "19"] ++ job, unit := none }
 def test_unit_name (_ : T) : IO Unit := do
   eq (unitName "c-7") "claim-c-7.scope"
   eq (unitName "a b/c\\d é$") "claim-a_b_c_d___.scope"
@@ -96,18 +94,18 @@ def test_unit_name (_ : T) : IO Unit := do
 def wrapped : Wrapped := wrap full (settings true true) g job
 
 def test_finish_exit (_ : T) : IO Unit := do
-  eq (finish wrapped g 0 (some "success")) { code := 0, message := none, resetFailed := none }
-  eq (finish wrapped g 3 (some "exit-code")) { code := 3, message := none, resetFailed := some "claim-c-7.scope" }
-  eq (finish wrapped g 0 none) { code := 0, message := none, resetFailed := some "claim-c-7.scope" }
-  eq (finish (wrap full (settings true false) g job) g 3 none) { code := 3, message := none, resetFailed := none }
+  eq (finish wrapped.unit g (some "success")) { message := none, resetFailed := none }
+  eq (finish wrapped.unit g (some "exit-code")) { message := none, resetFailed := some "claim-c-7.scope" }
+  eq (finish wrapped.unit g none) { message := none, resetFailed := some "claim-c-7.scope" }
+  eq (finish (wrap full (settings true false) g job).unit g none) { message := none, resetFailed := none }
 
 def test_finish_signal_without_oom (_ : T) : IO Unit := do
-  eq (finish wrapped g 137 (some "signal")) { code := 137, message := none, resetFailed := some "claim-c-7.scope" }
-  eq (finish wrapped g 143 (some "exit-code")) { code := 143, message := none, resetFailed := some "claim-c-7.scope" }
+  eq (finish wrapped.unit g (some "signal")) { message := none, resetFailed := some "claim-c-7.scope" }
+  eq (finish wrapped.unit g (some "exit-code")) { message := none, resetFailed := some "claim-c-7.scope" }
 
 def test_finish_oom (_ : T) : IO Unit := do
-  eq (finish wrapped g 137 (some "oom-kill"))
-    { code := 137, message := some "claim: the job used more than its 2.0G claim and was stopped; claim more with --mem", resetFailed := some "claim-c-7.scope" }
+  eq (finish wrapped.unit g (some "oom-kill"))
+    { message := some "claim: the job used more than its 2.0G claim and was stopped; claim more with --mem", resetFailed := some "claim-c-7.scope" }
 
 def systemdWorks : IO Bool := do
   try
@@ -125,12 +123,12 @@ def test_live_oom_kill (_ : T) : IO Unit := do
   let r ← IO.Process.output { cmd, args := w.argv.tail.toArray, stdin := .null }
   let shown ← IO.Process.output { cmd := "systemctl", args := #["--user", "show", "-p", "Result", "--value", u], stdin := .null }
   let res := (Claims.strip shown.stdout)
-  let out := finish w lim r.exitCode.toNat (some res)
+  let out := finish w.unit lim (some res)
   if let some ru := out.resetFailed then
     discard <| IO.Process.output { cmd := "systemctl", args := #["--user", "reset-failed", ru], stdin := .null }
   if res == "success" then IO.println "skipped: the user manager does not enforce MemoryMax here"; return
   eq res "oom-kill"
-  unless out.code ≥ 128 do fail s!"exit {out.code}, wanted a signal death"
+  unless r.exitCode ≥ 128 do fail s!"exit {r.exitCode}, wanted a signal death"
   has (out.message.getD "") "0.1G claim"
 
 def tests : List Case := [

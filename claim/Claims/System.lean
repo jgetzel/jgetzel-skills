@@ -89,7 +89,7 @@ def pgidsDarwin (pids : List Nat) : IO (Option (List (Nat × Nat))) := do
   try
     let r ← IO.Process.output { cmd := "ps", args := #["-A", "-o", "pid=", "-o", "pgid="], stdin := .null }
     if r.exitCode != 0 then return none
-    return some ((Sample.psGroups r.stdout).filter fun (p, _) => pids.contains p)
+    return some ((Sample.psParents r.stdout).filter fun (p, _) => pids.contains p)
   catch _ => return none
 
 /-- Of these pids, the running ones with their process groups, as this OS reads them. -/
@@ -148,12 +148,12 @@ def succeeds (argv : List String) : IO Bool := do
 /-- This machine's offer to a job: a systemd user scope where `systemd-run --user --scope` works (a user manager is
 reachable), with `--expand-environment=no` where it takes it, `ionice` where `ionice -c3` works. -/
 def caps : IO Wrap.Caps := do
-  if System.Platform.isOSX then return { systemdRun := false, ionice := false, os := .darwin }
+  if System.Platform.isOSX then return { systemdRun := false, ionice := false }
   let noExpand ← IO.asTask (succeeds ["systemd-run", "--user", "--scope", "--quiet", "--expand-environment=no", "true"]) .dedicated
   let ionice ← succeeds ["ionice", "-c3", "true"]
   let noExpand := match ← IO.wait noExpand with | .ok b => b | .error _ => false
   let scope ← if noExpand then pure true else succeeds ["systemd-run", "--user", "--scope", "--quiet", "true"]
-  return { systemdRun := scope, ionice, noExpand, os := if System.Platform.isWindows then .other else .linux }
+  return { systemdRun := scope, ionice, noExpand }
 
 /-- The file a command word names, as execvp finds it on the search path `path`: the word itself when it has a `/`, else
 the first `dir/word` that is a file. -/

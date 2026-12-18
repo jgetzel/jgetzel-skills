@@ -154,8 +154,8 @@ def showCmd (h : Host IO) (f : File) (names : List String) (json : Bool) : Excep
     | some t => do
       match ← IO.wait t with
       | .ok c => pure (enforcement true c)
-      | .error _ => pure (enforcement true { systemdRun := false, ionice := false, os := .other })
-    | none => pure (enforcement s.limit { systemdRun := false, ionice := false, os := .other })
+      | .error _ => pure (enforcement true { systemdRun := false, ionice := false })
+    | none => pure (enforcement s.limit { systemdRun := false, ionice := false })
   let now ← h.now
   let mut out := []
   let mut js := []
@@ -234,7 +234,7 @@ def runJob (h : Host IO) (s : Config.Settings) (caps : Wrap.Caps) (g : Wrap.Gran
   if let some u := w.unit then
     if rc != 0 then
       let result := (← h.run ["systemctl", "--user", "show", "-p", "Result", "--value", u]).map (strip ·.2)
-      let o := Wrap.finish w g rc.toNat result
+      let o := Wrap.finish w.unit g result
       if let some msg := o.message then h.err msg
       if let some ru := o.resetFailed then discard <| h.run ["systemctl", "--user", "reset-failed", ru]
   return rc
@@ -313,7 +313,7 @@ def File.candidates (f : File) (on : Option String) : Except String (List (Optio
 
 /-- The claim loop's request for `r` on `cands`; `ttl`: every claim timed, here too. -/
 def Request.ask (r : Request) (cands : List (Option String)) (id who cmd : String) (pid : Nat) (ttl : Option Int) : Ask :=
-  { cands, usable := cands, stateOf := fun _ => "connected", id, cores := r.cores, mem_kb := r.mem_kb, est := r.est, who, cmd,
+  { cands, id, cores := r.cores, mem_kb := r.mem_kb, est := r.est, who, cmd,
     pid, pollMs := r.s.pollMs.toNat, coresFixed := r.coresFixed, memFixed := r.memFixed, steadyS := r.s.steadyS,
     via := r.f.via r.o, ttl }
 
@@ -535,7 +535,7 @@ def superviseCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 :
   if let some u := fl.get "--unit" then
     if rc != 0 then
       let result := (← h.run ["systemctl", "--user", "show", "-p", "Result", "--value", u]).map (strip ·.2)
-      let o := Wrap.finish { argv, unit := some u, enforced := true } { cores := 0, memKib := mem, id } rc.toNat result
+      let o := Wrap.finish (some u) { cores := 0, memKib := mem, id } result
       if let some msg := o.message then note msg
       if let some ru := o.resetFailed then discard <| h.run ["systemctl", "--user", "reset-failed", ru]
   if ← (leave h id pid (fl.has "--keep") ttl : IO Bool) then

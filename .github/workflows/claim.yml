@@ -20,7 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: cachix/install-nix-action@v31
-      # nixpkgs' elan, as check.sh uses locally: its leanc finds glibc's headers (c/shim.c needs errno.h and the rest);
+      # nixpkgs' elan, as check.sh uses locally: its leanc finds glibc's headers (the C Lean emits needs them);
       # upstream elan's leanc ships none. Pinned to flake.lock's nixpkgs: elan patches the toolchains it installs against
       # its own store paths, so the ~/.elan cache is keyed on elan's store path too.
       - name: Lean through nixpkgs' elan (lean-toolchain picks the version)

@@ -280,7 +280,6 @@ structure Options where
   memKib : Option Int := none
   pollMs : Option Int := none
   steadyS : Option Int := none
-  transport : Option String := none
   noNice : Bool := false
   noLimit : Bool := false
   deriving BEq, Repr
@@ -306,7 +305,7 @@ def resolve (file : Option Parsed) (o : Options) (machine : Option String) : Set
   let declared := f.machines.getD []
   { machines := declared ++ (f.tables.map (·.1)).filter (!declared.contains ·)
     host := match machine with | some m => t.host.getD m | none => ""
-    transport := o.transport <|> t.transport <|> f.transport |>.getD defaultTransport
+    transport := (t.transport <|> f.transport).getD defaultTransport
     remote := (t.remote <|> f.remote).getD defaultRemote
     cores := (o.cores <|> f.cores).getD defaultCores
     memKib := (o.memKib <|> f.memKib).getD defaultMemKib

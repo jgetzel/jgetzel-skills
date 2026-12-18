@@ -136,9 +136,9 @@ def test_precedence (_ : T) : IO Unit := do
   eq (b.host, b.transport, b.remote) ("b", "top {host}", "topclaim")
   let c := resolve (some f) {} (some "c")
   eq (c.host, c.transport, c.remote) ("c", "top {host}", "topclaim")
-  let o : Options := { cores := some 8, memKib := some 1, pollMs := some 7, steadyS := some 9, transport := some "flag {host}", noNice := true, noLimit := true }
+  let o : Options := { cores := some 8, memKib := some 1, pollMs := some 7, steadyS := some 9, noNice := true, noLimit := true }
   let s := resolve (some f) o (some "a")
-  eq (s.cores, s.memKib, s.pollMs, s.steadyS, s.transport, s.remote, s.nice, s.limit) (8, 1, 7, 9, "flag {host}", "tblclaim", false, false)
+  eq (s.cores, s.memKib, s.pollMs, s.steadyS, s.remote, s.nice, s.limit) (8, 1, 7, 9, "tblclaim", false, false)
 
 def test_flags_only_turn_nice_and_limit_off (_ : T) : IO Unit := do
   let f ← ok "nice = false\nlimit = false"

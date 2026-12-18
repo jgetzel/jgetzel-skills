@@ -81,10 +81,6 @@ def Ls.waitLine (l : Ls) (now : Int) (id : String) : Option String := do
 /-- A wait line with its numbers taken out: what `acquire` compares to say it again only when the reason changes. -/
 def waitKey (s : String) : String := String.ofList (s.toList.filter fun c => !c.isDigit && c != '.')
 
-/-- A claim's size in words: `the whole machine` for every core, else `4 cores 2.0G`. -/
-def Ls.claimWhat (l : Ls) (c : Claim) : String :=
-  if c.cores ≥ l.ncpu then "the whole machine" else s!"{c.cores} cores {gi c.mem_kb}G"
-
 /-- What a machine's drain comes to at `now`: none when it is not draining; drained once no claim is left. -/
 def Ls.drainWord (l : Ls) (now : Int) : Option String :=
   l.drain.map fun d =>

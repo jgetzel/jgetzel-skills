@@ -40,7 +40,7 @@ def World.new (t : T) (name := "claim") (now : Int := 1000000) : IO World := do
   let start := ((← System.procs [pid]).bind (·.lookup pid)).getD "self"
   return { dir := s!"{t.d}/.state/{name}", home := t.d, now := ← IO.mkRef now, sample := ← IO.mkRef IDLE,
            fails := ← IO.mkRef 0, live := ← IO.mkRef [(pid, start)],
-           caps := ← IO.mkRef { systemdRun := false, ionice := false, os := if System.Platform.isOSX then .darwin else .linux },
+           caps := ← IO.mkRef { systemdRun := false, ionice := false },
            spawned := ← IO.mkRef [], signalled := ← IO.mkRef [], out := ← IO.mkRef "", err := ← IO.mkRef "",
            bin := ((← IO.appPath).parent.getD ".").toString ++ "/claim" }
 
@@ -49,7 +49,7 @@ def World.fresh (w : World) : IO World := return { w with out := ← IO.mkRef ""
 
 /-- Variables a job must not get from claim; a world's processes start without them, so the test's own cannot leak in. -/
 def jobVars : List String :=
-  ["SWARM_CORES", "SWARM_MEM_KB", "MAKEFLAGS", "CARGO_BUILD_JOBS", "NIX_BUILD_CORES", "NIX_CONFIG"]
+  ["MAKEFLAGS", "CARGO_BUILD_JOBS", "NIX_BUILD_CORES", "NIX_CONFIG"]
 
 def World.env (w : World) : IO (List (String × Option String)) := do
   return [("PATH", some (w.home ++ "/bin:" ++ (← IO.getEnv "PATH").getD "")), ("XDG_STATE_HOME", some (w.home ++ "/.state")),

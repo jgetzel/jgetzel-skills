@@ -45,25 +45,18 @@ def subst (g : Grant) (w : String) : String :=
 def substArgv (g : Grant) (argv : List String) : List String :=
   argv.map (subst g)
 
-inductive Os where
-  | linux | darwin | other
-  deriving BEq, Repr
-
-/-- What the machine offers: systemd-run on a reachable user manager, `ionice`, the OS; `noExpand`: systemd-run takes
+/-- What the machine offers: systemd-run on a reachable user manager, `ionice`; `noExpand`: systemd-run takes
 `--expand-environment=no`, without which it reads `$` in the job's words. -/
 structure Caps where
   systemdRun : Bool
   ionice : Bool
-  os : Os
   noExpand : Bool := false
   deriving BEq, Repr
 
-/-- The argv to spawn. `unit` is the scope's name when there is one; `enforced` is false when the limit is on but cannot be
-applied here. -/
+/-- The argv to spawn. `unit` is the scope's name when there is one. -/
 structure Wrapped where
   argv : List String
   unit : Option String
-  enforced : Bool
   deriving BEq, Repr
 
 /-- The claim id as systemd unit-name characters (ASCII letters, digits, `:-_.`), the rest as `_`. -/
@@ -78,26 +71,25 @@ def wrap (caps : Caps) (s : Config.Settings) (g : Grant) (job : List String) : W
     let u := unitName g.id
     { argv := ["systemd-run", "--user", "--scope", "--quiet"] ++ (if caps.noExpand then ["--expand-environment=no"] else []) ++
         ["-p", s!"MemoryMax={g.memKib * 1024}", "-p", "MemorySwapMax=0", s!"--unit={u}", "--"] ++ prio ++ job
-      unit := some u, enforced := true }
-  else { argv := prio ++ job, unit := none, enforced := !s.limit }
+      unit := some u }
+  else { argv := prio ++ job, unit := none }
 
 /-- What claim reports of a finished job. -/
 structure Outcome where
-  code : Int
   message : Option String
   resetFailed : Option String
   deriving BEq, Repr
 
-/-- The job's exit status and the scope's `Result` (read when there was a scope) as what claim reports: the status itself, and
-for an out-of-memory kill the message naming the claim. A failed scope is to be reset. -/
-def finish (w : Wrapped) (g : Grant) (status : Int) (result : Option String) : Outcome :=
-  let reset := match w.unit with
+/-- What claim reports of a job run in the scope `unit` (none: no scope) under grant `g`, from the scope's `Result` (read
+when there was a scope): for an out-of-memory kill, the message naming the claim. A failed scope is to be reset. -/
+def finish (unit : Option String) (g : Grant) (result : Option String) : Outcome :=
+  let reset := match unit with
     | some u => if result == some "success" then none else some u
     | none => none
   let message :=
-    if w.unit.isSome && result == some "oom-kill" then
+    if unit.isSome && result == some "oom-kill" then
       some s!"claim: the job used more than its {gi g.memKib}G claim and was stopped; claim more with --mem"
     else none
-  { code := status, message, resetFailed := reset }
+  { message, resetFailed := reset }
 
 end Claims.Wrap

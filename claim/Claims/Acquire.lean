@@ -1,14 +1,10 @@
 import Claims.Remote
 import Claims.View
 
-/-! The claim loop of `claim run`: try each usable machine, wait for room, give up when nothing can ever
+/-! The claim loop of `claim run`: try each machine, wait for room, give up when nothing can ever
 fit. -/
 
 namespace Claims
-
-/-- How long (s) every machine a sized request waits on must find it short of memory by unclaimed use (`Ls.memShort`)
-before `acquire` lowers a defaulted size or refuses a given one. -/
-def STEADY : Int := 120
 
 /-- The least memory (KiB) `acquire` lowers a defaulted size to: 1 GiB. -/
 def MIN_LOWER : Int := 1048576
@@ -27,12 +23,9 @@ def short (fixed : Bool) (room held steady : Int) : Short :=
 /-- How long (s) a waiting request's ticket keeps its place without another try: three polls, at least a minute. -/
 def ticketWait (pollMs : Nat) : Int := max 60 (3 * ((pollMs + 999) / 1000 : Nat))
 
-/-- What the loop needs of its caller. `cands` are the machines asked for (none: here), `usable` those of them that are
-connected; `stateOf` says why one is not. -/
+/-- What the loop needs of its caller. `cands` are the machines asked for (none: here). -/
 structure Ask where
   cands : List (Option String)
-  usable : List (Option String)
-  stateOf : Option String → String
   id : String
   /-- a count or `all` (the whole machine, alone; `mem_kb` is then ignored) -/
   cores : String
@@ -48,7 +41,9 @@ structure Ask where
   to what unclaimed use leaves (`short`) -/
   coresFixed : Bool := true
   memFixed : Bool := true
-  steadyS : Int := STEADY
+  /-- how long (s) every machine a sized request waits on must find it short of memory by unclaimed use (`Ls.memShort`)
+  before `acquire` lowers a defaulted size or refuses a given one -/
+  steadyS : Int
   /-- some: every claim is timed for this many seconds, here too, with no process holding it -/
   ttl : Option Int := none
   /-- How the named machines are reached. -/
@@ -84,11 +79,11 @@ structure Loop where
 
 def nameOf (c : Option String) : String := c.getD "here"
 
-/-- The machines by idle cores, and the line that says so; `reads` is each usable machine's `ls`. -/
+/-- The machines by idle cores, and the line that says so; `reads` is each machine's `ls`. -/
 def placing (a : Ask) (reads : List (Option String × Option Float)) : List (Option String) × String :=
   let ranked := rankByIdle reads
   let order := ranked.map (·.1)
-  (order, s!"claim: placing: " ++ ", ".intercalate (a.usable.map fun c =>
+  (order, s!"claim: placing: " ++ ", ".intercalate (a.cands.map fun c =>
     s!"{nameOf c} " ++ match ranked.lookup c with | some (some x) => s!"{fixed x 1} idle" | _ => "unreachable") ++
     s!" → {nameOf (order.headD none)}")
 
@@ -118,13 +113,12 @@ def Loop.judge (s : Loop) (seen : List (Option String × Try)) (gone : Bool) : V
         s!"claim: claiming {n'} cores, {gi g'}G, not {s.cores} cores, {gi s.mem}G: {nameOf c}'s cap is {x} cores, {gi y}G"
     | none =>
       .refuse (s!"claim: nothing can run this job: " ++ "; ".intercalate (a.cands.map fun c =>
-        s!"{nameOf c}: " ++ match a.stateOf c, (seen.lookup c) with
-          | "connected", some (.never x y) =>
+        s!"{nameOf c}: " ++ match seen.lookup c with
+          | some (.never x y) =>
             if a.cores == "all" then s!"the cap ({x} cores, {gi y}G) is below the whole machine"
             else s!"needs more than the cap ({x} cores, {gi y}G)"
-          | "connected", some .off => "off"
-          | "connected", _ => "unreachable"
-          | s, _ => s) ++
+          | some .off => "off"
+          | _ => "unreachable") ++
         (if a.cores == "all" then s!". Ask for a count of cores, or lift the cap: `claim cap <machine> --cores all --mem all`."
          else s!". Lower --cores/--mem, or `claim cap`/`on`."))
   else .wait s'
@@ -173,9 +167,9 @@ def Loop.report (s : Loop) (now : Int) (seen : List (Option String × Try)) (rea
         (if a.memFixed then ". Lower --mem." else s!", under the {gi MIN_LOWER}G it could be lowered to."))
 /-- The machines of `a` in the order they are asked: by idle cores when there are several, said on stderr. -/
 def rank {m : Type → Type} [Monad m] (h : Host m) (a : Ask) : m (List (Option String)) := do
-  if a.usable.length ≤ 1 then return a.usable
+  if a.cands.length ≤ 1 then return a.cands
   let mut reads : List (Option String × Option Float) := []
-  for c in a.usable do
+  for c in a.cands do
     reads := reads ++ [(c, (parseLs ((← call h a.via c ["ls"]).getD "")).map idleCores)]
   let (order, say) := placing a reads
   h.err say
@@ -227,17 +221,15 @@ def once {m : Type → Type} [Monad m] (h : Host m) (a : Ask) : m Once := do
   if seen.all (·.2 == .off) then return .off
   return .never
 
-/-- Claims on one of `a.usable` and waits for room (a machine whose reading failed is asked again, as one that waits): the machine, the cores and the memory granted, or none (after saying why)
+/-- Claims on one of `a.cands` and waits for room (a machine whose reading failed is asked again, as one that waits): the machine, the cores and the memory granted, or none (after saying why)
 when nothing can ever run it. The claims on the machines not chosen are released. A request no machine can ever fit does
 not wait: a defaulted size over the cap is lowered to it, and a sized request short of memory by unclaimed use on every
 machine it waits on for `steadyS` is lowered or refused (`short`), each with a stderr line; the wait line says which. -/
 def acquire {m : Type → Type} [Monad m] (h : Host m) (a : Ask) : m (Option (Option String × Int × Int)) := do
-  let mut s : Loop := { a, order := ← rank h a, tried := a.usable, cores := a.cores, mem := a.mem_kb }
+  let mut s : Loop := { a, order := ← rank h a, tried := a.cands, cores := a.cores, mem := a.mem_kb }
   let mut won : Option (Option String × Int × Int) := none
   repeat
-    -- a listed machine not connected now is one that did not answer: no reason to give up
-    let (w, seen, g) ← attempt h s.a s.order s.cores s.mem
-    let gone := g || (!s.first && s.a.cands.any (!s.order.contains ·))
+    let (w, seen, gone) ← attempt h s.a s.order s.cores s.mem
     won := w
     if won.isSome then break
     match s.judge seen gone with
