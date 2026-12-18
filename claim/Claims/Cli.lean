@@ -26,6 +26,7 @@ def help : String := "claim: sized claims on a machine's cores and memory (ledge
                                                    exit code as they are, with the same environment; a plugin never replaces a
                                                    command here; claim -h lists the plugins on PATH
   claim off|on <machine|here>                      refuses every claim / allows them again (on also ends a drain)
+  claim version [--json]                           claim's version and its wire version (--version: the same)
   claim drain <machine|here> [--deadline D] [--grace D] [--poll D] [--json]
                                                    turns the machine off, with its drain and deadline in its ledger (claim
                                                    shows them), and waits for its claims to end; at the deadline (D: a duration
@@ -37,7 +38,7 @@ def help : String := "claim: sized claims on a machine's cores and memory (ledge
                                                    nothing enforces the deadline). Progress goes to stderr, --poll is how
                                                    often it looks (1s)
   claim run [--on M|any] [--claim ID[@M] [--keep] [--ttl D]] [--dir D] [--detach] [--cores N|all] [--mem SIZE]
-            [--est S] [--who NAME] [--poll D] [--steady D] [--no-nice] [--no-limit] -- <cmd…>
+            [--est S] [--who NAME] [--poll D] [--steady D] [--no-nice] [--no-limit] [--json] -- <cmd…>
                                                    claims here (the settings' cores and mem, by default 2 cores, 2G), waits,
                                                    runs the command at the lowest priority (--no-nice: not) and, where a
                                                    systemd user scope works, held to the claimed memory (--no-limit: not),
@@ -58,7 +59,8 @@ def help : String := "claim: sized claims on a machine's cores and memory (ledge
                                                    which must exist there; no files are copied); its output and exit code
                                                    come here, and the job runs on if this ends. --detach: the job runs
                                                    apart, its output kept; prints the job's id (JOB@M on another machine),
-                                                   which is its own: a claim kept for several --detach runs has a job each
+                                                   which is its own: a claim kept for several --detach runs has a job each;
+                                                   --json (only with --detach): {v,machine,claim,job}
   claim take [--on M|any] [--cores N|all] [--mem SIZE] [--est S] [--ttl D] [--who NAME] [--id ID] [--no-wait] [--json]
                                                    claims as run does and holds the claim for --ttl (15m) with no process:
                                                    prints `here <id>`. --no-wait: one try, which leaves a ticket where it
@@ -69,7 +71,7 @@ def help : String := "claim: sized claims on a machine's cores and memory (ledge
   claim wait JOB[@M] [--json]                      waits for a detached job; exits with its code, as often as it is asked
                                                    (a record stays a week); 255 when it was lost (its supervisor and process
                                                    group ended without one; one that outlives its supervisor is waited for);
-                                                   JSON {v,state: exited|lost,rc}
+                                                   JSON {v,state: exited|drained|lost,rc}
   claim log JOB[@M] [-f] [--from N]                a detached job's output (from byte N); -f: followed until the job ends
   claim op <machine|here> <try|drop|hold|unhold|held|renew|ls|cap|reserve|off|on> <args…>
                                                    a ledger op, its output as is after a first line `claim-op 3` (exit 1:
@@ -337,6 +339,14 @@ def leave (h : Host IO) (id : String) (pid : Nat) (keep : Bool) (ttl : Int) : IO
 /-- The exit code of a `claim run` or supervisor whose claim the drain stopped. -/
 def DRAINED : UInt32 := 75
 
+/-- What `run --detach` prints of the job it started under claim `claim`: its id (`JOB@M` on another machine), or its JSON. -/
+def detached (json : Bool) (mach : Option String) (claim job : String) : String :=
+  if json then
+    (Json.mkObj [("v", .int JSON_VERSION), ("machine", .str (nameOf mach)), ("claim", .str claim), ("job", .str job)]).compress
+  else match mach with
+    | some m => s!"{job}@{m}"
+    | none => job
+
 /-- How often a remote run tries to reattach to its job before it gives up. -/
 def TRIES : Nat := 5
 
@@ -429,7 +439,7 @@ def remoteRun (h : Host IO) (r : Request) (fl : Args.Flags) (m id : String) (cmd
     | some (255, _) => throw 255
     | _ => throw 1
   if fl.has "--detach" then
-    h.out s!"{jid}@{m}"
+    h.out (detached (fl.has "--json") (some m) id jid)
     return 0
   relayLog h there m jid true r.s.pollMs.toNat
   return ← (ended h s!"{jid}@{m}" (← remoteWait h there m jid r.s.pollMs.toNat) false : IO _)
@@ -441,13 +451,14 @@ Either way it neither claims nor waits, and drops the claim at the end only when
 times it for `--ttl`). On another machine the command runs detached there and is followed from here. -/
 def runCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 := do
   let (opts, cmd) := (args.takeWhile (· != "--"), (args.dropWhile (· != "--")).drop 1)
-  let usage := "usage: claim run [--on M|any] [--claim ID[@M]] [--keep] [--ttl D] [--dir D] [--detach] [--cores N|all] [--mem SIZE] [--est S] [--who NAME] [--poll D] [--steady D] [--no-nice] [--no-limit] [--config FILE] -- <cmd…>"
+  let usage := "usage: claim run [--on M|any] [--claim ID[@M]] [--keep] [--ttl D] [--dir D] [--detach] [--cores N|all] [--mem SIZE] [--est S] [--who NAME] [--poll D] [--steady D] [--no-nice] [--no-limit] [--json] [--config FILE] -- <cmd…>"
   if cmd.isEmpty then bad h usage
-  let (pos, fl) ← orBad h (Args.parse (sizeFlags ++ ["--claim", "--dir"]) ["--no-nice", "--no-limit", "--keep", "--detach"]
+  let (pos, fl) ← orBad h (Args.parse (sizeFlags ++ ["--claim", "--dir"]) ["--no-nice", "--no-limit", "--keep", "--detach", "--json"]
     opts ([], []))
   wireCheck h fl
   if let p :: _ := pos then bad h s!"unexpected {p} before --"
   if fl.has "--keep" && !fl.has "--claim" then bad h "--keep: only with --claim"
+  if fl.has "--json" && !fl.has "--detach" then bad h "--json: only with --detach (otherwise the job's own output is what is printed)"
   if fl.has "--claim" && (fl.has "--on" || fl.has "--cores" || fl.has "--mem" || fl.has "--est") then
     bad h "--claim: the claim's own size and machine; no --on, --cores, --mem or --est"
   let r ← request h fl
@@ -480,7 +491,7 @@ def runCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 := do
       let jid ← try detachJob h r.s caps g job (!others) dir keep r.ttl
         catch e => do discard (leave h id pid keep r.ttl : IO Bool); throw e
       discard (leave h id pid keep r.ttl : IO Bool)
-      h.out jid
+      h.out (detached (fl.has "--json") none id jid)
       return 0
     let rc ← (runJob h r.s caps g job (!others) dir : IO _)
     if ← (leave h id pid keep r.ttl : IO Bool) then
@@ -693,7 +704,7 @@ def drainCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 := do
 
 /-- The commands that are claim's own: a plugin of the same name is never run. -/
 def commands : List String :=
-  ["show", "cap", "reserve", "off", "on", "run", "take", "renew", "drop", "wait", "log", "drain", "op", "supervise", "help"]
+  ["show", "cap", "reserve", "off", "on", "run", "take", "renew", "drop", "wait", "log", "drain", "op", "supervise", "help", "version"]
 
 /-- The help, then the plugins on PATH. -/
 def helpWithPlugins (h : Host IO) : IO Unit := do
@@ -731,6 +742,14 @@ def named (h : Host IO) (name : String) (args : List String) : ExceptT UInt32 IO
       let f : File := { name := (flag <|> h.config).getD "the settings file (neither XDG_CONFIG_HOME nor HOME is set)", parsed := p }
       bad h s!"unknown command {name}: {f.noMachine name}, and no claim-{name} on PATH"
 
+/-- `claim version [--json]`: claim's version and its wire version. -/
+def versionCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 := do
+  let (pos, fl) ← orBad h (Args.parse [] ["--json"] args ([], []))
+  if let p :: _ := pos then bad h s!"unexpected {p}"
+  h.out (if fl.has "--json" then (Json.mkObj [("v", .int JSON_VERSION), ("version", .str VERSION), ("wire", .nat PROTOCOL)]).compress
+         else s!"claim {VERSION} (wire {PROTOCOL})")
+  return 0
+
 /-- `claim` on a world `h`. -/
 def cli (h : Host IO) (args : List String) : IO UInt32 := do
   let r ← match args with
@@ -743,6 +762,8 @@ def cli (h : Host IO) (args : List String) : IO UInt32 := do
     | "log" :: rest => (logCmd h rest).run
     | "supervise" :: rest => (superviseCmd h rest).run
     | "drain" :: rest => (drainCmd h rest).run
+    | ["--version"] => (versionCmd h []).run
+    | "version" :: rest => (versionCmd h rest).run
     | "renew" :: rest => (claimOp h "renew" rest).run
     | "drop" :: rest => (claimOp h "drop" rest).run
     | name :: _ =>
