@@ -39,7 +39,7 @@ def test_plugin_runs_with_args_and_exit_code (t : T) : IO Unit := do
 /-- A plugin named like a command of claim's is never run for it; `claim help` shows the command's help. -/
 def test_plugin_cannot_shadow_a_command (t : T) : IO Unit := do
   let b ← bin
-  for n in ["run", "show", "take", "wait", "log", "drain", "help", "op", "cap", "on", "off", "renew", "drop", "reserve", "supervise"] do
+  for n in commands do
     discard <| script t ("claim-" ++ n) "echo SHADOW; exit 99\n"
   let r ← t.exec [b, "run", "--cores", "1", "--", "echo", "real"]
   eq r.code 0; eq r.stdout "real\n"
