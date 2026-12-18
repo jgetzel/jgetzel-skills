@@ -88,8 +88,8 @@ def runArgv (argv : List String) : IO (Option (Int × String)) := do
     return some ((← child.wait).toNat, out)
   catch _ => return none
 
-/-- This machine, its ledger in `dir`. -/
-def host (dir : System.FilePath) : Host IO where
+/-- This machine, its ledger in `dir`, its default settings file `config`. -/
+def host (dir : System.FilePath) (config : Option String) : Host IO where
   run := runArgv
   sleep ms := IO.sleep ms.toUInt32
   err s := IO.eprintln s
@@ -98,6 +98,7 @@ def host (dir : System.FilePath) : Host IO where
   sample := if System.Platform.isOSX then sampleDarwin else sampleLinux
   procs := if System.Platform.isOSX then procsDarwin else procsLinux
   store := fileStore dir
+  config := config
   spawn argv env := do
     let some cmd := argv.head? | return 127
     try

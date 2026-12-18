@@ -41,28 +41,4 @@ def runOp {m : Type → Type} [Monad m] (h : Host m) (args : List String) : m Re
       let t := l'.print
       return (if t == txt then none else some t, r)
 
-/-- The argv that runs a ledger op on machine `mach`: `claim op here …` there, through `hc exec`. -/
-def remoteArgv (mach : String) (args : List String) : List String :=
-  ["hc", "exec", "--on", mach, "--timeout", "20", "claim", "op", "here"] ++ args
-
-/-- Runs a ledger op on a machine (none: here). A machine that does not answer fails with exit 1. -/
-def callReply {m : Type → Type} [Monad m] (h : Host m) (mach : Option String) (args : List String) : m Reply := do
-  match mach with
-  | none => runOp h args
-  | some n =>
-    match ← h.run (remoteArgv n args) with
-    | none => return { code := 1, err := s!"{n}: hc did not start" }
-    | some (c, o) => return { code := if c == 0 then 0 else if c == 2 then 2 else if c == 3 then 3 else 1, out := o }
-
-/-- A ledger op's stdout on a machine (none: here); none when it failed (here, saying why on stderr) or did not answer. -/
-def call {m : Type → Type} [Monad m] (h : Host m) (mach : Option String) (args : List String) : m (Option String) := do
-  let r ← callReply h mach args
-  if r.code == 0 then return some r.out
-  unless r.err.isEmpty do h.err s!"claim: {r.err}"
-  return none
-
-/-- Removes a claim and ticket (their absence is no error). -/
-def release {m : Type → Type} [Monad m] (h : Host m) (mach : Option String) (id : String) : m Unit :=
-  discard <| call h mach ["drop", id]
-
 end Claims

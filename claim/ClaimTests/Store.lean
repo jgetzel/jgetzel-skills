@@ -374,7 +374,7 @@ def test_store_this_machines_readings (t : T) : IO Unit := do
 /-- The real Host's job: its exit code, the environment it is given on top of this one, and 127 for a command that is not
 there, run as `claim run` runs one. -/
 def test_store_the_real_host_runs_a_job (t : T) : IO Unit := do
-  let h := System.host (t.d ++ "/.state/claim")
+  let h := System.host (t.d ++ "/.state/claim") none
   eq (← h.spawn ["sh", "-c", s!"echo \"$X $HOME\" > {shquote (t.d ++ "/o")}; exit 7"] [("X", some "seen")]) 7
   eq (strip (← readF [t.d, "o"])) s!"seen {(← IO.getEnv "HOME").getD ""}"
   eq (← h.spawn ["sh", "-c", LOWPRIO_ARGV, "sh", t.d ++ "/no-such-command"] []) 127

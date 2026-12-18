@@ -10,10 +10,16 @@ open Claims Claims.Tests
 /-- The `claim` next to claim-tests. -/
 def bin : IO String := return ((← IO.appPath).parent.getD ".").toString ++ "/claim"
 
-/-- `claim args…` in-process in `w`, polling every 200 ms, with `steady` as the memory wait: its code, stdout and stderr. -/
+/-- A `run` polling every 200 ms, with `steady` as the memory wait. -/
+def quick (args : List String) (steady : Int) : List String :=
+  match args with
+  | "run" :: rest => ["run", "--poll", "200ms", "--steady", s!"{steady}s"] ++ rest
+  | _ => args
+
+/-- `claim args…` in-process in `w` (a `run` as `quick`): its code, stdout and stderr. -/
 def claim (w : World) (args : List String) (steady : Int := STEADY) : IO R := do
   let w ← w.fresh
-  let code ← Claims.cli w.host { pollMs := 200, steadyS := steady } args
+  let code ← Claims.cli w.host (quick args steady)
   return { stdout := ← w.out.get, stderr := ← w.err.get, code := code.toNat }
 
 /-- A ledger op here, as another process would make it. -/
@@ -26,7 +32,7 @@ def rows (w : World) (tag : String) : IO (List String) :=
 /-- `claim run …` in the background: its world, whose `out` and `err` are its own, and its exit code to come. -/
 def bgRun (w : World) (args : List String) (steady : Int := STEADY) : IO (World × Task (Except IO.Error UInt32)) := do
   let w ← w.fresh
-  let task ← IO.asTask (Claims.cli w.host { pollMs := 200, steadyS := steady } ("run" :: args)) .dedicated
+  let task ← IO.asTask (Claims.cli w.host (quick ("run" :: args) steady)) .dedicated
   return (w, task)
 
 /-- Waits (100 ms steps, up to 20 s) for `p`. -/
@@ -47,16 +53,20 @@ def test_claim_help_and_op_from_the_binary (t : T) : IO Unit := do
   has (← t.exec [← bin, "-h"]).stdout "claim: sized claims"
   -- this machine's real reading, and its ledger under XDG_STATE_HOME
   let r ← t.exec [← bin, "op", "here", "ls"]
-  eq r.code 0; eq (words ((splitlines r.stdout).headD "")).length 9
+  eq r.code 0; eq ((splitlines r.stdout).headD "") "claim-op 1"; eq (words ((splitlines r.stdout).getD 1 "")).length 9
+  eq ((splitlines (← t.exec [← bin, "op", "here", "bogus"]).stdout).headD "") "claim-op 1"
   eq (← t.exec [← bin, "op", "here", "bogus"]).code 2
   eq (← t.exec [← bin, "op", "here", "off"]).code 0
   eq (strip (← t.exec [← bin, "here"]).stdout) "here: off"
   has (← readF [t.d, ".state", "claim", "ledger"]) "off 1"
+  -- the default settings file is under XDG_CONFIG_HOME
+  let r ← t.exec [← bin, "nowhere"]
+  eq r.code 1; has r.stderr s!"no machine nowhere: {t.d}/.config/claim/config.toml does not exist"
 
 def test_claim_show_and_op (t : T) : IO Unit := do
   let w ← World.new t
   has (← claim w []).stdout "here: 0 of 8 cores claimed (cap 8 of 8, 0.0 busy), 0.0 of 16.0G claimed (16.0G available)"
-  eq ((splitlines (← claim w ["op", "here", "ls"]).stdout).headD "") "8 0.00 16777216 16777216 8 16777216 0 0 0"
+  eq ((splitlines (← claim w ["op", "here", "ls"]).stdout).take 2) ["claim-op 1", "8 0.00 16777216 16777216 8 16777216 0 0 0"]
   has (← claim w ["--json"]).stdout "\"ncpu\":8"
   eq (← claim w ["op", "here", "bogus"]).code 2
 
@@ -146,13 +156,40 @@ def test_claim_run_a_failed_reading_is_asked_again (t : T) : IO Unit := do
   eq r.code 0; eq r.stdout "ran\n"
   has r.stderr "here: reading the machine failed 3 times: the fake reading failed; asking again"
 
-/-- A hc that knows one machine and answers nothing else. -/
-def hcWith (t : T) : IO Unit := do
-  put (t.d ++ "/bin/hc") "#!/bin/sh\ncase \"$1 $2\" in \"machine ls\") echo '{\"machines\": [{\"name\": \"laptop\", \"state\": \"connected\"}]}';; *) exit 1;; esac\n"
+/-- Writes the default settings file. -/
+def configure (t : T) (text : String) : IO Unit := do
+  mkdir (t.d ++ "/.config/claim")
+  put (t.d ++ "/.config/claim/config.toml") text
+
+/-- One configured machine that never answers. -/
+def oneDeadMachine (t : T) : IO Unit := configure t "machines = [\"laptop\"]\ntransport = \"false {host}\"\n"
+
+/-- A transport that hands its words to `sh -c` as ssh hands them to the far shell, on a machine whose state and settings
+are `far/<host>` in the test's dir; a host named `dead…` waits two seconds and fails as ssh does when it cannot connect. -/
+def fakeTransport (t : T) : IO String := do
+  let p := t.d ++ "/bin/fake-ssh"
+  let far := shquote (t.d ++ "/far") ++ "/\"$host\""
+  put p ("#!/bin/sh\nhost=$1; shift\ncase $host in dead*) sleep 2; exit 255;; esac\n" ++
+    s!"mkdir -p {far}\nXDG_STATE_HOME={far} XDG_CONFIG_HOME={far} exec sh -c \"$*\"\n")
+  discard <| t.exec ["chmod", "+x", p]
+  return p
+
+/-- Settings naming `machines`, reached through `fakeTransport` with the built `claim` as the remote, then `extra`. -/
+def farConfig (t : T) (machines : List String) (extra : String := "") : IO Unit := do
+  let tr ← fakeTransport t
+  configure t (s!"machines = [{", ".intercalate (machines.map (·.quote))}]\ntransport = {(tr ++ " {host}").quote}\n" ++
+    s!"remote = {(shquote (← bin)).quote}\n" ++ extra)
+
+/-- An executable script in the test's `bin`. -/
+def script (t : T) (name body : String) : IO String := do
+  let p := t.d ++ "/bin/" ++ name
+  put p ("#!/bin/sh\n" ++ body)
+  discard <| t.exec ["chmod", "+x", p]
+  return p
 
 def test_claim_reserve_and_the_one_machine_view (t : T) : IO Unit := do
   let w ← World.new t
-  hcWith t
+  oneDeadMachine t
   eq (← claim w ["reserve", "here", "3", "--mem", "2"]).code 0
   let j ← claim w ["--json", "here"]
   has j.stdout "\"reserve_cores\":3"; has j.stdout "\"reserve_mem_kb\":2097152"; has j.stdout "\"limit_cores\":5"
@@ -173,22 +210,99 @@ def test_claim_reserve_and_the_one_machine_view (t : T) : IO Unit := do
   eq (← claim w ["reserve", "nowhere", "2"]).code 1
   eq (← claim w ["nowhere"]).code 1
 
-/-- Another machine's ledger ops run `claim op here …` there through `hc exec`: here a hc whose `exec` runs the built
-`claim` with a ledger of its own. -/
+/-- Another machine's ledger ops run `claim op here …` there through the transport, every word reaching the far side as
+written though its shell reads the line again. -/
 def test_claim_ops_on_another_machine_run_claim_there (t : T) : IO Unit := do
   let w ← World.new t
-  mkdir (t.d ++ "/far")
-  put (t.d ++ "/bin/hc") ("#!/bin/sh\ncase \"$1\" in\n  machine) echo '{\"machines\": [{\"name\": \"laptop\", \"state\": \"connected\"}]}';;\n" ++
-    s!"  exec) shift 5; XDG_STATE_HOME={shquote (t.d ++ "/far")} PATH={shquote (← bin |>.map fun b => (System.FilePath.mk b).parent.getD "." |>.toString)}:$PATH exec \"$@\";;\n  *) exit 1;;\nesac\n")
-  discard <| t.exec ["chmod", "+x", t.d ++ "/bin/hc"]
+  farConfig t ["laptop"]
   eq (← claim w ["cap", "laptop", "--cores", "3"]).code 0
-  has (← readF [t.d, "far", "claim", "ledger"]) "cap 3 -"
+  has (← readF [t.d, "far", "laptop", "claim", "ledger"]) "cap 3 -"
   has (← claim w ["laptop"]).stdout "laptop: 0 of 3 cores claimed (cap 3 of "
   has (← claim w ["--json"]).stdout "\"laptop\":{"
   eq (← claim w ["op", "laptop", "bogus"]).code 2
   eq (← claim w ["op", "laptop", "hold", "none", "t"]).code 3
+  let odd := ["a b", "\"q\"", "$HOME", "it's", "*", "{cores}", ";", "\\", "`id`"]
+  let r ← claim w (["op", "laptop", "try", "x", "1", "1024", "-", "t", "60", "who"] ++ odd)
+  eq r.code 0; eq (splitlines r.stdout) ["claim-op 1", "ok 1 1024"]
+  has (← readF [t.d, "far", "laptop", "claim", "ledger"]) (" who " ++ " ".intercalate odd ++ "\n")
   -- this machine's ledger is untouched
   has (← claim w ["here"]).stdout "cap 8 of 8"
+
+/-- A machine the settings do not name is an error naming the settings file, before anything is asked. -/
+def test_claim_an_unknown_machine (t : T) : IO Unit := do
+  let w ← World.new t
+  let r ← claim w ["nowhere"]
+  eq r.code 1; has r.stderr s!"no machine nowhere: {t.d}/.config/claim/config.toml does not exist"
+  farConfig t ["laptop"]
+  for args in [["nowhere"], ["show", "here", "nowhere"], ["cap", "nowhere", "--cores", "2"], ["reserve", "nowhere", "1"],
+      ["off", "nowhere"], ["op", "nowhere", "ls"]] do
+    let r ← claim w args
+    eq r.code 1; has r.stderr s!"no machine nowhere in {t.d}/.config/claim/config.toml"; eq r.stdout ""
+  eq (← exists_ (t.d ++ "/far/nowhere")) false
+  put (t.d ++ "/other.toml") "machines = [\"desk\"]\n"
+  has (← claim w ["--config", t.d ++ "/other.toml", "laptop"]).stderr s!"no machine laptop in {t.d}/other.toml"
+  configure t "machines = [\"here\"]\n"
+  let r ← claim w []
+  eq r.code 1; has r.stderr "machines: here names this machine"
+
+/-- A reply in another protocol version is refused, naming both; a reply with none is no answer. -/
+def test_claim_a_different_protocol_version_is_refused (t : T) : IO Unit := do
+  let w ← World.new t
+  let old ← script t "old-claim" "echo claim-op 2\necho '8 0.00 16777216 16777216 8 16777216 0 0 0'\n"
+  let other ← script t "not-claim" "echo hello\n"
+  farConfig t ["laptop", "old", "other"] s!"[machine.old]\nremote = {old.quote}\n[machine.other]\nremote = {other.quote}\n"
+  let r ← claim w ["cap", "old", "--cores", "1"]
+  eq r.code 1; has r.stderr "old: claim there speaks claim-op 2, this claim speaks claim-op 1"
+  let r ← claim w ["op", "old", "ls"]
+  eq r.code 1; eq r.stdout "claim-op 1\n"; has r.stderr "old: claim there speaks claim-op 2, this claim speaks claim-op 1"
+  let r ← claim w []
+  eq r.code 0
+  has r.stdout "laptop: 0 of "
+  has r.stdout "old: claim there speaks claim-op 2, this claim speaks claim-op 1"
+  has r.stdout "other: unreachable (no claim-op reply"
+  let j ← claim w ["--json", "old", "other"]
+  has j.stdout "\"old\":{\"state\":\"refused\""; has j.stdout "\"other\":{\"state\":\"unreachable\""
+
+/-- `claim` asks here and every configured machine at once, and shows them in the settings' order; a machine that does not
+answer is unreachable and holds up no other. -/
+def test_claim_show_asks_every_machine_at_once (t : T) : IO Unit := do
+  let w ← World.new t
+  farConfig t ["laptop", "dead1", "desk", "dead2"]
+  let t0 ← IO.monoMsNow
+  let r ← claim w []
+  let took := (← IO.monoMsNow) - t0
+  eq r.code 0
+  let heads := (splitlines r.stdout).filter (!·.startsWith " ")
+  eq (heads.map fun l : String => (l.splitOn ":").headD "") ["here", "laptop", "dead1", "desk", "dead2"]
+  has r.stdout "laptop: 0 of "; has r.stdout "desk: 0 of "
+  has r.stdout "dead1: unreachable"; has r.stdout "dead2: unreachable"
+  unless took < 3500 do fail s!"the show took {took} ms: the dead machines' two seconds each were not waited at once"
+  let j ← claim w ["show", "--json", "dead2", "here"]
+  has j.stdout "{\"dead2\":{\"state\":\"unreachable\""; has j.stdout "\"here\":{"
+
+/-- The size comes from the flags, then the settings file (`--config` or the default), then 2 cores and 2G; a machine's
+table wins over the top level. -/
+def test_claim_settings_through_the_command_line (t : T) : IO Unit := do
+  let w ← World.new t
+  let size := ["sh", "-c", "echo $SWARM_CORES $SWARM_MEM_KB"]
+  eq (← claim w (["run", "--"] ++ size)).stdout "2 2097152\n"
+  configure t "cores = 3\nmem = \"3G\"\n"
+  eq (← claim w (["run", "--"] ++ size)).stdout "3 3145728\n"
+  eq (← claim w (["run", "--cores", "5", "--mem", "1", "--"] ++ size)).stdout "5 1048576\n"
+  eq (← claim w (["run", "--mem", "512M", "--"] ++ size)).stdout "3 524288\n"
+  put (t.d ++ "/other.toml") "cores = 4\n"
+  eq (← claim w (["run", "--config", t.d ++ "/other.toml", "--"] ++ size)).stdout "4 2097152\n"
+  put (t.d ++ "/bad.toml") "cores = 2\nbogus = 1\n"
+  let r ← claim w ["run", "--config", t.d ++ "/bad.toml", "--", "true"]
+  eq r.code 1; has r.stderr s!"{t.d}/bad.toml:2: unknown key bogus"
+  let r ← claim w ["--config", t.d ++ "/missing.toml"]
+  eq r.code 1; has r.stderr s!"{t.d}/missing.toml: no such file"
+  eq (← claim w ["run", "--poll", "0s", "--", "true"]).code 1
+  eq (← claim w ["run", "--no-such-flag", "--", "true"]).code 1
+  farConfig t ["laptop"] "[machine.desk]\nhost = \"far-desk\"\n"
+  eq (← claim w ["cap", "desk", "--cores", "2"]).code 0
+  has (← readF [t.d, "far", "far-desk", "claim", "ledger"]) "cap 2 -"
+  eq (← exists_ (t.d ++ "/far/desk")) false
 
 def test_claim_run_all_is_exclusive_and_refuses_mem (t : T) : IO Unit := do
   let w ← World.new t
@@ -255,6 +369,10 @@ def tests : List Case := [
   ("test_claim_run_a_failed_reading_is_asked_again", test_claim_run_a_failed_reading_is_asked_again),
   ("test_claim_reserve_and_the_one_machine_view", test_claim_reserve_and_the_one_machine_view),
   ("test_claim_ops_on_another_machine_run_claim_there", test_claim_ops_on_another_machine_run_claim_there),
+  ("test_claim_an_unknown_machine", test_claim_an_unknown_machine),
+  ("test_claim_a_different_protocol_version_is_refused", test_claim_a_different_protocol_version_is_refused),
+  ("test_claim_show_asks_every_machine_at_once", test_claim_show_asks_every_machine_at_once),
+  ("test_claim_settings_through_the_command_line", test_claim_settings_through_the_command_line),
   ("test_claim_run_all_is_exclusive_and_refuses_mem", test_claim_run_all_is_exclusive_and_refuses_mem),
   ("test_claim_run_short_of_memory_by_unclaimed_use", test_claim_run_short_of_memory_by_unclaimed_use),
   ("test_claim_run_defaulted_cores_over_the_cap_are_lowered", test_claim_run_defaulted_cores_over_the_cap_are_lowered)]

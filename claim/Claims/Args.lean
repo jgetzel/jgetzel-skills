@@ -5,24 +5,25 @@ cores or `all`, a size in G, a number of seconds). Each reader names the flag in
 
 namespace Claims.Args
 
-/-- The flags of a command, the last one given first; `--json` has no value. -/
+/-- The flags of a command, the last one given first; a flag without a value maps to none. -/
 abbrev Flags := List (String × Option String)
 
 def Flags.get (f : Flags) (k : String) : Option String := (f.lookup k).bind id
 
 def Flags.has (f : Flags) (k : String) : Bool := (f.lookup k).isSome
 
-/-- Splits the words after the subcommand into positionals and flags (the flags in `valued` take one value). -/
-def parse (valued : List String) : List String → List String × Flags → Except String (List String × Flags)
+/-- Splits the words after the subcommand into positionals and flags: those in `valued` take one value, those in `bare`
+none. -/
+def parse (valued bare : List String) : List String → List String × Flags → Except String (List String × Flags)
   | [], (p, f) => .ok (p.reverse, f)
   | x :: rest, (p, f) =>
     if valued.contains x then
       match rest with
-      | v :: rest => parse valued rest (p, (x, some v) :: f)
+      | v :: rest => parse valued bare rest (p, (x, some v) :: f)
       | [] => .error s!"{x} needs a value"
-    else if x == "--json" then parse valued rest (p, (x, none) :: f)
+    else if bare.contains x then parse valued bare rest (p, (x, none) :: f)
     else if x.startsWith "--" then .error s!"unknown option {x}"
-    else parse valued rest (x :: p, f)
+    else parse valued bare rest (x :: p, f)
 
 /-- An integer of at least `lo`, `noun` naming what else it may not be. -/
 def int (lo : Int) (what noun x : String) : Except String Int :=
@@ -74,8 +75,8 @@ def sizeKib (what x : String) : Except String Int :=
     if k ≥ 1 then .ok (Int.ofNat k) else bad
   | none => bad
 
-/-- A duration in milliseconds: a count with `ms`, `s`, `m` or `h`, at least 1 ms. -/
-def durationMs (what x : String) : Except String Int :=
+/-- A duration in milliseconds: a count with `ms`, `s`, `m` or `h`, at least 1 ms (`zero`: at least 0). -/
+def durationMs (what x : String) (zero : Bool := false) : Except String Int :=
   let bad : Except String Int := .error s!"{what}: not a duration (a count with ms, s, m or h): {x}"
   let cs := (strip x).toList.reverse
   let (mult, body) : Int × List Char :=
@@ -88,7 +89,7 @@ def durationMs (what x : String) : Except String Int :=
   let s := String.ofList body.reverse
   if mult == 0 || s.isEmpty || !s.all Char.isDigit then bad
   else match parseInt s with
-    | some n => if n ≥ 1 then .ok (n * mult) else bad
+    | some n => if n ≥ (if zero then 0 else 1) then .ok (n * mult) else bad
     | none => bad
 
 end Claims.Args

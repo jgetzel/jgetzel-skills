@@ -2,8 +2,9 @@ import Claims.System
 import ClaimTests.Harness
 
 /-! A world for in-process tests: the real ledger store in the test's dir, a clock, readings and a process table the test
-sets, and stdout and stderr kept as text. Commands and jobs run for real in the test's dir, with its `bin` first on PATH
-and its `.state` as XDG_STATE_HOME; a job's output joins the world's. -/
+sets, and stdout and stderr kept as text. Commands and jobs run for real in the test's dir, with its `bin` first on PATH,
+its `.state` as XDG_STATE_HOME and its `.config` as XDG_CONFIG_HOME, where the settings file is; a job's output joins
+the world's. -/
 
 namespace Claims.Tests
 
@@ -36,7 +37,8 @@ def World.new (t : T) (name := "claim") (now : Int := 1000000) : IO World := do
 def World.fresh (w : World) : IO World := return { w with out := ← IO.mkRef "", err := ← IO.mkRef "" }
 
 def World.env (w : World) : IO (List (String × Option String)) := do
-  return [("PATH", some (w.home ++ "/bin:" ++ (← IO.getEnv "PATH").getD "")), ("XDG_STATE_HOME", some (w.home ++ "/.state"))]
+  return [("PATH", some (w.home ++ "/bin:" ++ (← IO.getEnv "PATH").getD "")), ("XDG_STATE_HOME", some (w.home ++ "/.state")),
+    ("XDG_CONFIG_HOME", some (w.home ++ "/.config"))]
 
 def World.host (w : World) : Host IO where
   run argv := do
@@ -59,6 +61,7 @@ def World.host (w : World) : Host IO where
     return .ok (← w.sample.get)
   procs pids := do return some ((← w.live.get).filter fun (p, _) => pids.contains p)
   store := System.fileStore w.dir
+  config := some (w.home ++ "/.config/claim/config.toml")
   spawn argv env := do
     let some cmd := argv.head? | return 127
     try

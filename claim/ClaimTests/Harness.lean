@@ -38,7 +38,8 @@ def readF (parts : List String) : IO String := IO.FS.readFile ("/".intercalate p
 
 namespace T
 
-/-- Runs `argv` in the test's dir (or `cwd`), its `bin` first on PATH, its `.state` as XDG_STATE_HOME and `env` on top. -/
+/-- Runs `argv` in the test's dir (or `cwd`), its `bin` first on PATH, its `.state` as XDG_STATE_HOME, its `.config` as
+XDG_CONFIG_HOME and `env` on top. -/
 def exec (t : T) (argv : List String) (env : List (String × Option String) := []) (cwd : Option String := none)
     (input : Option String := none) : IO R := do
   -- an input is a file the command reads on stdin
@@ -47,7 +48,8 @@ def exec (t : T) (argv : List String) (env : List (String × Option String) := [
     | none => pure argv
   let some cmd := argv.head? | fail "no command"
   let path := (← IO.getEnv "PATH").getD ""
-  let env := [("PATH", some (t.d ++ "/bin:" ++ path)), ("XDG_STATE_HOME", some (t.d ++ "/.state"))] ++ env
+  let env := [("PATH", some (t.d ++ "/bin:" ++ path)), ("XDG_STATE_HOME", some (t.d ++ "/.state")),
+    ("XDG_CONFIG_HOME", some (t.d ++ "/.config"))] ++ env
   let child ← IO.Process.spawn { cmd := cmd, args := argv.tail.toArray, env := env.toArray, cwd := (cwd.map System.FilePath.mk), stdin := .null, stdout := .piped, stderr := .piped }
   let errT ← IO.asTask child.stderr.readToEnd
   let out ← child.stdout.readToEnd
@@ -60,10 +62,7 @@ def new : IO T := do
   if r.exitCode ≠ 0 then fail s!"mktemp: {r.stderr}"
   let d := (← IO.FS.realPath (strip r.stdout)).toString
   mkdir (d ++ "/.state")
-  -- no hc: the machines are `here` alone
   mkdir (d ++ "/bin")
-  put (d ++ "/bin/hc") "#!/bin/sh\necho '{}'\n"
-  discard <| IO.Process.output { cmd := "chmod", args := #["+x", d ++ "/bin/hc"] }
   return { d }
 
 /-- Removes the dir when the test passed. -/
