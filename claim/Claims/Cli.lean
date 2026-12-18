@@ -5,6 +5,7 @@ import Claims.Acquire
 import Claims.Wrap
 import Claims.Jobs
 import Claims.Drain
+import Claims.Skill
 
 /-! `claim`'s commands: the show, `cap`, `reserve`, `off` and `on` over the machines' ledgers, `run`, and `op`, the ledger
 ops `claim` runs on other machines. -/
@@ -20,6 +21,8 @@ def help : String := "claim: sized claims on a machine's cores and memory (ledge
   claim cap <machine|here> [--cores N|all] [--mem G|all]   the most that claims may take (all: no cap)
   claim reserve <machine|here> <cores> [--mem G]   the part of the machine kept for you, now: claims wait for the rest;
                                                    states the whole reservation, so `reserve here 0` lifts it
+  claim --skill                                    prints a manual for agents: when to run a command under claim, how, and what
+                                                   the exit codes mean (claim installs it nowhere)
   claim help [NAME]                                this help; of a plugin, its own (claim-NAME --help)
   claim <name> …                                   when <name> is no command here, nor here or a configured machine: runs the
                                                    first executable claim-<name> on PATH ([a-z0-9-]+), its output, input and
@@ -763,6 +766,7 @@ def cli (h : Host IO) (args : List String) : IO UInt32 := do
     | "supervise" :: rest => (superviseCmd h rest).run
     | "drain" :: rest => (drainCmd h rest).run
     | ["--version"] => (versionCmd h []).run
+    | ["--skill"] => do h.out Skill.text; pure (.ok 0)
     | "version" :: rest => (versionCmd h rest).run
     | "renew" :: rest => (claimOp h "renew" rest).run
     | "drop" :: rest => (claimOp h "drop" rest).run

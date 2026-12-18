@@ -1,0 +1,87 @@
+/-! The manual `claim --skill` prints for agents. It names only commands and flags that `claim -h` lists (a test checks). -/
+
+namespace Claims.Skill
+
+/-- The manual: when to run a command under claim, how, and what its exit codes mean. -/
+def text : String := "claim: share a machine's cores and memory fairly
+
+It keeps a ledger of the cores and memory that commands have claimed on each machine. A command run under claim
+waits until its claim fits, so heavy commands take turns instead of oversubscribing the machine.
+
+WHEN TO USE IT
+  Run any command that keeps several cores busy for more than a few seconds under claim: builds, test suites,
+  benchmarks, linkers, bulk conversions. Do not run such work outside claim, and do not start it in the background
+  behind claim's back. Light commands (listing files, git status, a one-core script that ends in seconds) need none.
+
+RUN A COMMAND
+  claim run --cores 4 --mem 8 -- make -j{cores}
+
+  The command starts when 4 cores and 8 GiB are free, runs at the lowest priority, and the claim ends with it.
+  Its stdout, stderr and exit code are the command's own. In the command's words, {cores} is the granted core count,
+  {mem} the granted memory in whole MiB and {claim} the claim's id, so the command uses what it claimed:
+    claim run --cores 8 --mem 16 -- ninja -j{cores}
+    claim run --cores 4 --mem 8 -- cargo build -j {cores}
+    claim run --cores 2 --mem 6 -- java -Xmx{mem}m -jar tool.jar
+  Write {{ and }} for a literal brace. Without --cores and --mem the settings' defaults apply (2 cores, 2G).
+  --mem takes a number of GiB, or a size such as 512M. --who NAME labels the claim for others to read in the show.
+
+SIZING
+  Ask for the cores the command can really use (its -j or thread count) and for the memory it peaks at, with a
+  little room. Asking for less than it uses slows everyone; asking for more makes you and others wait longer.
+  Memory over the claim is stopped where the machine enforces it (the show says whether it does), with a message:
+  ask for more with --mem and run it again.
+  --cores all claims the whole machine alone, for timing runs; use it only when others must not disturb the numbers.
+  --est SECONDS says how long the command takes: a short job may then start ahead of older waiters it cannot delay.
+  While it waits, run says on stderr what it waits for. A default size over the machine's cap is lowered to it.
+
+NESTED RUNS
+  A command that run started may itself call run. The inner run joins the outer claim at once, with the outer size
+  in {cores} and {mem}: it neither waits nor claims twice. Wrap the outermost heavy command; wrapping its inner
+  steps as well does no harm.
+
+SEVERAL STEPS UNDER ONE CLAIM
+  claim take --cores 8 --mem 16 --ttl 30m --json
+  claim run --claim ID --keep -- make -j{cores}
+  claim run --claim ID -- ./run-tests
+  take waits for room, then holds the claim for --ttl (15m by default) with no process. It prints the machine and
+  the id (ID above), or with --json {v,machine,id,cores,mem_kb,expires}. run --claim uses that claim's size; with
+  --keep it times the claim anew at the end, without it the claim ends there.
+  claim renew ID --ttl 30m
+  claim drop ID
+  renew extends a claim from now, drop ends it: drop a claim you are done with.
+  take --no-wait tries once and prints the state (waiting, never or off), or the grant, and keeps a place in line.
+
+OTHER MACHINES
+  claim run --on any --detach --cores 8 --mem 16 -- make -j{cores}
+  claim wait JOB@M
+  claim log -f JOB@M
+  --on NAME runs on one configured machine, --on any on here or the one with the most idle cores that has room.
+  --dir DIR is the working directory there (it must exist; no files are copied). Without --detach the output and
+  exit code come back here as for a local run, and the job goes on if this connection ends. With --detach run prints
+  the job's id at once (JOB@M, or JOB for here; --json gives {v,machine,claim,job}). wait waits for the job and
+  exits with its code, and can be asked again; log prints its output, -f follows it to the end.
+
+LOOKING
+  claim show --json
+  claim version --json
+  claim -h
+  show gives each machine's cores, memory, claims (who, size, age, command) and the places waiting in line, and
+  whether the machine is off or draining; use it to see what a wait is for. -h lists every command and flag.
+
+EXIT CODES
+  0   it worked.            1   an error (a message on stderr).         2   the command line is wrong.
+  run and wait exit with the job's own code, except:
+  75  the machine was drained for its owner and the job was stopped. Do not retry there at once: use
+      --on any, another machine, or wait and ask again later.
+  255 the job never ran, or was lost: nothing can fit (more than the machine's cap), the machine is off or does not
+      answer, or (wait) the job's supervisor and processes are gone without an exit code. Read stderr; wait --json
+      says exited, drained or lost. Lower --cores or --mem, or pick another machine, before trying again.
+  127 the command was not found.
+
+ETIQUETTE
+  Do not hold claims idle: end a claim when the work is done, keep --ttl short and renew it only while in use.
+  Do not claim more than the command uses, and do not claim the whole machine without need.
+  Do not run heavy work outside claim, and do not drop another person's claim.
+  If a wait is long, say so and carry on with something light; do not start the same work another way."
+
+end Claims.Skill
