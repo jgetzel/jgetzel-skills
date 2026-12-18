@@ -74,34 +74,45 @@ def darwin (ncpu memsize ps vm : String) : Except String Sample := do
   if n < 1 then throw "hw.ncpu is not positive"
   return { ncpu := n, busy, total_kb := ms / 1024, avail_kb }
 
-/-- A process's start time from its /proc/<pid>/stat (field 22, counted after the command name, which may hold spaces and
-parentheses); none for a zombie, which has ended. -/
+/-- A column of the process table: a process's start time, its parent, its process group. -/
+inductive Field
+  | start
+  | ppid
+  | pgid
+
+/-- The `ps -o` keyword of a column. -/
+def Field.ps : Field → String
+  | .start => "lstart"
+  | .ppid => "ppid"
+  | .pgid => "pgid"
+
+/-- Field `i` of a /proc/<pid>/stat, counted from the state after the command name, which may hold spaces and parentheses. -/
+def statField (stat : String) (i : Nat) : Option String :=
+  (words ((stat.splitOn ")").getLast?.getD ""))[i]?
+
+/-- A process's start time from its /proc/<pid>/stat (field 22); none for a zombie, which has ended. -/
 def statStart (stat : String) : Option String :=
-  let w := words ((stat.splitOn ")").getLast?.getD "")
-  if w.head? == some "Z" then none else (w.drop 19).head?
+  if statField stat 0 == some "Z" then none else statField stat 19
 
-/-- A process's parent from its /proc/<pid>/stat (field 4, counted after the command name). -/
-def statPpid (stat : String) : Option Nat :=
-  (words ((stat.splitOn ")").getLast?.getD "")).getD 1 "" |>.toNat?
-
-/-- A process's group from its /proc/<pid>/stat (field 5, counted after the command name). -/
-def statPgrp (stat : String) : Option Nat :=
-  (words ((stat.splitOn ")").getLast?.getD "")).getD 2 "" |>.toNat?
-
-/-- `ps -o pid=,ppid=`'s lines as pid and parent (and `ps -o pid=,pgid=`'s as pid and process group). -/
-def psParents (out : String) : List (Nat × Nat) :=
-  (splitlines out).filterMap fun l => match words l with
-    | [p, q] => do pure (← p.toNat?, ← q.toNat?)
-    | _ => none
+/-- A column from a process's /proc/<pid>/stat: its start time (none for a zombie), its parent (field 4), its group (field 5). -/
+def Field.ofStat : Field → String → Option String
+  | .start, s => statStart s
+  | .ppid, s => statField s 1
+  | .pgid, s => statField s 2
 
 /-- The ancestors of `pid` by `parent`, nearest first, up to init; at most `fuel` of them. -/
-def ancestry (parent : Nat → Option Nat) (pid : Nat) : Nat → List Nat
-  | 0 => []
-  | fuel + 1 => match parent pid with
-    | some q => if q ≤ 1 || q == pid then [] else q :: ancestry parent q fuel
-    | none => []
+def ancestryM {m : Type → Type} [Monad m] (parent : Nat → m (Option Nat)) (pid : Nat) : Nat → m (List Nat)
+  | 0 => pure []
+  | fuel + 1 => do
+    match ← parent pid with
+    | some q => if q ≤ 1 || q == pid then pure [] else return q :: (← ancestryM parent q fuel)
+    | none => pure []
 
-/-- `ps -o pid=,lstart=`'s lines as pid and start time, the time's words joined by `_`. -/
+/-- The ancestors of `pid` by a pure `parent`, as `ancestryM`. -/
+def ancestry (parent : Nat → Option Nat) (pid fuel : Nat) : List Nat :=
+  Id.run (ancestryM (pure ∘ parent) pid fuel)
+
+/-- `ps -o pid= -o <column>=`'s lines as pid and column, a column's words (a start time's) joined by `_`. -/
 def psStarts (out : String) : List (Nat × String) :=
   (splitlines out).filterMap fun l => match words l with
     | p :: rest@(_ :: _) => p.toNat?.map (·, "_".intercalate rest)

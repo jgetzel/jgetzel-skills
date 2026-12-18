@@ -6,10 +6,8 @@ import ClaimTests.Cli
 namespace Claims.Tests.Job
 open Claims Claims.Tests Claims.Tests.Cli
 
-#guard Sample.statPpid "12 (a b) c) S 34 12 12 0" == some 34
 #guard Sample.ancestry (fun p => [(9, 7), (7, 3), (3, 1)].lookup p) 9 64 == [7, 3]
 #guard Sample.ancestry (fun p => [(9, 9)].lookup p) 9 64 == []
-#guard Sample.psParents "  9  7\n 7 3\nx\n" == [(9, 7), (7, 3)]
 
 /-- Whether a process runs. -/
 def alive (pid : Nat) : IO Bool := return (← IO.Process.output { cmd := "kill", args := #["-0", toString pid] }).exitCode == 0
