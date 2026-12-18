@@ -17,6 +17,7 @@ import Claims.Request
 import Claims.RemoteJob
 import Claims.Run
 import Claims.Take
+import Claims.ConfigCmd
 import Claims.Help
 import Claims.Cli
 import Claims.Config

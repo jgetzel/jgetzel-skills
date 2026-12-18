@@ -290,6 +290,32 @@ def test_claim_a_far_error_is_said_once (t : T) : IO Unit := do
   let r ← claim w ["op", "laptop", "ls"]
   eq r.code 1; eq r.stderr ""; eq (replyIn ["ls"] r.stdout) (some { code := 1, err := s!"laptop: {why}" })
 
+/-- `claim config` prints the settings as claim resolves them and changes nothing: the defaults without a file, else the
+file's, each machine with its host, transport and remote, in the settings' order. -/
+def test_claim_config_prints_the_resolved_settings (t : T) : IO Unit := do
+  let w ← World.new t
+  let file := t.d ++ "/.config/claim/config.toml"
+  let dflt := s!"\"poll_ms\":{Config.defaultPollMs},\"steady_s\":{Config.defaultSteadyS},"
+  let r ← claim w ["config", "--json"]
+  eq r.code 0
+  eq r.stdout ("{\"v\":2,\"file\":" ++ file.quote ++ s!",\"exists\":false,\"cores\":{Config.defaultCores}," ++
+    s!"\"mem_kb\":{Config.defaultMemKib}," ++ dflt ++ "\"nice\":true,\"limit\":true,\"machines\":[]}\n")
+  configure t ("machines = [\"laptop\", \"desk\"]\ncores = 4\nmem = \"3G\"\nlimit = false\ntransport = \"ssh -p 2222 {host}\"\n" ++
+    "[machine.desk]\nhost = \"desk.lan\"\nremote = \"/opt/claim\"\n")
+  eq (← claim w ["config", "--json"]).stdout ("{\"v\":2,\"file\":" ++ file.quote ++ ",\"exists\":true,\"cores\":4,\"mem_kb\":3145728," ++
+    dflt ++ "\"nice\":true,\"limit\":false,\"machines\":[" ++
+    "{\"name\":\"laptop\",\"host\":\"laptop\",\"transport\":\"ssh -p 2222 {host}\",\"remote\":" ++ Config.defaultRemote.quote ++ "}," ++
+    "{\"name\":\"desk\",\"host\":\"desk.lan\",\"transport\":\"ssh -p 2222 {host}\",\"remote\":\"/opt/claim\"}]}\n")
+  eq (splitlines (← claim w ["config"]).stdout) [s!"settings: {file}",
+    s!"  cores 4, mem 3.0G, poll {Config.defaultPollMs}ms, steady {Config.defaultSteadyS}s, nice on, limit off",
+    "laptop: host laptop, transport ssh -p 2222 {host}, remote " ++ Config.defaultRemote,
+    "desk: host desk.lan, transport ssh -p 2222 {host}, remote /opt/claim"]
+  put (t.d ++ "/other.toml") "cores = 6\n"
+  has (← claim w ["config", "--json", "--config", t.d ++ "/other.toml"]).stdout ",\"exists\":true,\"cores\":6,"
+  eq (← claim w ["config", "--config", t.d ++ "/missing.toml"]).code 1
+  eq (← claim w ["config", "here"]).code 2
+  eq (← exists_ (w.dir ++ "/ledger")) false
+
 /-- A machine the settings do not name is an error naming the settings file, before anything is asked. -/
 def test_claim_an_unknown_machine (t : T) : IO Unit := do
   let w ← World.new t

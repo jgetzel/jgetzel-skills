@@ -2,6 +2,7 @@ import Claims.Show
 import Claims.Run
 import Claims.Take
 import Claims.Drain
+import Claims.ConfigCmd
 
 /-! claim's commands as one table, and what is built from it: each command's words read once (its flags and the global
 ones), its usage, the help, `claim help`, and the names a plugin cannot take; `claim version`; and `claim <name>` for a name
@@ -76,6 +77,11 @@ def table : List Command := [
     rows := [
       { usage := ["claim version [--json]"],
         summary := ["claim's version and its wire version (--version: the same)"] }] },
+  { name := "config", flags := { bare := ["--json"] }, run := some configCmd,
+    rows := [
+      { usage := ["claim config [--json]"],
+        summary := ["the settings as claim reads them, read only: the size, poll, steady, nice and",
+                    "limit, and each machine's host, transport and remote"] }] },
   { name := "drain", flags := { valued := ["--deadline", "--grace", "--poll", "--as"], bare := ["--json"] }, run := some drainCmd,
     rows := [
       { usage := ["claim drain <machine|here> [--deadline D] [--grace D] [--poll D] [--json]"],

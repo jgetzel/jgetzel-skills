@@ -109,6 +109,22 @@ def realNow : IO Int := (System.host "/nonexistent" none).now
 def cRow (w : World) (id : String) : IO String :=
   return ((← rows w "c").find? (·.startsWith s!"c {id} ")).getD ""
 
+/-- A claim given with `--claim` ends when `claim run` ends, whether the job started or not: a command that is not there is
+127 and a directory that is not there 1, and the claim is gone; `--keep` times it for its ttl instead. -/
+def test_run_claim_ends_when_the_job_does_not_start (t : T) : IO Unit := do
+  let w ← World.new t
+  discard <| claim w ["take", "--id", "c3"]
+  let r ← claim w ["run", "--claim", "c3", "--", "no-such-command-claim"]
+  eq r.code 127; has r.stderr "no-such-command-claim: command not found"
+  eq (← cRow w "c3") ""
+  discard <| claim w ["take", "--id", "c4"]
+  eq (← claim w ["run", "--claim", "c4", "--keep", "--ttl", "120s", "--", "no-such-command-claim"]).code 127
+  has (← cRow w "c4") "c c4 2 2097152 t1000120 "
+  discard <| claim w ["take", "--id", "c5"]
+  let r ← claim w ["run", "--claim", "c5", "--dir", "/nonexistent-claim-dir", "--", "true"]
+  eq r.code 1; has r.stderr "/nonexistent-claim-dir: no such directory here"
+  eq (← cRow w "c5") ""
+
 /-- A claim taken lives for its time from its grant, held by no process, and lapses then. -/
 def test_take_lives_for_its_ttl (t : T) : IO Unit := do
   let w ← World.new t
@@ -275,7 +291,7 @@ def test_remote_job_outlives_its_caller (t : T) : IO Unit := do
   eq (← claim w ["wait", id ++ "@laptop"]).code 7
 
 /-- A claim on another machine given with `--keep --ttl` stays there timed anew; one that is gone there never runs the job,
-255; a command missing there is 127. -/
+255; a command missing there is 127, and ends the claim there unless `--keep`. -/
 def test_remote_claim_kept_or_gone (t : T) : IO Unit := do
   let w ← World.new t
   farConfig t ["laptop"]
@@ -288,6 +304,33 @@ def test_remote_claim_kept_or_gone (t : T) : IO Unit := do
   eq r.code 255; has r.stderr "no claim gone here"
   let r ← claim w ["run", "--claim", "k1@laptop", "--", "no-such-command-claim"]
   eq r.code 127; has r.stderr "command not found"
+  hasnt (← ledgerAt [t.d, "far", "laptop", "claim", "ledger"]) "\nc k1 "
+  seedFar t "laptop" "k2"
+  eq (← claim w ["run", "--claim", "k2@laptop", "--keep", "--", "no-such-command-claim"]).code 127
+  has (← ledgerAt [t.d, "far", "laptop", "claim", "ledger"]) "\nc k2 "
+
+/-- A far side that refuses before it holds the claim (here: its settings do not read) never runs the job, and the claim
+still ends there, from here, unless `--keep` or a running process there holds it. -/
+def test_remote_claim_ends_when_the_far_side_never_holds_it (t : T) : IO Unit := do
+  let w ← World.new t
+  farConfig t ["laptop"]
+  let far := [t.d, "far", "laptop", "claim", "ledger"]
+  seedFar t "laptop" "n1"
+  put s!"{t.d}/far/laptop/claim/config.toml" "cores = \"many\"\n"
+  let r ← claim w ["run", "--claim", "n1@laptop", "--", "true"]
+  eq r.code 1; has r.stderr "laptop: the job did not start"
+  hasnt (← ledgerAt far) "\nc n1 "
+  seedFar t "laptop" "n2"
+  eq (← claim w ["run", "--claim", "n2@laptop", "--keep", "--", "true"]).code 1
+  has (← ledgerAt far) "\nc n2 "
+  let me := (← IO.Process.getPID).toNat
+  let st := ((← System.procs [me]).bind (·.lookup me)).getD ""
+  let n ← realNow
+  put (System.FilePath.mk t.d / "far" / "laptop" / "claim" / "ledger").toString
+    ({ claims := [{ id := "n3", cores := 1, mem_kb := 1048576, start := n, expires := some (n + 900), holders := [⟨me, st⟩],
+                    who := "test", cmd := "cmd" }] } : Ledger).print
+  eq (← claim w ["run", "--claim", "n3@laptop", "--", "true"]).code 1
+  has (← ledgerAt far) "\nc n3 "
 
 /-- A job whose supervisor is killed while the job runs is not lost: wait goes on until the job's process group is gone,
 then says it was lost, 255, and it stays lost. -/
@@ -353,10 +396,13 @@ def test_remote_a_missing_directory_is_refused (t : T) : IO Unit := do
   seedFar t "laptop" "f4"
   let r ← claim w ["run", "--claim", "f4@laptop", "--dir", "/", "--", "pwd"]
   eq r.code 0; eq r.stdout "/\n"
-  -- a claim given with --claim is the caller's: a job that does not start leaves it
+  -- a claim given with --claim ends with the run, whether the job started or not; --keep keeps it
   seedFar t "laptop" "f5"
   eq (← claim w ["run", "--claim", "f5@laptop", "--dir", "/nonexistent-claim-dir", "--", "true"]).code 1
-  has (← ledgerAt [t.d, "far", "laptop", "claim", "ledger"]) "\nc f5 "
+  hasnt (← ledgerAt [t.d, "far", "laptop", "claim", "ledger"]) "\nc f5 "
+  seedFar t "laptop" "f6"
+  eq (← claim w ["run", "--claim", "f6@laptop", "--keep", "--dir", "/nonexistent-claim-dir", "--", "true"]).code 1
+  has (← ledgerAt [t.d, "far", "laptop", "claim", "ledger"]) "\nc f6 "
   let r ← claim w ["run", "--dir", "/nonexistent-claim-dir", "--", "true"]
   eq r.code 1; has r.stderr "name the job's directory with --dir"
 
