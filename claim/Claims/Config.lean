@@ -183,7 +183,6 @@ def setTop (ctx : Ctx) (rest : List Char) (f : Parsed) (k : String) (v : Value) 
     let a ← asArr ctx rest k v
     if a.any (·.isEmpty) then ctx.fail rest "machines: a machine name is empty"
     else if a.contains "here" then ctx.fail rest "machines: here names this machine"
-    else if a.contains "v" then ctx.fail rest "machines: v is the version in claim's JSON"
     else pure { f with machines := some a }
   | "transport" => do dup f.transport.isSome; pure { f with transport := some (← asStr ctx rest k v) }
   | "remote" => do dup f.remote.isSome; pure { f with remote := some (← asStr ctx rest k v) }
@@ -228,7 +227,6 @@ def parseHeader (ctx : Ctx) (start : List Char) (cs : List Char) : Except String
         if n.isEmpty then bad else .ok (String.ofList n, r.drop n.length)
     if name.isEmpty then ctx.fail start "a machine name is empty" else
     if name == "here" then ctx.fail start "[machine.here]: here names this machine" else
-    if name == "v" then ctx.fail start "[machine.v]: v is the version in claim's JSON" else
     match skipWs r with
     | ']' :: r => do pure (name, ← expectEol ctx r)
     | _ => bad

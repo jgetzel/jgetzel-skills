@@ -131,11 +131,6 @@ def Enforcement.ofWord? : String → Option Enforcement
   | "no-scope" => some .noScope
   | _ => none
 
-/-- Whether claimed memory is a hard limit. -/
-def Enforcement.on : Enforcement → Bool
-  | .scope => true
-  | _ => false
-
 /-- One machine's `ls`: its reading, its cleaned ledger, and whether claimed memory is enforced there (none from a machine
 that does not say). -/
 structure Ls where

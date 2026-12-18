@@ -72,10 +72,10 @@ q t2 890 all 0 bench
 #guard ((lsOf "8 4.00 16777216 16777216 8 16777216 0 0 0\nq b 5 all 0 @5 b\n").map (render "here" · 605 |>.getLast!)) ==
   some "  waiting: b whole machine 10m, held: 4.0 cores unclaimed use"
 #guard ((lsOf "8 4.00 16777216 16777216 8 16777216 0 0 0\nq b 5 all 0 @5 b\n").map (·.ledger.tickets.map (·.since))) == some [some 5]
-#guard ((lsOf lsSample).map (·.json 1000 |>.compress |>.splitOn "\"limit_cores\":20" |>.length)) == some 2
-#guard ((lsOf lsSample).map (·.json 1000 |>.compress |>.splitOn "\"est_s\":600" |>.length)) == some 2
-#guard ((lsOf lsSample).map (·.json 1000 |>.compress |>.splitOn "\"est_s\":null" |>.length)) == some 2
-#guard ((lsOf lsSample).map (·.json 1000 |>.compress |>.splitOn "\"exclusive\":true,\"first\":890,\"held\":true,\"id\":\"t2\"" |>.length)) == some 2
+#guard ((lsOf lsSample).map (·.json "here" 1000 |>.compress |>.splitOn "\"limit_cores\":20" |>.length)) == some 2
+#guard ((lsOf lsSample).map (·.json "here" 1000 |>.compress |>.splitOn "\"est_s\":600" |>.length)) == some 2
+#guard ((lsOf lsSample).map (·.json "here" 1000 |>.compress |>.splitOn "\"est_s\":null" |>.length)) == some 2
+#guard ((lsOf lsSample).map (·.json "here" 1000 |>.compress |>.splitOn "\"exclusive\":true,\"first\":890,\"held\":true,\"id\":\"t2\"" |>.length)) == some 2
 
 open Claims.Admit in
 /-- An idle 8-core, 16-unit machine at t = 1000 with no cap, no reservation and an empty ledger. -/

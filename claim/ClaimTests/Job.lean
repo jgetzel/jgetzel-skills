@@ -122,7 +122,7 @@ def test_take_lives_for_its_ttl (t : T) : IO Unit := do
   w.now.set 1000061
   eq (← cRow w id) ""
   let j ← claim w ["take", "--json", "--id", "j1"]
-  eq j.stdout "{\"v\":1,\"machine\":\"here\",\"id\":\"j1\",\"cores\":2,\"mem_kb\":2097152,\"expires\":1000961}\n"
+  eq j.stdout "{\"v\":2,\"machine\":\"here\",\"id\":\"j1\",\"cores\":2,\"mem_kb\":2097152,\"expires\":1000961}\n"
   eq (← claim w ["take", "--cores", "9"]).code 255
   eq (← claim w ["take", "--ttl", "0s"]).code 2
   eq (← claim w ["take", "--id", "../x"]).code 2
@@ -173,11 +173,11 @@ def test_take_no_wait_states (t : T) : IO Unit := do
   let w ← World.new t
   let r ← claim w ["take", "--no-wait", "--json", "--id", "g1"]
   eq r.code 0
-  eq r.stdout "{\"v\":1,\"state\":\"granted\",\"machine\":\"here\",\"id\":\"g1\",\"cores\":2,\"mem_kb\":2097152,\"expires\":1000900}\n"
+  eq r.stdout "{\"v\":2,\"state\":\"granted\",\"machine\":\"here\",\"id\":\"g1\",\"cores\":2,\"mem_kb\":2097152,\"expires\":1000900}\n"
   discard <| claim w ["drop", "g1"]
   has (← op w ["try", "hog", "8", "1024", "-", "t", "60", "w", "cmd"]).out "ok 8"
   let r ← claim w ["take", "--no-wait", "--json", "--id", "w1"]
-  eq r.code 0; eq r.stdout "{\"v\":1,\"state\":\"waiting\",\"id\":\"w1\"}\n"
+  eq r.code 0; eq r.stdout "{\"v\":2,\"state\":\"waiting\",\"id\":\"w1\"}\n"
   let q ← rows w "q"
   eq (q.map fun l => (words l).take 3) [["q", "w1", "1000000"]]
   w.now.set 1000010
@@ -187,7 +187,7 @@ def test_take_no_wait_states (t : T) : IO Unit := do
   eq (← claim w ["take", "--no-wait", "--id", "w1"]).stdout "here w1\n"
   eq (← rows w "q") []
   let r ← claim w ["take", "--no-wait", "--cores", "9", "--json", "--id", "n1"]
-  eq r.code 255; eq r.stdout "{\"v\":1,\"state\":\"never\",\"id\":\"n1\"}\n"
+  eq r.code 255; eq r.stdout "{\"v\":2,\"state\":\"never\",\"id\":\"n1\"}\n"
   discard <| claim w ["off", "here"]
   let r ← claim w ["take", "--no-wait", "--id", "o1"]
   eq r.code 255; eq r.stdout "off o1\n"
@@ -271,7 +271,7 @@ def test_remote_job_outlives_its_caller (t : T) : IO Unit := do
   discard <| p.wait
   put (t.d ++ "/go") ""
   let r ← claim w ["wait", "--json", id ++ "@laptop"]
-  eq r.code 7; eq r.stdout "{\"v\":1,\"state\":\"exited\",\"rc\":7}\n"
+  eq r.code 7; eq r.stdout "{\"v\":2,\"state\":\"exited\",\"rc\":7}\n"
   eq (← claim w ["wait", id ++ "@laptop"]).code 7
 
 /-- A claim on another machine given with `--keep --ttl` stays there timed anew; one that is gone there never runs the job,
@@ -310,7 +310,7 @@ def test_remote_a_killed_supervisor_is_lost (t : T) : IO Unit := do
     eq (← Jobs.state procs (t.d ++ "/.state/claim") jid) .running
     put (t.d ++ "/go") ""
     eq (← p.wait) 255
-    has (← readF [t.d, "out"]) "{\"v\":1,\"state\":\"lost\",\"rc\":null}\n"
+    has (← readF [t.d, "out"]) "{\"v\":2,\"state\":\"lost\",\"rc\":null}\n"
     has (← readF [t.d, "out"]) s!"claim: job {jid} was lost"
     eq (← Jobs.state procs (t.d ++ "/.state/claim") jid) .lost
   finally
@@ -376,10 +376,10 @@ def test_detach_then_log_then_wait (t : T) : IO Unit := do
   eq l.stdout s!"hi 1\nsid{sp}\n"
   eq (← claim w ["log", id, "--from", "3"]).stdout s!"1\nsid{sp}\n"
   let r ← claim w ["wait", "--json", id]
-  eq r.code 4; eq r.stdout "{\"v\":1,\"state\":\"exited\",\"rc\":4}\n"
+  eq r.code 4; eq r.stdout "{\"v\":2,\"state\":\"exited\",\"rc\":4}\n"
   eq (← exists_ (w.dir ++ "/jobs/" ++ id)) true
   eq (← claim w ["wait", id]).code 4
-  eq (← claim w ["wait", "--json", id]).stdout "{\"v\":1,\"state\":\"exited\",\"rc\":4}\n"
+  eq (← claim w ["wait", "--json", id]).stdout "{\"v\":2,\"state\":\"exited\",\"rc\":4}\n"
   eq (← claim w ["log", id, "--from", "3"]).stdout s!"1\nsid{sp}\n"
   eq (← claim w ["wait", "nojob"]).code 1
   eq (← claim w ["log", "nojob"]).code 1

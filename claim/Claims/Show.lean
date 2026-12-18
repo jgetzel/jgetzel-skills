@@ -19,8 +19,9 @@ def Enforcement.line (e : Enforcement) (where_ : String) : String :=
   | .scope => s!"  claimed memory is enforced {where_} (a systemd scope per job)"
   | .noScope => s!"  claimed memory is not enforced {where_} (no systemd user scope): a reservation only"
 
-/-- The show of `names` (empty: here and every configured machine), every machine asked at once; each says whether
-claimed memory is enforced on it. -/
+/-- The show of `names` (empty: here and every configured machine, in the settings' order), every machine asked at once;
+each says whether claimed memory is enforced on it. As JSON, `{v, machines}`: each machine `Ls.json` when it answered, else
+its name, its state (unreachable, or refused when it answered with an error) and why. -/
 def showNames (h : Host IO) (f : File) (names : List String) (json : Bool) : ExceptT UInt32 IO Unit := do
   let s := Config.resolve f.parsed {} none
   let names := if names.isEmpty then "here" :: s.machines else names.eraseDups
@@ -31,18 +32,18 @@ def showNames (h : Host IO) (f : File) (names : List String) (json : Bool) : Exc
     pure (n, c, t)
   let now ← h.now
   let mut out := []
-  let mut js := []
+  let mut js : Array Json := #[]
+  let failed (n state why : String) : Json := Json.mkObj [("name", .str n), ("state", .str state), ("why", .str why)]
   for (n, c, t) in tasks do
     match ← IO.wait t with
     | .ok (.ok l) =>
       out := out ++ render n l now ++ (l.enforced.map (·.line (if c.isNone then "here" else "there"))).toList
-      let j := l.json now
-      js := js ++ [(n, j)]
+      js := js.push (l.json n now)
     | .ok (.error e) =>
       out := out ++ [s!"{n}: {e}"]
-      js := js ++ [(n, Json.mkObj [("state", .str (if e.startsWith "unreachable" then "unreachable" else "refused")), ("why", .str e)])]
-    | .error e => out := out ++ [s!"{n}: unreachable ({e})"]; js := js ++ [(n, Json.mkObj [("state", .str "unreachable")])]
-  if json then h.out (Json.doc js).compress else for l in out do h.out l
+      js := js.push (failed n (if e.startsWith "unreachable" then "unreachable" else "refused") e)
+    | .error e => out := out ++ [s!"{n}: unreachable ({e})"]; js := js.push (failed n "unreachable" s!"unreachable ({e})")
+  if json then h.out (Json.doc [("machines", .arr js)]).compress else for l in out do h.out l
 
 /-- An op on a machine that must succeed: nothing, or its error, once. -/
 def must (h : Host IO) (via : Via) (n : String) (c : Option String) (args : List String) : ExceptT UInt32 IO Unit := do

@@ -21,6 +21,12 @@ def Ls.resMem (l : Ls) : Int := min l.ledger.res.2 l.sample.total_kb
 /-- The busy cores. -/
 def Ls.busy (l : Ls) : Float := Float.ofInt l.sample.busy / 100
 
+/-- The cores the live claims hold. -/
+def Ls.claimedCores (l : Ls) : Int := (l.ledger.claims.map (·.cores)).sum
+
+/-- The memory (KiB) the live claims hold. -/
+def Ls.claimedMem (l : Ls) : Int := (l.ledger.claims.map (·.mem_kb)).sum
+
 /-- A claim's holders in one word: `p<pid@start>` each, and `t<expires>`. -/
 def Ledger.Claim.holderWord (c : Claim) : String :=
   let ws := c.holders.map (fun x => s!"p{x.pid}@{x.start}") ++ c.expires.toList.map (s!"t{·}")
@@ -113,8 +119,8 @@ def Ls.drainWord (l : Ls) (now : Int) : Option String :=
 /-- The lines that show a machine. -/
 def render (name : String) (l : Ls) (now : Int) : List String :=
   let claims := l.ledger.claims
-  let cc := (claims.map (·.cores)).sum
-  let cm := (claims.map (·.mem_kb)).sum
+  let cc := l.claimedCores
+  let cm := l.claimedMem
   let m := l.model now
   let off := l.ledger.off
   let resC := if l.resCores > 0 then s!"{l.resCores} reserved, " else ""
@@ -128,19 +134,20 @@ def render (name : String) (l : Ls) (now : Int) : List String :=
     s!"  waiting: {q.who} {q.what} {span (now - q.first)}" ++
       (match l.whyHeld now q with | [] => "" | w => ", " ++ ", ".intercalate w)
 
-/-- A machine's `ls` as JSON, keys in alphabetical order; `now` is for `held`. -/
-def Ls.json (l : Ls) (now : Int) : Json :=
+/-- A machine that answered as `show --json` gives it: its name, the state `up`, then its figures in alphabetical order
+(`enforcement` null from a machine that does not say); `now` is for `held`. -/
+def Ls.json (l : Ls) (name : String) (now : Int) : Json :=
   let m := l.model now
   let claims := l.ledger.claims
-  Json.mkObj [("avail_kb", .int l.sample.avail_kb), ("busy", .float l.busy), ("cap_cores", .int l.capCores),
-    ("cap_mem_kb", .int l.capMem),
+  Json.mkObj [("name", .str name), ("state", .str "up"), ("avail_kb", .int l.sample.avail_kb), ("busy", .float l.busy),
+    ("cap_cores", .int l.capCores), ("cap_mem_kb", .int l.capMem), ("claimed_cores", .int l.claimedCores),
+    ("claimed_mem_kb", .int l.claimedMem),
     ("claims", .arr (claims.toArray.map fun c => Json.mkObj [("cmd", .str c.cmd), ("cores", .int c.cores),
       ("est_s", .intOrNull c.est), ("holder", .str c.holderWord), ("id", .str c.id), ("mem_kb", .int c.mem_kb),
       ("start", .int c.start), ("who", .str c.who)])),
     ("drain_deadline", .intOrNull l.ledger.drain), ("draining", .bool (l.ledger.drain.isSome && !claims.isEmpty)),
-    ("limit_cores", .int (Admit.limC m)), ("limit_mem_kb", .int (Admit.limM m)),
-    ("mem_enforced", match l.enforced with | some e => .bool e.on | none => .null), ("ncpu", .int l.sample.ncpu),
-    ("off", .bool l.ledger.off),
+    ("enforcement", l.enforced.elim .null (.str ·.word)), ("limit_cores", .int (Admit.limC m)),
+    ("limit_mem_kb", .int (Admit.limM m)), ("ncpu", .int l.sample.ncpu), ("off", .bool l.ledger.off),
     ("queue", .arr (l.ledger.tickets.toArray.map fun q => Json.mkObj [("cores", .int (q.cores.getD l.sample.ncpu)),
       ("exclusive", .bool q.cores.isNone), ("first", .int q.first), ("held", .bool !(l.whyHeld now q).isEmpty),
       ("id", .str q.id), ("mem_kb", .int q.mem_kb), ("since", .intOrNull q.since), ("who", .str q.who)])),

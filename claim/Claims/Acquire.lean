@@ -60,9 +60,6 @@ def idleCores (l : Ls) : Float :=
   let x := Float.ofInt l.sample.ncpu - used
   if x < 0 then 0 else x
 
-/-- The memory (KiB) the live claims hold. -/
-def Ls.claimedMem (l : Ls) : Int := (l.ledger.claims.map (·.mem_kb)).sum
-
 /-- A sized request of `mem` KiB is short of memory by unclaimed use: more than is available plus what every live claim
 holds, so no claim ending lets it in. -/
 def Ls.memShort (l : Ls) (mem : Int) : Bool := mem > l.sample.avail_kb + l.claimedMem

@@ -90,7 +90,7 @@ def test_claim_show_and_op (t : T) : IO Unit := do
   has (← claim w []).stdout "here: 0 of 8 cores claimed (cap 8 of 8, 0.0 busy), 0.0 of 16.0G claimed (16.0G available)"
   eq ((splitlines (opText ["ls"] (← claim w ["op", "here", "ls"]).stdout)).take 2) ["claim-op 4", "8 0.00 16777216 16777216 8 16777216 0 0 0"]
   has (← claim w ["--json"]).stdout "\"ncpu\":8"
-  has (← claim w ["--json"]).stdout "{\"v\":1,\"here\":{\"avail_kb\":16777216,\"busy\":0,"
+  has (← claim w ["--json"]).stdout "{\"v\":2,\"machines\":[{\"name\":\"here\",\"state\":\"up\",\"avail_kb\":16777216,\"busy\":0,"
   eq (← claim w ["op", "here", "bogus"]).code 2
 
 def test_claim_cap_off_on (t : T) : IO Unit := do
@@ -241,7 +241,7 @@ def test_claim_reserve_and_the_one_machine_view (t : T) : IO Unit := do
   eq (← claim w ["reserve", "here", "3", "--mem", "2"]).code 0
   let j ← claim w ["--json", "here"]
   has j.stdout "\"reserve_cores\":3"; has j.stdout "\"reserve_mem_kb\":2097152"; has j.stdout "\"limit_cores\":5"
-  has j.stdout "{\"v\":1,\"here\":"; hasnt j.stdout "laptop"
+  has j.stdout "{\"v\":2,\"machines\":[{\"name\":\"here\","; hasnt j.stdout "laptop"
   has (← claim w ["--json"]).stdout "laptop"
   let x ← claim w ["here"]
   has x.stdout "3 reserved, "; has x.stdout "2.0G reserved, "; has x.stdout "0 of 5 cores claimed"
@@ -267,7 +267,7 @@ def test_claim_ops_on_another_machine_run_claim_there (t : T) : IO Unit := do
   eq (← claim w ["cap", "laptop", "--cores", "3"]).code 0
   has (← ledgerAt [t.d, "far", "laptop", "claim", "ledger"]) "cap 3 -"
   has (← claim w ["laptop"]).stdout "laptop: 0 of 3 cores claimed (cap 3 of "
-  has (← claim w ["--json"]).stdout "\"laptop\":{"
+  has (← claim w ["--json"]).stdout "{\"name\":\"laptop\",\"state\":\"up\","
   eq (← claim w ["op", "laptop", "bogus"]).code 2
   eq (← claim w ["op", "laptop", "hold", "none", "t"]).code 3
   let odd := ["a b", "\"q\"", "$HOME", "it's", "*", "{cores}", ";", "\\", "`id`"]
@@ -347,7 +347,7 @@ def test_claim_a_different_protocol_version_is_refused (t : T) : IO Unit := do
   has r.stdout "new: claim there speaks claim-op 5, this claim speaks claim-op 4"
   has r.stdout "other: unreachable (no claim-op reply"
   let j ← claim w ["--json", "new", "other"]
-  has j.stdout "\"new\":{\"state\":\"refused\""; has j.stdout "\"other\":{\"state\":\"unreachable\""
+  has j.stdout "{\"name\":\"new\",\"state\":\"refused\""; has j.stdout "{\"name\":\"other\",\"state\":\"unreachable\""
 
 /-- `claim` asks here and every configured machine at once, and shows them in the settings' order; a machine that does not
 answer is unreachable and holds up no other. -/
@@ -365,7 +365,7 @@ def test_claim_show_asks_every_machine_at_once (t : T) : IO Unit := do
   unless took < 3500 do fail s!"the show took {took} ms: the dead machines' two seconds each were not waited at once"
   eq ((← claim w ["show", "here", "here"]).stdout.splitOn "here: ").length 2
   let j ← claim w ["show", "--json", "dead2", "here", "dead2"]
-  has j.stdout "{\"v\":1,\"dead2\":{\"state\":\"unreachable\""; has j.stdout "\"here\":{"
+  has j.stdout "{\"v\":2,\"machines\":[{\"name\":\"dead2\",\"state\":\"unreachable\""; has j.stdout "{\"name\":\"here\",\"state\":\"up\""
 
 /-- The size comes from the flags, then the settings file (`--config` or the default), then 2 cores and 2G; a machine's
 table wins over the top level. -/
@@ -522,15 +522,15 @@ def test_claim_show_says_whether_memory_is_enforced_here (t : T) : IO Unit := do
   let r ← claim w []
   eq ((splitlines r.stdout).take 2).getLast? (some "  claimed memory is enforced here (a systemd scope per job)")
   hasnt ((splitlines r.stdout).drop 2 |> "\n".intercalate) "claimed memory"
-  has (← claim w ["--json"]).stdout "\"limit_mem_kb\":16777216,\"mem_enforced\":true,\"ncpu\":8"
-  hasnt (← claim w ["--json", "laptop"]).stdout "mem_enforced"
+  has (← claim w ["--json"]).stdout "\"draining\":false,\"enforcement\":\"scope\",\"limit_cores\":8"
+  hasnt (← claim w ["--json", "laptop"]).stdout "enforcement"
   w.caps.set { systemdRun := false, ionice := true }
   has (← claim w ["here"]).stdout "  claimed memory is not enforced here (no systemd user scope): a reservation only"
-  has (← claim w ["--json"]).stdout "\"mem_enforced\":false"
+  has (← claim w ["--json"]).stdout "\"enforcement\":\"no-scope\""
   configure t "limit = false\n"
   w.caps.set { systemdRun := true, ionice := true }
   has (← claim w ["here"]).stdout "  claimed memory is not enforced (limit = false)"
-  has (← claim w ["--json"]).stdout "\"mem_enforced\":false"
+  has (← claim w ["--json"]).stdout "\"enforcement\":\"limit-off\""
 
 /-- A machine that answers `ls` says whether claimed memory is enforced on it, in text and JSON; one that does not say is null. -/
 def test_claim_show_says_whether_memory_is_enforced_there (t : T) : IO Unit := do
@@ -547,9 +547,9 @@ def test_claim_show_says_whether_memory_is_enforced_there (t : T) : IO Unit := d
   has r.stdout "  claimed memory is not enforced (limit = false)"
   eq ((splitlines r.stdout).filter (·.startsWith "  claimed memory")).length 3
   let j := (← claim w ["--json", "scoped", "noscope", "unlimited", "silent"]).stdout
-  has j "\"scoped\":{"; has j "\"limit_mem_kb\":16777216,\"mem_enforced\":true,\"ncpu\":8"
-  has j "\"mem_enforced\":false"
-  has j "\"mem_enforced\":null"
+  has j "{\"name\":\"scoped\",\"state\":\"up\","; has j "\"draining\":false,\"enforcement\":\"scope\",\"limit_cores\":8"
+  has j "\"enforcement\":\"no-scope\""; has j "\"enforcement\":\"limit-off\""
+  has j "\"enforcement\":null"
 
 /-- `--config FILE` and `--wire VERSION` stand anywhere before the words a command passes on: before the command, after it
 and after its positionals, every command reads the one and refuses another wire; after `--`, or from `op`'s op on, they are
