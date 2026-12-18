@@ -2,10 +2,9 @@ import ClaimTests.Harness
 import ClaimTests.Script
 import Claims.Admit
 
-/-! sw-compute-backfill.md §7, the `claims_spec` group: the shipped script against the model `Claims.Admit`, the cases
-of the assumption `ScriptAdmits` (Claims/Assumptions.lean). `admit_awk` runs `ADMIT_AWK` alone on 2000 generated cases,
+/-! The `claims_spec` group: the shipped script against the model `Claims.Admit`. `admit_awk` runs `ADMIT_AWK` alone on 2000 generated cases,
 `script_try` runs `try` whole on 60 of them against a scratch ledger; both start with the desktop's case.
-`lock_exclusive` is the 50 claims at once against a stale lock, for `LockExclusive`. -/
+`lock_exclusive` is the 50 claims at once against a stale lock. -/
 
 namespace Claims.Tests.Spec
 open Claims.Tests.Script

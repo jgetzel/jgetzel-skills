@@ -4,7 +4,7 @@ import SwarmLean.Lib.Json
 import SwarmLean.Lib.Cost
 
 /-! sw-compute.md: sized claims on a machine's cores and memory. The ledger, its script and the claim loop are the `claim` tool
-(../../claim, `Claims`); this file sizes a job from the cmd-cost history and gives the tool swarm's `Proc`/`Sys`/`Clock`/`Env`. -/
+(vendor/claim, `Claims`); this file sizes a job from the cmd-cost history and gives the tool swarm's `Proc`/`Sys`/`Clock`/`Env`. -/
 
 namespace SwarmLean.Compute
 open Lean (Json)

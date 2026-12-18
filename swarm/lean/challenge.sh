@@ -13,7 +13,7 @@
 #      challenge with a statement changed (no_work_lost's), each naming the constant.
 #
 # The exports are made here, outside Comparator's sandbox, by the toolchain's leanexport from this tree's own build
-# (lake comparator builds inside its bwrap sandbox, which cannot see ../../claim or ../model), and handed to it with
+# (lake comparator builds inside its bwrap sandbox, which cannot see ../model), and handed to it with
 # --challenge-from-export/--solution-from-export; the sandbox holds the kernel's replay. Each export is of the names
 # lake comparator itself exports: the theorems, the holes, the axioms and the kernel's built-in constants.
 cd "$(dirname "$0")" || exit 1

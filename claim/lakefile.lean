@@ -1,7 +1,7 @@
 import Lake
 open Lake DSL
 
-/-- Compute claims: the ledger script, admission, and the `claim` tool (sw-compute-backfill.md §1a). Depends on nothing of swarm. -/
+/-- Compute claims: the ledger script, admission, and the `claim` tool. -/
 package claim
 
 @[default_target]

@@ -1,0 +1,133 @@
+import Claims.Text
+import Claims.Admit
+
+/-! What a machine's `ls` says, as data (`Ls` and its rows), read from the script's text, and the questions the claim loop
+asks of it. -/
+
+namespace Claims
+
+/-- A claim row of `ls`; `id` is its file's name. -/
+structure Claim where
+  id : String := ""
+  cores : Int
+  mem_kb : Int
+  holder : String
+  start : Int
+  /-- the estimate (s) the request carried, none for a claim without one -/
+  est : Option Int := none
+  who : String
+  cmd : String
+  deriving BEq, Repr
+
+/-- A queued note row of `ls`: display only, it holds no cores and no place in line. `est` is seconds. -/
+structure Note where
+  since : Int
+  est : Option Int
+  who : String
+  owner : String
+  cmd : String
+  deriving BEq, Repr
+
+/-- A ticket row of `ls`; `cores` none: an exclusive (`all`) request. `id` is its file's name; `since` when it was first
+found blocked only by unclaimed use (`Admit.Ticket.since`). -/
+structure Ticket where
+  id : String := ""
+  first : Int
+  cores : Option Int
+  mem_kb : Int
+  since : Option Int := none
+  who : String
+  deriving BEq, Repr
+
+/-- One machine's `ls`. -/
+structure Ls where
+  ncpu : Int
+  busy : Float
+  total_kb : Int
+  avail_kb : Int
+  cap_cores : Int
+  cap_mem_kb : Int
+  off : Bool
+  /-- the reservation, clamped to the machine -/
+  res_cores : Int := 0
+  res_mem_kb : Int := 0
+  claims : List Claim := []
+  queue : List Ticket := []
+  notes : List Note := []
+
+/-- The script's `ls` output. -/
+def parseLs (s : String) : Option Ls := do
+  let ls := splitlines s
+  let [a, b, c, d, e, f, g, h, i] := words (← ls.head?) | none
+  let mut r : Ls := { ncpu := ← parseInt a, busy := ← parseFloat b, total_kb := ← parseInt c, avail_kb := ← parseInt d,
+                      cap_cores := ← parseInt e, cap_mem_kb := ← parseInt f, off := (← parseInt g) != 0,
+                      res_cores := ← parseInt h, res_mem_kb := ← parseInt i }
+  for l in ls.tail do
+    match words l with
+    | "c" :: i :: x :: y :: h :: z :: rest =>
+      let (est, rest) ← match rest with
+        | e :: tl => if e.startsWith "~" then pure (some (← parseInt (e.drop 1).toString), tl) else pure (none, rest)
+        | [] => none
+      let w :: cmd := rest | none
+      r := { r with claims := r.claims ++ [{ id := i, cores := ← parseInt x, mem_kb := ← parseInt y, holder := h, start := ← parseInt z, est,
+                                              who := w, cmd := " ".intercalate cmd }] }
+    | "q" :: i :: x :: y :: z :: rest =>
+      let cores ← if y == "all" then pure none else (parseInt y).map some
+      let (since, rest) ← match rest with
+        | e :: tl => if e.startsWith "@" then pure (some (← parseInt (e.drop 1).toString), tl) else pure (none, rest)
+        | [] => pure (none, [])
+      let [w] := rest | none
+      r := { r with queue := r.queue ++ [{ id := i, first := ← parseInt x, cores, mem_kb := ← parseInt z, since, who := w }] }
+    | "n" :: _ :: e :: s :: w :: o :: cmd =>
+      let est ← if e == "-" then pure none else (parseInt e).map some
+      r := { r with notes := r.notes ++ [{ since := ← parseInt s, est, who := w, owner := o, cmd := " ".intercalate cmd }] }
+    | _ => pure ()
+  return r
+
+/-- The model's machine for an `ls` (tickets named by their place) at `now`. -/
+def Ls.model (l : Ls) (now : Int) : Admit.Machine where
+  ncpu := l.ncpu
+  total := l.total_kb
+  busy := (l.busy * 100).round.toInt64.toInt
+  avail := l.avail_kb
+  cap := (some l.cap_cores, some l.cap_mem_kb)
+  res := (l.res_cores, l.res_mem_kb)
+  off := l.off
+  now
+  claims := l.claims.map fun c => ⟨c.cores, c.mem_kb, c.start, c.est⟩
+  tickets := l.queue.map fun q => ⟨q.id, q.first, q.cores, q.mem_kb, q.since⟩
+
+def Ticket.model (q : Ticket) : Admit.Ticket := ⟨q.id, q.first, q.cores, q.mem_kb, q.since⟩
+
+/-- The memory (KiB) the live claims hold. -/
+def Ls.claimedMem (l : Ls) : Int := (l.claims.map (·.mem_kb)).sum
+
+/-- A sized request of `mem` KiB is short of memory by unclaimed use: more than is available plus what every live claim
+holds, so no claim ending lets it in (board #104). -/
+def Ls.memShort (l : Ls) (mem : Int) : Bool := mem > l.avail_kb + l.claimedMem
+
+/-- The most memory (KiB) a sized request could hold with every live claim ended (`Admit.freeM + Admit.cm`). -/
+def Ls.memRoom (l : Ls) (now : Int) : Int := let m := l.model now; Admit.freeM m + Admit.cm m
+
+/-- What waiting ticket `q` lacks on the claims alone, as `Admit.fitsAt` reads it now (unclaimed cores aside): cores,
+memory. An exclusive ticket lacks both while any claim lives. -/
+def Ls.short (l : Ls) (now : Int) (q : Ticket) : Bool × Bool :=
+  let m := l.model now
+  match q.cores with
+  | some c => (c > Admit.limC m - Admit.cc m, q.mem_kb > Admit.freeM m)
+  | none => (!l.claims.isEmpty, !l.claims.isEmpty)
+
+/-- Claim `c` keeps ticket `q` waiting: `q` is not held, does not fit on the claims, and `c` holds
+some of what it lacks. -/
+def Ls.keepsWaiting (l : Ls) (now : Int) (c : Claim) (q : Ticket) : Bool :=
+  let (sc, sm) := l.short now q
+  !Admit.held (l.model now) q.model && ((sc && c.cores > 0) || (sm && c.mem_kb > 0))
+
+/-- The claims that have kept a ticket waiting more than `n` seconds at `now`, each with those tickets: `c` has kept `q`
+waiting since the later of its start and `q`'s first. -/
+def Ls.longWaits (l : Ls) (now n : Int) : List (Claim × List Ticket) :=
+  l.claims.filterMap fun c =>
+    let qs := l.queue.filter fun q => now - max c.start q.first > n && l.keepsWaiting now c q
+    if qs.isEmpty then none else some (c, qs)
+
+end Claims

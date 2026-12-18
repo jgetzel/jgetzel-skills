@@ -4,8 +4,8 @@ open Lake DSL System
 /-- The swarm-lean sources (`..`) built with hpl's C for every module (`--all`); the stock build is `..` itself. -/
 package «swarm-lean-hpl»
 
-/-- The claim tool (../../../claim), built stock in its own claim/.lake. -/
-require claim from ".." / ".." / ".." / "claim"
+/-- The copy of the claim library swarm-lean builds with (../vendor/claim), built stock. -/
+require claim from ".." / "vendor" / "claim"
 
 /-- The hpl binary: $HPL, else the one built in ../high-perf-lean beside this repo. -/
 def hplBin : IO FilePath := do

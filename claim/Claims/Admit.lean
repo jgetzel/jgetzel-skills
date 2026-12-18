@@ -1,6 +1,6 @@
-/-! The admission model (sw-compute-backfill.md §6.1): what `try` decides, as pure definitions over the machine and ledger
+/-! The admission model: what `try` decides, as pure definitions over the machine and ledger
 as the script reads them under its lock. `ADMIT_AWK` (Claims/Ledger.lean) is this function in awk; Ledger's `limit_*` and
-`held` are these definitions'. The names and shapes are the contract of the proofs and the differential test. -/
+`held` are these definitions'. The names and shapes are the contract of the differential test (ClaimTests/Spec.lean). -/
 
 namespace Claims.Admit
 
@@ -62,18 +62,18 @@ def whole (m : Machine) : Bool := capC m ≥ m.ncpu && capM m ≥ m.total
 /-- Nothing but claims keeps an exclusive job off: no reservation, no unclaimed use past the noise floor. -/
 def quiet (m : Machine) : Bool := m.res == (0, 0) && outside m == 0
 
-/-- How long (s) a ticket blocked only by unclaimed use keeps its place before it yields (§2.2): our default, not the
+/-- How long (s) a ticket blocked only by unclaimed use keeps its place before it yields: our default, not the
 user's rule. -/
 def YIELD : Int := 600
 
 /-- It has been blocked only by unclaimed use for `YIELD` seconds. -/
 def yielded (m : Machine) (t : Ticket) : Bool := t.since.any (· + YIELD ≤ m.now)
 
-/-- Held: neither ahead of anyone nor head (§2.2, the user's Slurm-style rule of 2026-11-21). Only what the user set, what
+/-- Held: neither ahead of anyone nor head (the Slurm-style rule). Only what the user set, what
 can never fit, and the yield hold a ticket; unclaimed cores (`outside`) do not. A sized ticket: more cores than the cap less
 the reservation (`limC`), or more memory than it could have with every live claim ended (`freeM m + cm m = min (limM m)
 (avail + cm m)`: the cap, the reservation or low available memory, the 2026-11-15 rule kept for memory). An exclusive
-one: the reservation or a cap below the machine (§2.4). Either, once it has yielded. -/
+one: the reservation or a cap below the machine. Either, once it has yielded. -/
 def held (m : Machine) (t : Ticket) : Bool := yielded m t || match t.cores with
   | some c => c > limC m || t.mem > freeM m + cm m
   | none => !whole m || m.res != (0, 0)
@@ -155,34 +155,5 @@ def after (m : Machine) (r : Req) : Machine :=
   | .ok .. => grant m r
   | .wait .. => { m with tickets := rest ++ [⟨r.id, first m r, r.cores, if r.cores.isSome then r.mem else 0, sinceOf m r⟩] }
   | _ => { m with tickets := rest }
-
-/-- Tries run one after another, each on the ledger the previous left: the final machine and each request with its answer. -/
-def tries : Machine → List Req → Machine × List (Req × Answer)
-  | m, [] => (m, [])
-  | m, r :: rs =>
-    let (m', l) := tries (after m r) rs
-    (m', (r, decide m r) :: l)
-
-/-- `h` is the machine's head: a live ticket, not held, before every other live ticket that is not held. -/
-def head0 (m : Machine) (h : Ticket) : Prop :=
-  h ∈ m.tickets ∧ held m h = false ∧
-  ∀ t ∈ m.tickets, t.id ≠ h.id → held m t = false → before (h.first, h.id) (t.first, t.id) = true
-
-/-- What the script's own checks guarantee of its input: no negative size, a sized request of at least a core, a
-machine with a core, available memory within the total, tickets named by distinct file names. -/
-def WF (m : Machine) (r : Req) : Prop :=
-  1 ≤ m.ncpu ∧ 0 ≤ m.total ∧ 0 ≤ m.busy ∧ 0 ≤ m.avail ∧ m.avail ≤ m.total ∧
-  (∀ x ∈ m.cap.1, 0 ≤ x) ∧ (∀ x ∈ m.cap.2, 0 ≤ x) ∧ 0 ≤ m.res.1 ∧ 0 ≤ m.res.2 ∧
-  (∀ c ∈ m.claims, 0 ≤ c.cores ∧ 0 ≤ c.mem ∧ ∀ e ∈ c.est, 0 ≤ e) ∧
-  (∀ t ∈ m.tickets, (∀ x ∈ t.cores, 0 ≤ x) ∧ 0 ≤ t.mem) ∧ (m.tickets.map (·.id)).Nodup ∧
-  (∀ x ∈ r.cores, 1 ≤ x) ∧ 0 ≤ r.mem ∧ (∀ e ∈ r.est, 0 ≤ e)
-
-/-- The cap and reserve files, for the reserve theorems. -/
-structure Files where
-  cap : Option Int × Option Int
-  res : Int × Int
-  off : Bool
-def setReserve (f : Files) (c g : Int) : Files := { f with res := (c, g) }
-def setCap (f : Files) (c g : Option Int) : Files := { f with cap := (c, g) }
 
 end Claims.Admit

@@ -1,7 +1,6 @@
 import ClaimTests.Harness
 
-/-! The ledger script against a scratch XDG_STATE_HOME (moved from swarm's Tests/Cli/Compute.lean; the fixture's machine is an
-idle 8-core, 16G one). -/
+/-! The ledger script against a scratch XDG_STATE_HOME (the fixture's machine is an idle 8-core, 16G one). -/
 
 namespace Claims.Tests.Script
 open Claims Claims.Tests

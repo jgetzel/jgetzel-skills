@@ -1,5 +1,4 @@
-/-! What `claim` needs of the world, as a record: `Main.lean` fills it with `IO`, swarm from its `Proc`/`Sys`/`Clock`/`Env`
-classes. -/
+/-! What `claim` needs of the world, as a record: `Main.lean` fills it with `IO`, the tests with fakes. -/
 
 namespace Claims
 

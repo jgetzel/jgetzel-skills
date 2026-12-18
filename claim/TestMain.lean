@@ -4,7 +4,7 @@ import ClaimTests.Ledger
 import ClaimTests.Spec
 
 /-! claim-tests: `claim-tests [pattern]` runs every test whose spec or name contains the pattern, one after another, each
-in a fresh scratch dir; `--list` prints `spec name` per test (check.sh ties an assumption's tag to a case). -/
+in a fresh scratch dir; `--list` prints `spec name` per test. -/
 
 open Claims Claims.Tests
 

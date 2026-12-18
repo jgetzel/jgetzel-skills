@@ -4,7 +4,7 @@ import SwarmLean.Lib.Compute
 import Claims.Cli
 
 /-! `swarm compute` (sw-compute.md §4): the claims on this machine and every hc machine; the caps and the off switch. It is
-`claim` (../../claim) with swarm's world. -/
+`claim` (vendor/claim) with swarm's world. -/
 
 namespace SwarmLean.Cmd.Compute
 open Args _root_.SwarmLean.Compute
