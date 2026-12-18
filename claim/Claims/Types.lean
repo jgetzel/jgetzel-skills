@@ -30,6 +30,30 @@ structure Ticket where
   who : String
   deriving BEq, Repr
 
+/-- Whether claimed memory is a hard limit on a machine, and why not when it is not. -/
+inductive Enforcement
+  | scope
+  | unlimited
+  | noScope
+  deriving BEq, Repr
+
+/-- The word `ls` carries it as. -/
+def Enforcement.word : Enforcement → String
+  | .scope => "scope"
+  | .unlimited => "limit-off"
+  | .noScope => "no-scope"
+
+def Enforcement.ofWord? : String → Option Enforcement
+  | "scope" => some .scope
+  | "limit-off" => some .unlimited
+  | "no-scope" => some .noScope
+  | _ => none
+
+/-- Whether claimed memory is a hard limit. -/
+def Enforcement.on : Enforcement → Bool
+  | .scope => true
+  | _ => false
+
 /-- One machine's `ls`. -/
 structure Ls where
   ncpu : Int
@@ -44,6 +68,8 @@ structure Ls where
   res_mem_kb : Int := 0
   /-- when the machine's drain stops its claims -/
   drain : Option Int := none
+  /-- what the machine says of its memory limit; none from a claim that does not say -/
+  enforced : Option Enforcement := none
   claims : List Claim := []
   queue : List Ticket := []
 
@@ -72,6 +98,7 @@ def parseLs (s : String) : Option Ls := do
       let [w] := rest | none
       r := { r with queue := r.queue ++ [{ id := i, first := ← parseInt x, cores, mem_kb := ← parseInt z, since, who := w }] }
     | ["drain", d] => r := { r with drain := parseInt d }
+    | ["enforced", w] => r := { r with enforced := Enforcement.ofWord? w }
     | _ => pure ()
   return r
 
@@ -79,6 +106,7 @@ def parseLs (s : String) : Option Ls := do
 def Ls.text (l : Ls) : String :=
   s!"{l.ncpu} {fixed l.busy 2} {l.total_kb} {l.avail_kb} {l.cap_cores} {l.cap_mem_kb} {if l.off then 1 else 0} {l.res_cores} {l.res_mem_kb}\n" ++
   l.drain.elim "" (s!"drain {·}\n") ++
+  l.enforced.elim "" (s!"enforced {·.word}\n") ++
   String.join (l.claims.map fun c => s!"c {c.id} {c.cores} {c.mem_kb} {c.holder} {c.start} {c.est.elim "" (s!"~{·} ")}{c.who} {c.cmd}\n") ++
   String.join (l.queue.map fun q => s!"q {q.id} {q.first} {q.cores.elim "all" toString} {q.mem_kb} {q.since.elim "" (s!"@{·} ")}{q.who}\n")
 

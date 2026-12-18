@@ -128,20 +128,19 @@ def lsOf (h : Host IO) (via : Via) (mach : Option String) : IO (Except String Ls
     | some l => return .ok l
     | none => return .error "unreachable (its ls does not read)"
 
-/-- Whether claimed memory is enforced here, and the line that says so. -/
-def enforcement (limit : Bool) (caps : Wrap.Caps) : Bool × String :=
-  if !limit then (false, "  claimed memory is not enforced (limit = false)")
-  else if caps.systemdRun then (true, "  claimed memory is enforced here (a systemd scope per job)")
-  else (false, "  claimed memory is not enforced here (no systemd user scope): a reservation only")
+/-- Whether claimed memory is enforced on a machine with these settings and capabilities. -/
+def enforcement (limit : Bool) (caps : Wrap.Caps) : Enforcement :=
+  if !limit then .unlimited else if caps.systemdRun then .scope else .noScope
 
-/-- The object `j` with the member `k` put in its alphabetical place. -/
-def withKey (j : Json) (k : String) (v : Json) : Json :=
-  match j with
-  | .obj kvs => .obj (kvs.filter (·.1 < k) ++ #[(k, v)] ++ kvs.filter (·.1 > k))
-  | j => j
+/-- The line that says whether claimed memory is enforced, on `where_` (here, there). -/
+def Enforcement.line (e : Enforcement) (where_ : String) : String :=
+  match e with
+  | .unlimited => "  claimed memory is not enforced (limit = false)"
+  | .scope => s!"  claimed memory is enforced {where_} (a systemd scope per job)"
+  | .noScope => s!"  claimed memory is not enforced {where_} (no systemd user scope): a reservation only"
 
-/-- The show of `names` (empty: here and every configured machine), every machine asked at once; here's says whether
-claimed memory is enforced. -/
+/-- The show of `names` (empty: here and every configured machine), every machine asked at once; each says whether
+claimed memory is enforced on it. -/
 def showCmd (h : Host IO) (f : File) (names : List String) (json : Bool) : ExceptT UInt32 IO Unit := do
   let s := Config.resolve f.parsed {} none
   let names := if names.isEmpty then "here" :: s.machines else names.eraseDups
@@ -151,7 +150,7 @@ def showCmd (h : Host IO) (f : File) (names : List String) (json : Bool) : Excep
   let tasks ← targets.mapM fun (n, c) => do
     let t ← IO.asTask (lsOf h via c) .dedicated
     pure (n, c, t)
-  let here : Bool × String ← match caps with
+  let here : Enforcement ← match caps with
     | some t => do
       match ← IO.wait t with
       | .ok c => pure (enforcement true c)
@@ -163,9 +162,9 @@ def showCmd (h : Host IO) (f : File) (names : List String) (json : Bool) : Excep
   for (n, c, t) in tasks do
     match ← IO.wait t with
     | .ok (.ok l) =>
-      let (lines, j) := if c.isNone then (render n l now ++ [here.2], withKey (l.json now) "mem_enforced" (.bool here.1))
-        else (render n l now, l.json now)
-      out := out ++ lines
+      let l := if c.isNone then { l with enforced := some here } else l
+      out := out ++ render n l now ++ (l.enforced.map (·.line (if c.isNone then "here" else "there"))).toList
+      let j := l.json now
       js := js ++ [(n, j)]
     | .ok (.error e) =>
       out := out ++ [s!"{n}: {e}"]
@@ -657,6 +656,12 @@ def opCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 := do
     let f ← readFile h flag
     pure (← orDie h (f.target mach), f.via {})
   let r ← (callReply h via c op : IO _)
+  let r ← if mach == "here" && op == ["ls"] && r.code == 0 then do
+      let limit ← match ← Config.load flag (pure h.config) with
+        | .ok f => pure (Config.resolve f {} none).limit
+        | .error _ => pure true
+      pure { r with out := r.out ++ s!"enforced {(enforcement limit (← h.caps)).word}\n" }
+    else pure r
   h.out opHeader
   unless r.out.isEmpty do h.out (if r.out.endsWith "\n" then String.ofList r.out.toList.dropLast else r.out)
   unless r.err.isEmpty do h.err s!"claim: {r.err}"

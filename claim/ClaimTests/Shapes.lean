@@ -29,6 +29,14 @@ def test_shapes_show (t : T) : IO Unit := do
   oneDeadMachine t
   eq (← j ["--json", "laptop"]) "{\"v\":1,\"laptop\":{\"state\":\"unreachable\",\"why\":\"unreachable (no claim-op reply, exit 1)\"}}\n"
 
+/-- A machine that answers says whether claimed memory is enforced on it: a far side's own answer, its key in place. -/
+def test_shapes_show_far (t : T) : IO Unit := do
+  let w ← World.new t
+  let far ← script t "far-claim" "echo claim-op 3\necho '8 0.00 16777216 16777216 8 16777216 0 0 0'\necho enforced scope\n"
+  farConfig t ["laptop"] s!"[machine.laptop]\nremote = {far.quote}\n"
+  eq (← claim w ["--json", "laptop"]).stdout
+    ("{\"v\":1,\"laptop\":" ++ (machine "[]" "[]" "null").replace "\"mem_enforced\":false" "\"mem_enforced\":true" ++ "}\n")
+
 /-- `take --json`: a grant, and each state `--no-wait` answers. -/
 def test_shapes_take (t : T) : IO Unit := do
   let w ← World.new t
@@ -85,6 +93,7 @@ def test_shapes_drain_and_version (t : T) : IO Unit := do
 
 def tests : List Case := [
   ("test_shapes_show", test_shapes_show),
+  ("test_shapes_show_far", test_shapes_show_far),
   ("test_shapes_take", test_shapes_take),
   ("test_shapes_run_detach", test_shapes_run_detach),
   ("test_shapes_wait", test_shapes_wait),
