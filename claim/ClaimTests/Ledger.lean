@@ -1,7 +1,7 @@
 import Claims.Ledger
 import Claims.Acquire
 
-/-! The script's answers and the `ls` rendering, as pure functions (moved from swarm's Tests/Compute.lean). -/
+/-! The script's answers and the `ls` rendering, as pure functions. -/
 
 open Claims
 
@@ -65,7 +65,7 @@ open Claims.Admit in
 def req (cores : Option Int) (est : Option Int) : Req := { id := "r", cores, mem := 1, est }
 
 open Claims.Admit in
-/-- The §2.2 example: a 6-core claim ending in 90 s, an 8-core head waiting. -/
+/-- The example: a 6-core claim ending in 90 s, an 8-core head waiting. -/
 def ex : Machine := { idle with claims := [⟨6, 1, 1000, some 90⟩], tickets := [⟨"h", 990, some 8, 1, none⟩] }
 
 open Claims.Admit in

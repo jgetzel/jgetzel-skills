@@ -1,7 +1,7 @@
 import Claims.Machines
 import Claims.Ledger
 
-/-! `claim`'s commands over a ledger: the show, `cap`, `off`, `on`; `swarm compute` is this with another `prog`. -/
+/-! `claim`'s commands over a ledger: the show, `cap`, `reserve`, `off`, `on` and `queue`; `prog` names the command in usage lines. -/
 
 namespace Claims
 open Lean (Json)

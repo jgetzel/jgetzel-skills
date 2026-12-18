@@ -3,9 +3,9 @@ import Claims.Util
 import Claims.Host
 import Claims.Admit
 
-/-! sw-compute.md: sized claims on a machine's cores and memory. The ledger is a directory of files per machine and user,
-kept by one `sh` script (`SCRIPT`) that runs here or through `hc exec`; this file holds the script, how it is run, and
-the pure parts: reading and rendering the script's `ls`. -/
+/-! Sized claims on a machine's cores and memory. The ledger is a directory of files per machine and user, kept by one
+`sh` script (`SCRIPT`) that runs here or through `hc exec`; this file holds the script, how it is run, and the pure parts:
+reading the script's `ls`. -/
 
 namespace Claims
 open Lean (Json)
@@ -20,7 +20,7 @@ def DARWIN_MEM_AWK : String :=
   "/page size of/{for(i=1;i<=NF;i++)if($i~/^[0-9]+$/)ps=$i} " ++
   "/^Pages (free|inactive|speculative|purgeable):/{gsub(/\\./,\"\",$NF); n+=$NF} END{print int(n*ps/1024)}"
 
-/-- The admission decision (sw-compute-backfill.md §2.2-§2.4, §5), `Admit.decide` in awk; run as `LC_ALL=C awk -v … ADMIT_AWK`.
+/-- The admission decision `Admit.decide` in awk; run as `LC_ALL=C awk -v … ADMIT_AWK`.
 Variables: now ncpu total busy avail capc capm resc resm limc limm off id first since cores mem est (`busy` decimal,
 `cores` a number or `all`, `est` a number or `-`, `resc resm` the file's values unclamped, `first` the requester's ticket's
 first or `now`, `since` its `@since` or empty). Input: `c <claim line>` per live claim, `q <id> <ticket line>` per live
@@ -77,7 +77,7 @@ END {
   printf \"wait %.0f %.0f %d %s\\n\", mx(0, fc), mx(0, fm), ahead, (bo ? (since != \"\" ? sprintf(\"%.0f\", since) : sprintf(\"%.0f\", now)) : \"-\")
 }"
 
-/-- The command `cmd` as `sh -c` runs it, at the lowest CPU priority and, where `ionice` works, idle I/O (§4). The exit code is
+/-- The command `cmd` as `sh -c` runs it, at the lowest CPU priority and, where `ionice` works, idle I/O. The exit code is
 the command's. -/
 def lowPrioWith (tail : String) : String :=
   s!"if ionice -c3 true 2>/dev/null; then exec ionice -c3 nice -n 19 {tail}; else exec nice -n 19 {tail}; fi"
@@ -89,7 +89,7 @@ def lowPrio (cmd : String) : String := lowPrioWith ("sh -c " ++ shquote cmd)
 `MemoryMax=memKb` KiB and no swap, where the machine has one; elsewhere it warns on stderr and runs `cmd` uncapped. -/
 def memCap (unit : String) (memKb : Int) (cmd : String) : String :=
   s!"if systemd-run --user --scope --quiet true 2>/dev/null; then exec systemd-run --user --scope --quiet --collect --unit={unit} -p MemoryMax={memKb}K -p MemorySwapMax=0 -- sh -c {shquote cmd}; " ++
-  s!"else echo 'swarm: memory not capped here (no systemd user scope); --mem is a reservation only' >&2; exec sh -c {shquote cmd}; fi"
+  s!"else echo 'claim: memory not capped here (no systemd user scope); --mem is a reservation only' >&2; exec sh -c {shquote cmd}; fi"
 
 /-- The same for an argv: `sh -c LOWPRIO_ARGV sh cmd args…`. -/
 def LOWPRIO_ARGV : String := lowPrioWith "\"$@\""
@@ -293,7 +293,7 @@ case $op in
 esac
 "
 
-/-- The script: `sh -c SCRIPT sh <op> <args…>`; ops `try`, `drop`, `hold`, `ls`, `cap`, `off`, `on` (sw-compute.md §2). -/
+/-- The script: `sh -c SCRIPT sh <op> <args…>`; ops `try`, `drop`, `hold`, `ls`, `cap`, `off`, `on`. -/
 def SCRIPT : String := SCRIPT_A ++ SCRIPT_B
 
 /-- What `try` answered. -/
@@ -548,7 +548,7 @@ def Ls.short (l : Ls) (now : Int) (q : Ticket) : Bool × Bool :=
   | some c => (c > Admit.limC m - Admit.cc m, q.mem_kb > Admit.freeM m)
   | none => (!l.claims.isEmpty, !l.claims.isEmpty)
 
-/-- Claim `c` keeps ticket `q` waiting (sw-compute.md §4a): `q` is not held, does not fit on the claims, and `c` holds
+/-- Claim `c` keeps ticket `q` waiting: `q` is not held, does not fit on the claims, and `c` holds
 some of what it lacks. -/
 def Ls.keepsWaiting (l : Ls) (now : Int) (c : Claim) (q : Ticket) : Bool :=
   let (sc, sm) := l.short now q
@@ -565,7 +565,7 @@ def Ls.longWaits (l : Ls) (now n : Int) : List (Claim × List Ticket) :=
 def Ls.claimWhat (l : Ls) (c : Claim) : String :=
   if c.cores ≥ l.ncpu then "the whole machine" else s!"{c.cores} cores {gi c.mem_kb}G"
 
-/-- `swarm compute`'s lines for a machine (sw-compute.md §4, sw-compute-backfill.md §3.1). -/
+/-- The lines that show a machine. -/
 def render (name : String) (l : Ls) (now : Int) : List String :=
   let cc := (l.claims.map (·.cores)).sum
   let cm := (l.claims.map (·.mem_kb)).sum
@@ -589,7 +589,7 @@ def jint (i : Int) : Json := .num (Lean.JsonNumber.fromInt i)
 def jfloat (f : Float) : Json :=
   if f == f.floor && f.abs < 1e15 then jint f.toInt64.toInt else Lean.toJson f
 
-/-- A machine's `ls` as JSON (sw-compute-backfill.md §3.2); `now` is for `held`. -/
+/-- A machine's `ls` as JSON; `now` is for `held`. -/
 def Ls.json (l : Ls) (now : Int) : Json :=
   let m := l.model now
   Json.mkObj [("ncpu", jint l.ncpu), ("busy", jfloat l.busy), ("total_kb", jint l.total_kb), ("avail_kb", jint l.avail_kb),

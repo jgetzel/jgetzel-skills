@@ -1,4 +1,4 @@
-/-! The admission model (sw-compute-backfill.md §6.1): what `try` decides, as pure definitions over the machine and ledger
+/-! The admission model: what `try` decides, as pure definitions over the machine and ledger
 as the script reads them under its lock. `ADMIT_AWK` (Claims/Ledger.lean) is this function in awk; Ledger's `limit_*` and
 `held` are these definitions'. The names and shapes are the contract of the differential test (ClaimTests/Spec.lean). -/
 
@@ -62,18 +62,18 @@ def whole (m : Machine) : Bool := capC m ≥ m.ncpu && capM m ≥ m.total
 /-- Nothing but claims keeps an exclusive job off: no reservation, no unclaimed use past the noise floor. -/
 def quiet (m : Machine) : Bool := m.res == (0, 0) && outside m == 0
 
-/-- How long (s) a ticket blocked only by unclaimed use keeps its place before it yields (§2.2): our default, not the
+/-- How long (s) a ticket blocked only by unclaimed use keeps its place before it yields: our default, not the
 user's rule. -/
 def YIELD : Int := 600
 
 /-- It has been blocked only by unclaimed use for `YIELD` seconds. -/
 def yielded (m : Machine) (t : Ticket) : Bool := t.since.any (· + YIELD ≤ m.now)
 
-/-- Held: neither ahead of anyone nor head (§2.2, the user's Slurm-style rule of 2026-11-21). Only what the user set, what
+/-- Held: neither ahead of anyone nor head (the Slurm-style rule). Only what the user set, what
 can never fit, and the yield hold a ticket; unclaimed cores (`outside`) do not. A sized ticket: more cores than the cap less
 the reservation (`limC`), or more memory than it could have with every live claim ended (`freeM m + cm m = min (limM m)
 (avail + cm m)`: the cap, the reservation or low available memory, the 2026-11-15 rule kept for memory). An exclusive
-one: the reservation or a cap below the machine (§2.4). Either, once it has yielded. -/
+one: the reservation or a cap below the machine. Either, once it has yielded. -/
 def held (m : Machine) (t : Ticket) : Bool := yielded m t || match t.cores with
   | some c => c > limC m || t.mem > freeM m + cm m
   | none => !whole m || m.res != (0, 0)

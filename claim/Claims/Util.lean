@@ -1,5 +1,4 @@
-/-! The few string helpers `claim` needs, duplicated from swarm's `Util` so this package depends on nothing of swarm.
-shortcut: a dozen lines copied, merge them if swarm ever imports them from here. -/
+/-! The few string helpers `claim` needs. -/
 
 namespace Claims
 

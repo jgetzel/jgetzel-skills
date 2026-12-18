@@ -2,7 +2,7 @@ import Std.Time
 import Claims.Cli
 import Claims.Acquire
 
-/-! `claim`: compute claims for anything that wants a machine's cores, with or without swarm (`claim -h`). -/
+/-! `claim`: sized claims on a machine's cores and memory (`claim -h`). -/
 
 open Claims
 

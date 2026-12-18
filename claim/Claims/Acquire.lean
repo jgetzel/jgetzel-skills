@@ -1,6 +1,6 @@
 import Claims.Ledger
 
-/-! The claim loop of `swarm run` and `claim run`: try each usable machine, wait for room, give up when nothing can ever
+/-! The claim loop of `claim run`: try each usable machine, wait for room, give up when nothing can ever
 fit. -/
 
 namespace Claims
@@ -35,7 +35,7 @@ structure Ask where
   /-- a count or `all` (the whole machine, alone; `mem_kb` is then ignored) -/
   cores : String
   mem_kb : Int
-  /-- the expected wall time (s): what lets the request start before an older waiter (§2.2) -/
+  /-- the expected wall time (s): what lets the request start before an older waiter -/
   est : Option Int := none
   who : String
   cmd : String
