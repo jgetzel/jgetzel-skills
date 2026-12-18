@@ -25,5 +25,8 @@ structure Host (m : Type → Type) where
   /-- Of these pids, the running ones with their start times; none when the process table could not be read. -/
   procs : List Nat → m (Option (List (Nat × String)))
   store : Store m
+  /-- Runs a job with `env` on top of this one and the standard streams passed on: its exit code, 127 when it did not
+  start. -/
+  spawn : List String → List (String × Option String) → m UInt32
 
 end Claims

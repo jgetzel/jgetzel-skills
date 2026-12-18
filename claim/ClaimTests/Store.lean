@@ -1,5 +1,6 @@
 import ClaimTests.Fake
 import Claims.Store
+import Claims.Job
 
 /-! The ledger store: its file, its pure parts, and its ops on a fake world (the real lock and file, a clock and readings
 the test sets). The fixture's machine is an idle 8-core, 16G one. -/
@@ -33,6 +34,10 @@ def sampleLedger : Ledger :=
 #guard (Ledger.Op.parse ["try", "a", "1", "1", "-", "t", "0"]) matches .error { code := 2, .. }
 #guard (Ledger.Op.parse ["cap", "=", "-"]).toOption == some (.cap none (some none))
 #guard (Ledger.Op.parse ["bogus"]) matches .error { code := 2, .. }
+-- a try held by a pid, with the process table unreadable, is no answer but an error; one by a pid not running is refused
+def heldTry : Ledger.Op := .try_ { id := "a", cores := some 1, mem_kb := 0, holder := some 7, wait_s := 60, who := "w", cmd := "" }
+#guard (heldTry.apply {} (some IDLE) 0 none).2 == { out := "error the process table could not be read\n" }
+#guard (heldTry.apply {} (some IDLE) 0 (some [])).2.code == 2
 
 -- the readings: busy cores from two /proc/stat lines, macOS's vm_stat, process start times
 #guard Sample.busyOf 4 "cpu 100 0 100 800 0 0 0 0 0 0" "cpu 300 0 200 1000 0 0 0 0 0 0" == some 240
@@ -135,7 +140,8 @@ def test_store_dead_claims_are_not_counted (t : T) : IO Unit := do
   eq (← try_ w "n" "8") "ok 8 1024"
   eq ((← ledger w).claims.map (·.id)) ["n"]
   -- one running holder of several keeps a claim, past its expiry too
-  seed w fun l => { l with claims := [{ c "kept" with expires := some 1, holders := [⟨4343, "s"⟩, ⟨me, "self"⟩] }] }
+  let st := ((← w.live.get).lookup me).getD ""
+  seed w fun l => { l with claims := [{ c "kept" with expires := some 1, holders := [⟨4343, "s"⟩, ⟨me, st⟩] }] }
   has (← try_ w "m" "1") "wait 0 "
   eq ((← ledger w).claims.map (·.id)) ["kept"]
 
@@ -361,11 +367,20 @@ def test_store_this_machines_readings (t : T) : IO Unit := do
   let some ps ← (if System.Platform.isOSX then System.procsDarwin else System.procsLinux) [me, 999999999] | fail "no process table"
   eq (ps.map (·.1)) [me]
   unless ps.all (!·.2.isEmpty) do fail s!"start times {ps}"
-  if !System.Platform.isOSX && (← t.exec ["ps", "-o", "pid=,lstart=", "-p", toString me]).code == 0 then
+  if !System.Platform.isOSX && (← t.exec ["ps", "-o", "pid=", "-o", "lstart=", "-p", toString me]).code == 0 then
     let some ps ← System.procsDarwin [me, 999999999] | fail "no process table from ps"
     eq (ps.map (·.1)) [me]
 
+/-- The real Host's job: its exit code, the environment it is given on top of this one, and 127 for a command that is not
+there, run as `claim run` runs one. -/
+def test_store_the_real_host_runs_a_job (t : T) : IO Unit := do
+  let h := System.host (t.d ++ "/.state/claim")
+  eq (← h.spawn ["sh", "-c", s!"echo \"$X $HOME\" > {shquote (t.d ++ "/o")}; exit 7"] [("X", some "seen")]) 7
+  eq (strip (← readF [t.d, "o"])) s!"seen {(← IO.getEnv "HOME").getD ""}"
+  eq (← h.spawn ["sh", "-c", LOWPRIO_ARGV, "sh", t.d ++ "/no-such-command"] []) 127
+
 def tests : List Case := [
+  ("test_store_the_real_host_runs_a_job", test_store_the_real_host_runs_a_job),
   ("test_store_50_parallel_tries_grant_exactly_4", test_store_50_parallel_tries_grant_exactly_4),
   ("test_store_50_parallel_exclusive_tries_one_winner", test_store_50_parallel_exclusive_tries_one_winner),
   ("test_store_an_op_waits_for_the_lock_and_a_killed_holder_frees_it", test_store_an_op_waits_for_the_lock_and_a_killed_holder_frees_it),

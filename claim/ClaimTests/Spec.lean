@@ -1,15 +1,13 @@
 import ClaimTests.Harness
-import ClaimTests.Script
 import ClaimTests.Fake
 import Claims.Admit
 import Claims.Store
 
-/-! The `claims_spec` group: the shipped script against the model `Claims.Admit`. `admit_awk` runs `ADMIT_AWK` alone on 2000 generated cases,
-`script_try` runs `try` whole on 60 of them against a scratch ledger; both start with the desktop's case.
-`lock_exclusive` is the 50 claims at once against a stale lock. -/
+/-! The `claims_spec` group: the store's `try` against the admission rule `Claims.Admit` on 2000 generated cases, which start
+with the desktop's case. `store_oracle` runs each through the ledger file's text and the pure op, `store_try` runs 60 of
+them through the whole store; `cases_cover_the_rule` checks that the cases reach every region of the rule. -/
 
 namespace Claims.Tests.Spec
-open Claims.Tests.Script
 open Claims Claims.Admit Claims.Tests
 
 /-- A fixed-seed LCG (Knuth's MMIX constants): the same cases on every run. -/
@@ -131,27 +129,7 @@ def slurm : List (Machine × Req) :=
 /-- The desktop's case and the Slurm-style ones first, then 1994 generated ones. -/
 def cases : List (Machine × Req) := desktop :: (slurm ++ Id.run (((List.range 1994).mapM (fun _ => gen)).run' 20261115))
 
-/-- Hundredths as the script's `%.2f`. -/
-def hund (b : Int) : String := s!"{b / 100}.{if b % 100 < 10 then "0" else ""}{b % 100}"
-
 def optS (o : Option Int) (none_ : String) : String := o.elim none_ toString
-
-/-- A claim line, live (holder `t` past now), with `~est` when it has one. -/
-def claimLine (m : Machine) (c : Admit.Claim) : String :=
-  s!"{c.cores} {c.mem} t{m.now + 100000} {c.start} {c.est.elim "" (s!"~{·} ")}w cmd"
-
-def ticketLine (t : Admit.Ticket) : String := s!"{t.first} {optS t.cores "all"} {t.mem} {t.since.elim "" (s!"@{·} ")}w"
-
-/-- The awk's stdin. -/
-def input (m : Machine) : String :=
-  String.join (m.claims.map (s!"c {claimLine m ·}\n")) ++ String.join (m.tickets.map fun t => s!"q {t.id} {ticketLine t}\n")
-
-/-- The awk's `-v` variables, as `try` sets them. -/
-def vars (m : Machine) (r : Req) : List String :=
-  [s!"now={m.now}", s!"ncpu={m.ncpu}", s!"total={m.total}", s!"busy={hund m.busy}", s!"avail={m.avail}",
-   s!"capc={capC m}", s!"capm={capM m}", s!"resc={m.res.1}", s!"resm={m.res.2}", s!"limc={limC m}", s!"limm={limM m}",
-   s!"off={if m.off then 1 else 0}", s!"id={r.id}", s!"first={first m r}", s!"since={optS (ownSince m r) ""}", s!"cores={optS r.cores "all"}",
-   s!"mem={r.mem}", s!"est={optS r.est "-"}"].flatMap fun v => ["-v", v]
 
 def showClaim (c : Admit.Claim) : String := s!"⟨{c.cores}, {c.mem}, {c.start}, {repr c.est}⟩"
 def showTicket (t : Admit.Ticket) : String := s!"⟨{t.id.quote}, {t.first}, {repr t.cores}, {t.mem}, {repr t.since}⟩"
@@ -187,20 +165,6 @@ def regions (m : Machine) (r : Req) : List String :=
   (if ok && ahead && (head m r).any (·.cores.isNone) then ["backfill grant past an exclusive head"] else []) ++
   (if d matches .never .. then ["never"] else []) ++ (if d matches .off then ["off"] else [])
 
-def test_admit_awk (t : T) : IO Unit := do
-  -- one sh runs every case's awk: the program is $1, each case's lines a printf
-  let sh := String.join (cases.map fun (m, r) =>
-    s!"printf '{(input m).replace "\n" "\\n"}' | LC_ALL=C awk {" ".intercalate (vars m r)} \"$1\"\n")
-  put (t.d ++ "/cases.sh") sh
-  let out ← t.exec ["sh", t.d ++ "/cases.sh", ADMIT_AWK]
-  unless out.code == 0 && out.stderr.isEmpty do fail s!"the awk failed ({out.code}): {out.stderr}"
-  let got := splitlines out.stdout
-  eq got.length cases.length "one line per case"
-  for ((m, r), g) in cases.zip got do
-    let want := Admit.awkLine m r
-    unless g == want do
-      fail s!"ADMIT_AWK says {g.quote}, the model {want.quote}\n  case {showCase m r}\n  printf '{(input m).replace "\n" "\\n"}' | LC_ALL=C awk {" ".intercalate (vars m r)} \"$ADMIT_AWK\""
-
 /-- The cases reach every region of the rule, and the desktop's and the Slurm-style ones say what they did. -/
 def test_cases_cover_the_rule (_ : T) : IO Unit := do
   eq (Admit.decide desktop.1 desktop.2).line s!"ok 3 {12 * GiB}" "the desktop's case"
@@ -222,44 +186,6 @@ def test_cases_cover_the_rule (_ : T) : IO Unit := do
 def rows (m : Machine) : List String × List String :=
   ((m.claims.map fun c => s!"{c.cores} {c.mem} {c.start} {optS c.est "-"}").mergeSort (· ≤ ·),
    (m.tickets.map fun t => s!"{t.id} {t.first} {optS t.cores "all"} {t.mem} {optS t.since "-"}").mergeSort (· ≤ ·))
-
-/-- What `try` left in the ledger dir `d`, as `rows` shows it. -/
-def ledger (d : String) : IO (List String × List String) := do
-  let names (sub : String) : IO (List String) := do
-    let es ← System.FilePath.readDir (d ++ "/" ++ sub)
-    return (es.toList.map (·.fileName)).filter (!·.startsWith ".")
-  let cs ← (← names "claims").mapM fun f => do
-    let w := words (← IO.FS.readFile s!"{d}/claims/{f}")
-    let est := (w.getD 4 "").dropWhile (· == '~')
-    return s!"{w.getD 0 ""} {w.getD 1 ""} {w.getD 3 ""} {if (w.getD 4 "").startsWith "~" then est.toString else "-"}"
-  let ts ← (← names "queue").mapM fun f => do
-    let w := words (← IO.FS.readFile s!"{d}/queue/{f}")
-    let s := w.getD 3 ""
-    return s!"{f} {w.getD 0 ""} {w.getD 1 ""} {w.getD 2 ""} {if s.startsWith "@" then (s.drop 1).toString else "-"}"
-  return (cs.mergeSort (· ≤ ·), ts.mergeSort (· ≤ ·))
-
-def test_script_try (t : T) : IO Unit := do
-  -- the first 45 cases and the next 15 exclusive requests
-  let picked := cases.take 45 ++ ((cases.drop 45).filter (·.2.cores.isNone)).take 15
-  for ((m, r), i) in picked.zip (List.range picked.length) do
-    let d := s!"{t.d}/c{i}"
-    mkdir (d ++ "/claims"); mkdir (d ++ "/queue")
-    if m.cap != (none, none) then put (d ++ "/cap") s!"{optS m.cap.1 "-"} {optS m.cap.2 "-"}\n"
-    if m.res != (0, 0) then put (d ++ "/reserve") s!"{m.res.1} {m.res.2}\n"
-    if m.off then put (d ++ "/off") ""
-    for (c, j) in m.claims.zip (List.range m.claims.length) do put s!"{d}/claims/k{j}" (claimLine m c ++ "\n")
-    for q in m.tickets do put s!"{d}/queue/{q.id}" (ticketLine q ++ "\n")
-    put (d ++ "/stat") ("cpu  0 0 0 0 0 0 0 0 0 0\n" ++ String.join ((List.range m.ncpu.toNat).map fun k => s!"cpu{k} 0 0 0 0 0 0 0 0 0 0\n"))
-    put (d ++ "/meminfo") s!"MemTotal:       {m.total} kB\nMemAvailable:   {m.avail} kB\n"
-    let out ← t.exec ["sh", "-c", SCRIPT, "sh", "try", r.id, optS r.cores "all", toString r.mem, optS r.est "-", "t", "w", "cmd"]
-      [("SWARM_COMPUTE_DIR", some d), ("SWARM_COMPUTE_NOW", some (toString m.now)), ("SWARM_COMPUTE_BUSY", some (hund m.busy)),
-       ("SWARM_COMPUTE_STAT", some (d ++ "/stat")), ("SWARM_COMPUTE_MEM", some (d ++ "/meminfo"))]
-    let want := (Admit.decide m r).line
-    unless strip out.stdout == want do
-      fail s!"try says {(strip out.stdout).quote} ({out.code}, {out.stderr.quote}), the model {want.quote}\n  case {showCase m r}"
-    let got ← ledger d
-    unless got == rows (Admit.after m r) do
-      fail s!"try left {repr got}, the model {repr (rows (Admit.after m r))}\n  case {showCase m r}"
 
 /-- A case as a ledger: its claims timed far past now, its tickets expiring far past it. -/
 def toLedger (m : Machine) : Ledger :=
@@ -303,8 +229,7 @@ def test_store_try (t : T) : IO Unit := do
     unless rows (l.model (toSample m) m.now) == rows (Admit.after m r) do
       fail s!"try left {repr (rows (l.model (toSample m) m.now))}, the model {repr (rows (Admit.after m r))}\n  case {showCase m r}"
 
-def tests : List Case := [("admit_awk", test_admit_awk), ("script_try", test_script_try), ("cases_cover_the_rule", test_cases_cover_the_rule),
-  ("store_oracle", test_store_oracle), ("store_try", test_store_try),
-  ("lock_exclusive", Script.test_script_50_stale_lock_one_winner)]
+def tests : List Case := [("cases_cover_the_rule", test_cases_cover_the_rule), ("store_oracle", test_store_oracle),
+  ("store_try", test_store_try)]
 
 end Claims.Tests.Spec

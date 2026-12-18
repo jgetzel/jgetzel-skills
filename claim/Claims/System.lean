@@ -15,9 +15,9 @@ def sampleLinux : IO (Except String Sample) := do
     return Sample.linux a b (← IO.FS.readFile "/proc/meminfo")
   catch e => return .error (toString e)
 
-/-- A command's stdout; an error when it does not start or exits other than 0. -/
+/-- A command's stdout in the C locale; an error when it does not start or exits other than 0. -/
 def output (cmd : String) (args : Array String) : IO String := do
-  let r ← IO.Process.output { cmd, args, stdin := .null }
+  let r ← IO.Process.output { cmd, args, stdin := .null, env := #[("LC_ALL", some "C")] }
   if r.exitCode != 0 then throw (IO.userError s!"{cmd} exited with {r.exitCode}")
   return r.stdout
 
@@ -40,11 +40,14 @@ def procsLinux (pids : List Nat) : IO (Option (List (Nat × String))) := do
       | _ => return none
   return some live
 
-/-- macOS (and any `ps` with `lstart`): one `ps` for all the pids. It exits 1 when one of them has ended. -/
+/-- macOS (and any `ps` with `lstart`): one `ps` for all the pids, in the C locale so a start time reads the same from
+any caller. Each keyword gets its own `-o`, since BSD `ps` takes the rest of the argument as the header. It exits 1 when one
+of the pids has ended. -/
 def procsDarwin (pids : List Nat) : IO (Option (List (Nat × String))) := do
   if pids.isEmpty then return some []
   try
-    let r ← IO.Process.output { cmd := "ps", args := #["-o", "pid=,lstart=", "-p", ",".intercalate (pids.map toString)], stdin := .null }
+    let r ← IO.Process.output { cmd := "ps", args := #["-o", "pid=", "-o", "lstart=", "-p", ",".intercalate (pids.map toString)],
+                                stdin := .null, env := #[("LC_ALL", some "C")] }
     if r.exitCode > 1 then return none
     return some ((Sample.psStarts r.stdout).filter fun (p, _) => pids.contains p)
   catch _ => return none
@@ -95,5 +98,13 @@ def host (dir : System.FilePath) : Host IO where
   sample := if System.Platform.isOSX then sampleDarwin else sampleLinux
   procs := if System.Platform.isOSX then procsDarwin else procsLinux
   store := fileStore dir
+  spawn argv env := do
+    let some cmd := argv.head? | return 127
+    try
+      let child ← IO.Process.spawn { cmd, args := argv.tail.toArray, env := env.toArray }
+      child.wait
+    catch e =>
+      IO.eprintln s!"claim: {e}"
+      return 127
 
 end Claims.System

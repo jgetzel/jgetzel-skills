@@ -1,4 +1,3 @@
-import ClaimTests.Script
 import ClaimTests.Cli
 import ClaimTests.Config
 import ClaimTests.Ledger
@@ -14,7 +13,7 @@ open Claims Claims.Tests
 
 /-- Every test: the spec (a group), the name and the body. -/
 def all : List (String × String × (T → IO Unit)) :=
-  [("store_spec", Store.tests), ("script_spec", Script.tests), ("cli_spec", Cli.tests), ("claims_spec", Spec.tests), ("config_spec", Config.tests), ("json_spec", Claims.Tests.Json.tests)].flatMap fun (s, cs) => cs.map fun (n, f) => (s, n, f)
+  [("store_spec", Store.tests), ("cli_spec", Cli.tests), ("claims_spec", Spec.tests), ("config_spec", Config.tests), ("json_spec", Claims.Tests.Json.tests)].flatMap fun (s, cs) => cs.map fun (n, f) => (s, n, f)
 
 def main (args : List String) : IO UInt32 := do
   if let ["--hold-lock", f] := args then
