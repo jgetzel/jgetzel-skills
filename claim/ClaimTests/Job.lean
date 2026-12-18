@@ -220,7 +220,7 @@ def seedFar (t : T) (host id : String) : IO Unit := do
 /-- Whether a process runs, as this OS's process table says (a zombie does not). -/
 def running (pid : Nat) : IO Bool := return ((← System.procs [pid]).bind (·.lookup pid)).isSome
 
-/-- A job on another machine: its output here as it comes, its exit code claim's; its claim and record there are gone after. -/
+/-- A job on another machine: its output here as it comes, its exit code claim's; its claim there is gone after, its record stays. -/
 def test_remote_run_shows_the_jobs_output_and_code (t : T) : IO Unit := do
   let w ← World.new t
   farConfig t ["laptop"]
@@ -228,7 +228,7 @@ def test_remote_run_shows_the_jobs_output_and_code (t : T) : IO Unit := do
   eq r.code 6
   eq r.stdout s!"out-1 {t.d}/far/laptop\n"
   hasnt (← readF [t.d, "far", "laptop", "claim", "ledger"]) "\nc "
-  eq (← System.FilePath.readDir (t.d ++ "/far/laptop/claim/jobs")).size 0
+  eq (← System.FilePath.readDir (t.d ++ "/far/laptop/claim/jobs")).size 1
   eq (← rows w "c").length 0
 
 /-- The job on another machine is its own: a caller killed there leaves it running, and wait gives its code later. -/
@@ -239,14 +239,14 @@ def test_remote_job_outlives_its_caller (t : T) : IO Unit := do
   let p ← t.start [← bin, "run", "--claim", "f1@laptop", "--poll", "200ms", "--", "sh", "-c",
     s!"echo {"{"}claim} > {t.d}/started; while [ ! -e {t.d}/go ]; do sleep 0.05; done; exit 7"]
   until_ (exists_ (t.d ++ "/started"))
-  let id := strip (← readF [t.d, "started"])
-  eq id "f1"
+  eq (strip (← readF [t.d, "started"])) "f1"
+  let id := "f1.1"
   discard <| t.exec ["kill", "-9", toString p.pid]
   discard <| p.wait
   put (t.d ++ "/go") ""
   let r ← claim w ["wait", "--json", id ++ "@laptop"]
   eq r.code 7; eq r.stdout "{\"v\":1,\"state\":\"exited\",\"rc\":7}\n"
-  eq (← claim w ["wait", id ++ "@laptop"]).code 1
+  eq (← claim w ["wait", id ++ "@laptop"]).code 7
 
 /-- A claim on another machine given with `--keep --ttl` stays there timed anew; one that is gone there never runs the job,
 255; a command missing there is 127. -/
@@ -263,25 +263,47 @@ def test_remote_claim_kept_or_gone (t : T) : IO Unit := do
   let r ← claim w ["run", "--claim", "k1@laptop", "--", "no-such-command-claim"]
   eq r.code 127; has r.stderr "command not found"
 
-/-- A job whose supervisor is killed has no exit code: wait says it was lost, 255. -/
+/-- A job whose supervisor is killed while the job runs is not lost: wait goes on until the job's process group is gone,
+then says it was lost, 255, and it stays lost. -/
 def test_remote_a_killed_supervisor_is_lost (t : T) : IO Unit := do
   let w ← World.new t (now := ← realNow)
   let k := s!"s-{← IO.Process.getPID}-{← realNow}"
   discard <| claim w ["take", "--id", k]
   let r ← t.exec [← bin, "run", "--claim", k, "--detach", "--", "sh", "-c",
     "echo $$ > jobpid; while [ ! -e go ]; do sleep 0.05; done"] (cwd := some t.d)
-  eq r.code 0; eq r.stdout s!"{k}\n"
-  let some sp := (words (← readF [t.d, ".state", "claim", "jobs", k, "pid"])).head?.bind String.toNat? | fail "pid"
+  let jid := k ++ ".1"
+  eq r.code 0; eq r.stdout s!"{jid}\n"
+  let some sp := (words (← readF [t.d, ".state", "claim", "jobs", jid, "pid"])).head?.bind String.toNat? | fail "pid"
   until_ (exists_ (t.d ++ "/jobpid"))
+  let procs : Jobs.Procs := ⟨System.procs, System.groupAlive⟩
   try
     discard <| t.exec ["kill", "-9", toString sp]
     until_ do return !(← running sp)
-    let r ← t.exec [← bin, "wait", "--json", k]
-    eq r.code 255; eq r.stdout "{\"v\":1,\"state\":\"lost\",\"rc\":null}\n"; has r.stderr "was lost"
+    eq (← Jobs.state procs (t.d ++ "/.state/claim") jid) .running
+    let p ← t.start [← bin, "wait", "--json", jid]
+    eq (← Jobs.state procs (t.d ++ "/.state/claim") jid) .running
+    put (t.d ++ "/go") ""
+    eq (← p.wait) 255
+    has (← readF [t.d, "out"]) "{\"v\":1,\"state\":\"lost\",\"rc\":null}\n"
+    has (← readF [t.d, "out"]) s!"claim: job {jid} was lost"
+    eq (← Jobs.state procs (t.d ++ "/.state/claim") jid) .lost
   finally
+    put (t.d ++ "/go") ""
     let job := strip (← readF [t.d, "jobpid"])
     discard <| t.exec ["kill", "-9", job]
     until_ do return !(← running (job.toNat?.getD 0))
+
+/-- A claim kept for several detached runs has a job, with its own log and exit code, for each. -/
+def test_detach_twice_under_a_kept_claim_keeps_both_jobs (t : T) : IO Unit := do
+  let w ← World.new t
+  discard <| claim w ["take", "--id", "k"]
+  let a ← claim w ["run", "--claim", "k", "--keep", "--detach", "--", "sh", "-c", "echo one; exit 3"]
+  let b ← claim w ["run", "--claim", "k", "--keep", "--detach", "--", "sh", "-c", "echo two; exit 4"]
+  eq a.stdout "k.1\n"; eq b.stdout "k.2\n"
+  eq (← claim w ["wait", "k.1"]).code 3; eq (← claim w ["wait", "k.2"]).code 4
+  eq (← claim w ["log", "k.1"]).stdout "one\n"; eq (← claim w ["log", "k.2"]).stdout "two\n"
+  eq (← claim w ["wait", "k.1"]).code 3
+  eq (strip (← readF [w.dir, "jobs", "k.2", "claim"])) "k"
 
 /-- `--on any` places the job on a machine that has room for it. -/
 def test_remote_on_any_picks_a_machine_with_room (t : T) : IO Unit := do
@@ -329,9 +351,12 @@ def test_detach_then_log_then_wait (t : T) : IO Unit := do
   eq (← claim w ["log", id, "--from", "3"]).stdout s!"1\nsid{sp}\n"
   let r ← claim w ["wait", "--json", id]
   eq r.code 4; eq r.stdout "{\"v\":1,\"state\":\"exited\",\"rc\":4}\n"
-  eq (← exists_ (w.dir ++ "/jobs/" ++ id)) false
-  eq (← claim w ["wait", id]).code 1
-  eq (← claim w ["log", id]).code 1
+  eq (← exists_ (w.dir ++ "/jobs/" ++ id)) true
+  eq (← claim w ["wait", id]).code 4
+  eq (← claim w ["wait", "--json", id]).stdout "{\"v\":1,\"state\":\"exited\",\"rc\":4}\n"
+  eq (← claim w ["log", id, "--from", "3"]).stdout s!"1\nsid{sp}\n"
+  eq (← claim w ["wait", "nojob"]).code 1
+  eq (← claim w ["log", "nojob"]).code 1
   eq (← rows w "c").length 0
   -- a record that ended more than a week ago goes with the next op; a newer one stays
   for j in ["old", "new"] do
@@ -347,7 +372,7 @@ def test_detach_then_log_then_wait (t : T) : IO Unit := do
   let r ← claim w ["run", "--claim", "f3@laptop", "--detach", "--", "sh", "-c", "echo far; exit 9"]
   eq r.code 0
   let x := strip r.stdout
-  eq x "f3@laptop"
+  eq x "f3.1@laptop"
   eq (← claim w ["log", "-f", x]).stdout "far\n"
   eq (← claim w ["wait", x]).code 9
 
@@ -370,6 +395,7 @@ def tests : List Case := [
   ("test_remote_run_shows_the_jobs_output_and_code", test_remote_run_shows_the_jobs_output_and_code),
   ("test_remote_job_outlives_its_caller", test_remote_job_outlives_its_caller),
   ("test_remote_a_killed_supervisor_is_lost", test_remote_a_killed_supervisor_is_lost),
+  ("test_detach_twice_under_a_kept_claim_keeps_both_jobs", test_detach_twice_under_a_kept_claim_keeps_both_jobs),
   ("test_remote_claim_kept_or_gone", test_remote_claim_kept_or_gone),
   ("test_remote_on_any_picks_a_machine_with_room", test_remote_on_any_picks_a_machine_with_room),
   ("test_remote_a_missing_directory_is_refused", test_remote_a_missing_directory_is_refused),

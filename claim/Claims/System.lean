@@ -54,6 +54,48 @@ def procsDarwin (pids : List Nat) : IO (Option (List (Nat × String))) := do
     return some ((Sample.psStarts r.stdout).filter fun (p, _) => pids.contains p)
   catch _ => return none
 
+/-- Whether the process group `pgid` has a process: signal 0 to the group, sent by `sh`'s builtin `kill` (written `-s 0 --`, the form
+dash, bash and macOS's sh all take). -/
+def groupAlive (pgid : Nat) : IO Bool := do
+  if pgid ≤ 1 then return false
+  try
+    let r ← IO.Process.output { cmd := "sh", args := #["-c", "kill -s 0 -- -\"$1\" 2>/dev/null", "sh", toString pgid], stdin := .null }
+    return r.exitCode == 0
+  catch _ => return false
+
+/-- Sends the signal `sig` (`TERM`, `KILL`) to the process group `pgid`: whether `kill` delivered it. -/
+def signalGroup (sig : String) (pgid : Nat) : IO Bool := do
+  if pgid ≤ 1 then return false
+  try
+    let r ← IO.Process.output { cmd := "sh", args := #["-c", "kill -s \"$1\" -- -\"$2\" 2>/dev/null", "sh", sig, toString pgid], stdin := .null }
+    return r.exitCode == 0
+  catch _ => return false
+
+/-- Linux: each pid's group from /proc/<pid>/stat; a pid with none has ended. -/
+def pgidsLinux (pids : List Nat) : IO (Option (List (Nat × Nat))) := do
+  let mut live := []
+  for p in pids do
+    try
+      if let some g := Sample.statPgrp (← IO.FS.readFile s!"/proc/{p}/stat") then live := live ++ [(p, g)]
+    catch e =>
+      match e with
+      | .noFileOrDirectory .. | .noSuchThing .. => pure ()
+      | _ => return none
+  return some live
+
+/-- macOS: one `ps` of every process, kept to the pids asked for. -/
+def pgidsDarwin (pids : List Nat) : IO (Option (List (Nat × Nat))) := do
+  if pids.isEmpty then return some []
+  try
+    let r ← IO.Process.output { cmd := "ps", args := #["-A", "-o", "pid=", "-o", "pgid="], stdin := .null }
+    if r.exitCode != 0 then return none
+    return some ((Sample.psGroups r.stdout).filter fun (p, _) => pids.contains p)
+  catch _ => return none
+
+/-- Of these pids, the running ones with their process groups, as this OS reads them. -/
+def pgids (pids : List Nat) : IO (Option (List (Nat × Nat))) :=
+  if System.Platform.isOSX then pgidsDarwin pids else pgidsLinux pids
+
 /-- Of these pids, the running ones with their start times, as this OS reads them. -/
 def procs (pids : List Nat) : IO (Option (List (Nat × String))) :=
   if System.Platform.isOSX then procsDarwin pids else procsLinux pids
@@ -61,13 +103,13 @@ def procs (pids : List Nat) : IO (Option (List (Nat × String))) :=
 /-- The ledger in `dir`: the file `ledger`, rewritten whole (a temporary file renamed over it) under an exclusive `flock`
 of the file `lock`, which also covers removing the old records of detached jobs (`Jobs.prune`). The kernel drops the lock when its holder dies; the handle is kept to the end, since dropping it would
 close the file and with it the lock. -/
-def fileStore (dir : System.FilePath) : Store IO where
+def fileStore (dir : System.FilePath) (ps : Jobs.Procs := ⟨procs, groupAlive⟩) : Store IO where
   withLock f := do
     IO.FS.createDirAll dir
     let lk ← IO.FS.Handle.mk (dir / "lock") .append
     lk.lock
     try
-      Jobs.prune procs dir.toString (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.val
+      Jobs.prune ps dir.toString (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.val
       let p := dir / "ledger"
       let txt ← if ← p.pathExists then IO.FS.readFile p else pure ""
       let (new, a) ← f txt
@@ -123,6 +165,30 @@ def whichIn (path cmd : String) : IO (Option String) := do
     let p := (if d.isEmpty then "." else d) ++ "/" ++ cmd
     if ← isFile p then return some p
   return none
+
+/-- The plugins in the search path `path`: for each name, the first executable file `claim-<name>`, in the path's order. -/
+def pluginsIn (path : String) : IO (List (String × String)) := do
+  let mut found : List (String × String) := []
+  for d in path.splitOn ":" do
+    let dir : System.FilePath := if d.isEmpty then "." else d
+    let entries ← try dir.readDir catch _ => pure #[]
+    let names := (entries.map (·.fileName)).qsort (· < ·)
+    for fileName in names do
+      let some name := if fileName.startsWith "claim-" then some (fileName.drop 6).toString else none | continue
+      if !Claims.okPluginName name || found.any (·.1 == name) then continue
+      let p := (dir / fileName).toString
+      let isFile ← try pure ((← System.FilePath.metadata p).type != .dir) catch _ => pure false
+      if isFile && (← succeeds ["test", "-x", p]) then found := found ++ [(name, p)]
+  return found
+
+/-- Runs a file with the standard streams and the environment passed on. -/
+def execFile (path : String) (args : List String) : IO UInt32 := do
+  try
+    let c ← IO.Process.spawn { cmd := path, args := args.toArray }
+    return (← c.wait)
+  catch e =>
+    IO.eprintln s!"claim: {path}: {e}"
+    return 127
 
 /-- `whichIn` on PATH, the search path the job is started with. -/
 def which (cmd : String) : IO (Option String) := do
@@ -213,10 +279,15 @@ def host (dir : System.FilePath) (config : Option String) (self : List String :=
   now := return (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.val
   sample := if System.Platform.isOSX then sampleDarwin else sampleLinux
   procs := procs
+  group := groupAlive
+  pgids := pgids
+  signalGroup := signalGroup
   store := fileStore dir
   config := config
   caps := caps
   found cmd := return (← which cmd).isSome
+  plugins := do pluginsIn ((← IO.getEnv "PATH").getD "")
+  exec := execFile
   spawn := spawnJob
   ancestors := ancestors
   detach := detachArgv

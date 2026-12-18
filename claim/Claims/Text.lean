@@ -47,6 +47,10 @@ def splitlines (s : String) : List String :=
   let l := s.splitOn "\n"
   if s.endsWith "\n" then l.dropLast else l
 
+/-- Whether `s` is a plugin's name: lower case letters, digits and `-`, not starting with `-`. -/
+def okPluginName (s : String) : Bool :=
+  !s.isEmpty && !s.startsWith "-" && s.all fun c => (c.isLower && c.toNat < 128) || (c.isDigit && c.toNat < 128) || c == '-'
+
 /-- As is when only `[A-Za-z0-9@%+=:,./_-]`, else single-quoted. -/
 def shquote (s : String) : String :=
   if s != "" && s.toList.all (fun c => c.isAlphanum || "@%+=:,./_-".contains c) then s

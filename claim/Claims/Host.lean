@@ -31,6 +31,12 @@ structure Host (m : Type → Type) where
   sample : m (Except String Sample)
   /-- Of these pids, the running ones with their start times; none when the process table could not be read. -/
   procs : List Nat → m (Option (List (Nat × String)))
+  /-- Whether the process group with this id has a process. -/
+  group : Nat → m Bool
+  /-- Of these pids, the running ones with their process groups; none when the process table could not be read. -/
+  pgids : List Nat → m (Option (List (Nat × Nat)))
+  /-- Sends a signal (`TERM`, `KILL`) to a process group: whether it was delivered. -/
+  signalGroup : String → Nat → m Bool
   store : Store m
   /-- The default settings file (none: neither XDG_CONFIG_HOME nor HOME is set). -/
   config : Option String
@@ -57,5 +63,10 @@ structure Host (m : Type → Type) where
   caps : m Wrap.Caps
   /-- Whether a command word names a file to run, as execvp finds it. -/
   found : String → m Bool
+  /-- The plugins on PATH: for each name, the first executable file `claim-<name>` (`[a-z0-9-]+`), in PATH's order. -/
+  plugins : m (List (String × String))
+  /-- Runs a file with these arguments, the standard streams and the environment passed on: its exit code, 127 when it did
+  not start. -/
+  exec : String → List String → m UInt32
 
 end Claims

@@ -85,6 +85,13 @@ def waitKey (s : String) : String := String.ofList (s.toList.filter fun c => !c.
 def Ls.claimWhat (l : Ls) (c : Claim) : String :=
   if c.cores ≥ l.ncpu then "the whole machine" else s!"{c.cores} cores {gi c.mem_kb}G"
 
+/-- What a machine's drain comes to at `now`: none when it is not draining; drained once no claim is left. -/
+def Ls.drainWord (l : Ls) (now : Int) : Option String :=
+  l.drain.map fun d =>
+    if l.claims.isEmpty then "drained"
+    else if now < d then s!"draining, deadline in {span (d - now)}"
+    else "past its drain deadline, stopping its claims"
+
 /-- The lines that show a machine. -/
 def render (name : String) (l : Ls) (now : Int) : List String :=
   let cc := (l.claims.map (·.cores)).sum
@@ -92,8 +99,9 @@ def render (name : String) (l : Ls) (now : Int) : List String :=
   let m := l.model now
   let resC := if l.res_cores > 0 then s!"{l.res_cores} reserved, " else ""
   let resM := if l.res_mem_kb > 0 then s!"{gi l.res_mem_kb}G reserved, " else ""
-  if l.off && l.claims.isEmpty && l.queue.isEmpty then [s!"{name}: off"] else
-  [s!"{name}: {if l.off then "off, " else ""}{cc} of {Admit.limC m} cores claimed (cap {l.cap_cores} of {l.ncpu}, {resC}{fixed l.busy 1} busy), " ++
+  let drain := (l.drainWord now).elim "" (· ++ ", ")
+  if l.off && l.claims.isEmpty && l.queue.isEmpty then [s!"{name}: off" ++ (l.drainWord now).elim "" (s!" ({·})")] else
+  [s!"{name}: {if l.off then "off, " else ""}{drain}{cc} of {Admit.limC m} cores claimed (cap {l.cap_cores} of {l.ncpu}, {resC}{fixed l.busy 1} busy), " ++
     s!"{gi cm} of {gi (Admit.limM m)}G claimed ({resM}{gi l.avail_kb}G available)"] ++
   l.claims.map (fun c => s!"  {c.who}   {c.cores} cores  {gi c.mem_kb}G  {span (now - c.start)}{c.est.elim "" fun e => s!" of ~{span e}"}  {c.cmd}") ++
   l.queue.map fun q =>
@@ -111,6 +119,7 @@ def Ls.json (l : Ls) (now : Int) : Json :=
     ("claims", .arr (l.claims.toArray.map fun c => Json.mkObj [("cmd", .str c.cmd), ("cores", .int c.cores),
       ("est_s", .intOrNull c.est), ("holder", .str c.holder), ("id", .str c.id), ("mem_kb", .int c.mem_kb),
       ("start", .int c.start), ("who", .str c.who)])),
+    ("drain_deadline", .intOrNull l.drain), ("draining", .bool (l.drain.isSome && !l.claims.isEmpty)),
     ("limit_cores", .int (Admit.limC m)), ("limit_mem_kb", .int (Admit.limM m)), ("ncpu", .int l.ncpu), ("off", .bool l.off),
     ("queue", .arr (l.queue.toArray.map fun q => Json.mkObj [("cores", .int (q.cores.getD l.ncpu)),
       ("exclusive", .bool q.cores.isNone), ("first", .int q.first), ("held", .bool !(l.whyHeld now q).isEmpty),

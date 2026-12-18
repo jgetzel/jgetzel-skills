@@ -42,10 +42,13 @@ structure Ls where
   /-- the reservation, clamped to the machine -/
   res_cores : Int := 0
   res_mem_kb : Int := 0
+  /-- when the machine's drain stops its claims -/
+  drain : Option Int := none
   claims : List Claim := []
   queue : List Ticket := []
 
-/-- The text of `claim op <machine> ls`. -/
+/-- The text of `claim op <machine> ls`: the machine's line, a `drain <deadline>` line while draining, a `c` line per claim and a
+`q` line per ticket (see `Ls.text`). -/
 def parseLs (s : String) : Option Ls := do
   let ls := splitlines s
   let [a, b, c, d, e, f, g, h, i] := words (← ls.head?) | none
@@ -68,12 +71,14 @@ def parseLs (s : String) : Option Ls := do
         | [] => pure (none, [])
       let [w] := rest | none
       r := { r with queue := r.queue ++ [{ id := i, first := ← parseInt x, cores, mem_kb := ← parseInt z, since, who := w }] }
+    | ["drain", d] => r := { r with drain := parseInt d }
     | _ => pure ()
   return r
 
-/-- The text `parseLs` reads: the machine's line, then a `c` line per claim and a `q` line per ticket. -/
+/-- The text `parseLs` reads. -/
 def Ls.text (l : Ls) : String :=
   s!"{l.ncpu} {fixed l.busy 2} {l.total_kb} {l.avail_kb} {l.cap_cores} {l.cap_mem_kb} {if l.off then 1 else 0} {l.res_cores} {l.res_mem_kb}\n" ++
+  l.drain.elim "" (s!"drain {·}\n") ++
   String.join (l.claims.map fun c => s!"c {c.id} {c.cores} {c.mem_kb} {c.holder} {c.start} {c.est.elim "" (s!"~{·} ")}{c.who} {c.cmd}\n") ++
   String.join (l.queue.map fun q => s!"q {q.id} {q.first} {q.cores.elim "all" toString} {q.mem_kb} {q.since.elim "" (s!"@{·} ")}{q.who}\n")
 

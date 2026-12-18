@@ -26,6 +26,8 @@ structure World where
   caps : IO.Ref Wrap.Caps
   /-- the argv of every job spawned, in order -/
   spawned : IO.Ref (List (List String))
+  /-- every signal sent to a process group, in order: the signal and the group -/
+  signalled : IO.Ref (List (String × Nat))
   out : IO.Ref String
   err : IO.Ref String
   /-- the built `claim`, next to claim-tests -/
@@ -39,7 +41,7 @@ def World.new (t : T) (name := "claim") (now : Int := 1000000) : IO World := do
   return { dir := s!"{t.d}/.state/{name}", home := t.d, now := ← IO.mkRef now, sample := ← IO.mkRef IDLE,
            fails := ← IO.mkRef 0, live := ← IO.mkRef [(pid, start)],
            caps := ← IO.mkRef { systemdRun := false, ionice := false, os := if System.Platform.isOSX then .darwin else .linux },
-           spawned := ← IO.mkRef [], out := ← IO.mkRef "", err := ← IO.mkRef "",
+           spawned := ← IO.mkRef [], signalled := ← IO.mkRef [], out := ← IO.mkRef "", err := ← IO.mkRef "",
            bin := ((← IO.appPath).parent.getD ".").toString ++ "/claim" }
 
 /-- The same world with its own stdout and stderr. -/
@@ -52,6 +54,11 @@ def jobVars : List String :=
 def World.env (w : World) : IO (List (String × Option String)) := do
   return [("PATH", some (w.home ++ "/bin:" ++ (← IO.getEnv "PATH").getD "")), ("XDG_STATE_HOME", some (w.home ++ "/.state")),
     ("XDG_CONFIG_HOME", some (w.home ++ "/.config"))] ++ jobVars.map (·, none)
+
+/-- The world's processes as the jobs' records see them: the table the test keeps, a group living while a process of its id does. -/
+def World.procs (w : World) : Jobs.Procs :=
+  ⟨fun pids => do return some ((← w.live.get).filter fun (p, _) => pids.contains p),
+   fun g => do return (← w.live.get).any (·.1 == g)⟩
 
 def World.host (w : World) : Host IO where
   run argv := do
@@ -75,10 +82,15 @@ def World.host (w : World) : Host IO where
       return .error "the fake reading failed"
     return .ok (← w.sample.get)
   procs pids := do return some ((← w.live.get).filter fun (p, _) => pids.contains p)
-  store := System.fileStore w.dir
+  group := w.procs.group
+  pgids pids := do return some ((← w.live.get).filterMap fun (p, _) => if pids.contains p then some (p, p) else none)
+  signalGroup sig g := do w.signalled.modify (· ++ [(sig, g)]); return true
+  store := System.fileStore w.dir w.procs
   config := some (w.home ++ "/.config/claim/config.toml")
   caps := w.caps.get
   found cmd := do return (← System.whichIn (w.home ++ "/bin:" ++ (← IO.getEnv "PATH").getD "") cmd).isSome
+  plugins := do System.pluginsIn (w.home ++ "/bin:" ++ (← IO.getEnv "PATH").getD "")
+  exec := System.execFile
   spawn j := do
     w.spawned.modify (· ++ [j.argv])
     let some cmd := j.argv.head? | return 127

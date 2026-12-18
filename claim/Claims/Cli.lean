@@ -4,6 +4,8 @@ import Claims.View
 import Claims.Acquire
 import Claims.Wrap
 import Claims.Jobs
+import Claims.Drain
+import Claims.Skill
 
 /-! `claim`'s commands: the show, `cap`, `reserve`, `off` and `on` over the machines' ledgers, `run`, and `op`, the ledger
 ops `claim` runs on other machines. -/
@@ -19,9 +21,28 @@ def help : String := "claim: sized claims on a machine's cores and memory (ledge
   claim cap <machine|here> [--cores N|all] [--mem G|all]   the most that claims may take (all: no cap)
   claim reserve <machine|here> <cores> [--mem G]   the part of the machine kept for you, now: claims wait for the rest;
                                                    states the whole reservation, so `reserve here 0` lifts it
-  claim off|on <machine|here>                      refuses every claim / allows them again
+  claim --skill                                    prints a manual for agents: when to run a command under claim, how, and what
+                                                   the exit codes mean (claim installs it nowhere)
+  claim help [NAME]                                this help; of a plugin, its own (claim-NAME --help)
+  claim <name> …                                   when <name> is no command here, nor here or a configured machine: runs the
+                                                   first executable claim-<name> on PATH ([a-z0-9-]+), its output, input and
+                                                   exit code as they are, with the same environment; a plugin never replaces a
+                                                   command here; claim -h lists the plugins on PATH
+  claim off|on <machine|here>                      refuses every claim / allows them again (on also ends a drain)
+  claim version [--json]                           claim's version and its wire version (--version: the same)
+  claim drain <machine|here> [--deadline D] [--grace D] [--poll D] [--json]
+                                                   turns the machine off, with its drain and deadline in its ledger (claim
+                                                   shows them), and waits for its claims to end; at the deadline (D: a duration
+                                                   such as 10m, or the next HH:MM on the machine's clock; default 10m) it stops
+                                                   the claims left, TERM to the process groups of their holders, KILL after
+                                                   --grace (default 30s). A claim run or job stopped that way exits 75, and
+                                                   wait says drained. It runs on the machine itself (through its transport);
+                                                   the machine stays off until claim on, even if the drain is killed (then
+                                                   nothing enforces the deadline); claim on while it waits ends it (exit 1),
+                                                   as do claims still held after KILL. Progress goes to stderr, --poll is how
+                                                   often it looks (1s)
   claim run [--on M|any] [--claim ID[@M] [--keep] [--ttl D]] [--dir D] [--detach] [--cores N|all] [--mem SIZE]
-            [--est S] [--who NAME] [--poll D] [--steady D] [--no-nice] [--no-limit] -- <cmd…>
+            [--est S] [--who NAME] [--poll D] [--steady D] [--no-nice] [--no-limit] [--json] -- <cmd…>
                                                    claims here (the settings' cores and mem, by default 2 cores, 2G), waits,
                                                    runs the command at the lowest priority (--no-nice: not) and, where a
                                                    systemd user scope works, held to the claimed memory (--no-limit: not),
@@ -41,7 +62,9 @@ def help : String := "claim: sized claims on a machine's cores and memory (ledge
                                                    the idlest that has room), in --dir there (else this directory's path,
                                                    which must exist there; no files are copied); its output and exit code
                                                    come here, and the job runs on if this ends. --detach: the job runs
-                                                   apart, its output kept; prints its id (ID@M on another machine)
+                                                   apart, its output kept; prints the job's id (JOB@M on another machine),
+                                                   which is its own: a claim kept for several --detach runs has a job each;
+                                                   --json (only with --detach): {v,machine,claim,job}
   claim take [--on M|any] [--cores N|all] [--mem SIZE] [--est S] [--ttl D] [--who NAME] [--id ID] [--no-wait] [--json]
                                                    claims as run does and holds the claim for --ttl (15m) with no process:
                                                    prints `here <id>`. --no-wait: one try, which leaves a ticket where it
@@ -49,16 +72,18 @@ def help : String := "claim: sized claims on a machine's cores and memory (ledge
                                                    waiting, never or off (255), or `here <id>` when granted
   claim renew ID[@M] [--ttl D]                     times the claim for --ttl (15m) from now
   claim drop ID[@M]                                ends the claim (1: there is none)
-  claim wait ID[@M] [--json]                       waits for a detached job; exits with its code, 255 when it was lost
-                                                   (its supervisor ended without one); JSON {v,state: exited|lost,rc}
-  claim log ID[@M] [-f] [--from N]                 a detached job's output (from byte N); -f: followed until the job ends
+  claim wait JOB[@M] [--json]                      waits for a detached job; exits with its code, as often as it is asked
+                                                   (a record stays a week); 255 when it was lost (its supervisor and process
+                                                   group ended without one; one that outlives its supervisor is waited for);
+                                                   JSON {v,state: exited|drained|lost,rc}
+  claim log JOB[@M] [-f] [--from N]                a detached job's output (from byte N); -f: followed until the job ends
   claim op <machine|here> <try|drop|hold|unhold|held|renew|ls|cap|reserve|off|on> <args…>
-                                                   a ledger op, its output as is after a first line `claim-op 2` (exit 1:
+                                                   a ledger op, its output as is after a first line `claim-op 3` (exit 1:
                                                    failed or no answer, 2: bad args, 3: no such claim)
 
 Every command takes --config FILE. A machine is `here` or one the settings name (`machines`, [machine.NAME] tables); an op
-on one runs `<transport> <remote> op here --wire 2 …`, by default
-`ssh -o BatchMode=yes -o ConnectTimeout=5 NAME claim op here --wire 2 …`."
+on one runs `<transport> <remote> op here --wire 3 …`, by default
+`ssh -o BatchMode=yes -o ConnectTimeout=5 NAME claim op here --wire 3 …`."
 
 /-- Dies with `claim: e`, exit 1. -/
 def die (h : Host IO) (e : String) : ExceptT UInt32 IO α := do h.err s!"claim: {e}"; throw 1
@@ -215,27 +240,31 @@ def runJob (h : Host IO) (s : Config.Settings) (caps : Wrap.Caps) (g : Wrap.Gran
       if let some ru := o.resetFailed then discard <| h.run ["systemctl", "--user", "reset-failed", ru]
   return rc
 
-/-- Starts `job` under the claim `g` here, in `dir`, detached: a supervisor (`claim supervise`) in its own session holds the
-claim, runs the job with its output in the job's `log`, ends its part in the claim as `leave` does and then writes the
-job's exit code to `rc`, so a job `wait` saw end has left its claim. Its pid and start time are in `pid` before this returns. -/
+/-- The world's processes as `Jobs.state` asks about them. -/
+def jobProcs (h : Host IO) : Jobs.Procs := ⟨h.procs, h.group⟩
+
+/-- Starts `job` under the claim `g` here, in `dir`, detached, as a job of its own (`Jobs.create`): a supervisor
+(`claim supervise`) in its own session holds the claim, runs the job with its output in the job's `log`, ends its part in the
+claim as `leave` does and then writes the job's exit code to `rc`, so a job `wait` saw end has left its claim. Its pid and
+start time are in `pid` before this returns. The job's id. -/
 def detachJob (h : Host IO) (s : Config.Settings) (caps : Wrap.Caps) (g : Wrap.Grant) (job : List String) (scope : Bool)
-    (dir : String) (keep : Bool) (ttl : Int) : ExceptT UInt32 IO Unit := do
-  let d := Jobs.dir h.dir g.id
-  match ← (Jobs.state h.procs h.dir g.id : IO _) with
-  | .running => die h s!"claim {g.id} already runs a detached job"
-  | .none => pure ()
-  | _ => IO.FS.removeDirAll d
-  IO.FS.createDirAll d
+    (dir : String) (keep : Bool) (ttl : Int) : ExceptT UInt32 IO String := do
+  let jid ← (Jobs.create h.dir g.id : IO _)
+  let d := Jobs.dir h.dir jid
+  IO.FS.writeFile (d ++ "/claim") (g.id ++ "\n")
   IO.FS.writeFile (d ++ "/cmd") (" ".intercalate job ++ "\n")
   IO.FS.writeFile (d ++ "/log") ""
   let w := Wrap.wrap caps { s with limit := s.limit && scope } g job
-  let argv := h.self ++ ["supervise", "--id", g.id, "--mem", toString g.memKib, "--ttl", toString ttl] ++
+  let argv := h.self ++ ["supervise", "--id", g.id, "--job", jid, "--mem", toString g.memKib, "--ttl", toString ttl] ++
     (w.unit.elim [] fun u => ["--unit", u]) ++ (if keep then ["--keep"] else []) ++
     ["--", "sh", "-c", "exec \"$@\" >>\"$0\" 2>&1", d ++ "/log"] ++ w.argv
-  let some sp ← (h.detach argv dir : IO _) | die h "the job's supervisor did not start"
+  let some sp ← (h.detach argv dir : IO _) | do
+    try IO.FS.removeDirAll d catch _ => pure ()
+    die h "the job's supervisor did not start"
   discard <| (callReply h Via.hereOnly none ["hold", g.id, toString sp] : IO _)
   let st := ((← h.procs [sp]).bind (·.lookup sp)).getD "-"
   Jobs.writeWhole (d ++ "/pid") s!"{sp} {st}\n"
+  return jid
 
 /-- The flags of a sized request, as `run` and `take` take them. -/
 def sizeFlags : List String := ["--cores", "--mem", "--est", "--who", "--poll", "--steady", "--config", "--on", "--ttl", "--wire"]
@@ -301,12 +330,24 @@ def File.ref (f : File) (x : String) : Except String (String × Option String) :
   | _ => .error s!"not a claim id: {x}"
 
 /-- Ends this process's part in claim `id` here, which it holds: when no other process holds it, it is dropped, or with
-`keep` timed for `ttl` seconds from now. -/
-def leave (h : Host IO) (id : String) (pid : Nat) (keep : Bool) (ttl : Int) : IO Unit := do
-  let r ← callReply h Via.hereOnly none ["unhold", id, toString pid]
-  if r.code != 0 || strip r.out != "0" then return
-  if keep then discard <| callReply h Via.hereOnly none ["renew", id, toString ttl]
-  else release h Via.hereOnly none id
+`keep` timed for `ttl` seconds from now, in the same step that takes this holder off (a claim the drain stopped is dropped). Whether the claim was stopped by the drain. -/
+def leave (h : Host IO) (id : String) (pid : Nat) (keep : Bool) (ttl : Int) : IO Bool := do
+  let r ← callReply h Via.hereOnly none (["unhold", id, toString pid] ++ if keep then [toString ttl] else [])
+  if r.code != 0 then return false
+  let [live, stopped] := words r.out | return false
+  if live == "0" && (!keep || stopped == "1") then release h Via.hereOnly none id
+  return stopped == "1"
+
+/-- The exit code of a `claim run` or supervisor whose claim the drain stopped. -/
+def DRAINED : UInt32 := 75
+
+/-- What `run --detach` prints of the job it started under claim `claim`: its id (`JOB@M` on another machine), or its JSON. -/
+def detached (json : Bool) (mach : Option String) (claim job : String) : String :=
+  if json then
+    (Json.mkObj [("v", .int JSON_VERSION), ("machine", .str (nameOf mach)), ("claim", .str claim), ("job", .str job)]).compress
+  else match mach with
+    | some m => s!"{job}@{m}"
+    | none => job
 
 /-- How often a remote run tries to reattach to its job before it gives up. -/
 def TRIES : Nat := 5
@@ -347,6 +388,7 @@ def waitAnswer (out : String) : Option Jobs.State := do
   let j ← (Json.parse (strip out)).toOption
   match (← j.get? "state").str? with
   | "exited" => return .exited (← (← j.get? "rc").int?)
+  | "drained" => return .drained
   | "lost" => return .lost
   | _ => none
 
@@ -366,19 +408,23 @@ def remoteWait (h : Host IO) (there : List String → List String) (m id : Strin
     h.sleep pollMs
   return .lost
 
-/-- A job's end as `wait` says it: its exit code, 255 for a lost one, with a stderr line. -/
+/-- A job's end as `wait` says it: its exit code, 75 for one the drain stopped, 255 for a lost one, with a stderr line. -/
 def ended (h : Host IO) (id : String) (st : Jobs.State) (json : Bool) : IO UInt32 := do
   match st with
   | .exited rc =>
     if json then h.out (Json.mkObj [("v", .int JSON_VERSION), ("state", .str "exited"), ("rc", .int rc)]).compress
     return rc.toNat.toUInt32
+  | .drained =>
+    if json then h.out (Json.mkObj [("v", .int JSON_VERSION), ("state", .str "drained"), ("rc", .int DRAINED.toNat)]).compress
+    h.err s!"claim: job {id} was stopped: its machine was drained"
+    return DRAINED
   | _ =>
     if json then h.out (Json.mkObj [("v", .int JSON_VERSION), ("state", .str "lost"), ("rc", .null)]).compress
     h.err s!"claim: job {id} was lost: its supervisor ended without its exit code"
     return 255
 
-/-- Runs `cmd` on `m` under its claim `id`: `claim run --claim id --dir dir --detach` there, then, unless `--detach`, its
-log followed and its exit code. A claim that this run `took` is dropped when the job does not start. -/
+/-- Runs `cmd` on `m` under its claim `id`: `claim run --claim id --dir dir --detach` there, which answers the job's id, then,
+unless `--detach`, its log followed and its exit code. A claim that this run `took` is dropped when the job does not start. -/
 def remoteRun (h : Host IO) (r : Request) (fl : Args.Flags) (m id : String) (cmd : List String) (dir : String)
     (took : Bool) : ExceptT UInt32 IO UInt32 := do
   let there ← orDie h (r.f.there r.o m)
@@ -386,7 +432,8 @@ def remoteRun (h : Host IO) (r : Request) (fl : Args.Flags) (m id : String) (cmd
     (if fl.has "--keep" then ["--keep", "--ttl", s!"{r.ttl}s"] else [])
   let started ← (h.run (there (["run", "--wire", toString PROTOCOL, "--claim", id, "--dir", dir, "--detach"] ++ pass ++
     ["--"] ++ cmd)) : IO _)
-  unless started.any fun (c, out) => c == 0 && strip out == id do
+  let jid := started.bind fun (c, out) => if c == 0 && Ledger.okId (strip out) then some (strip out) else none
+  let some jid := jid | do
     if took then (release h (r.f.via r.o) (some m) id : IO Unit)
     h.err s!"claim: {m}: the job did not start"
     match started with
@@ -394,10 +441,10 @@ def remoteRun (h : Host IO) (r : Request) (fl : Args.Flags) (m id : String) (cmd
     | some (255, _) => throw 255
     | _ => throw 1
   if fl.has "--detach" then
-    h.out s!"{id}@{m}"
+    h.out (detached (fl.has "--json") (some m) id jid)
     return 0
-  relayLog h there m id true r.s.pollMs.toNat
-  return ← (ended h s!"{id}@{m}" (← remoteWait h there m id r.s.pollMs.toNat) false : IO _)
+  relayLog h there m jid true r.s.pollMs.toNat
+  return ← (ended h s!"{jid}@{m}" (← remoteWait h there m jid r.s.pollMs.toNat) false : IO _)
 
 /-- `claim run [--on M|any] [--claim ID[@M]] [--keep] [--ttl D] [--dir D] [--detach] [--cores N|all] [--mem SIZE] [--est S]
 [--who NAME] [--poll D] [--steady D] [--no-nice] [--no-limit] [--config FILE] -- cmd…`. With `--claim`, the command runs
@@ -406,13 +453,14 @@ Either way it neither claims nor waits, and drops the claim at the end only when
 times it for `--ttl`). On another machine the command runs detached there and is followed from here. -/
 def runCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 := do
   let (opts, cmd) := (args.takeWhile (· != "--"), (args.dropWhile (· != "--")).drop 1)
-  let usage := "usage: claim run [--on M|any] [--claim ID[@M]] [--keep] [--ttl D] [--dir D] [--detach] [--cores N|all] [--mem SIZE] [--est S] [--who NAME] [--poll D] [--steady D] [--no-nice] [--no-limit] [--config FILE] -- <cmd…>"
+  let usage := "usage: claim run [--on M|any] [--claim ID[@M]] [--keep] [--ttl D] [--dir D] [--detach] [--cores N|all] [--mem SIZE] [--est S] [--who NAME] [--poll D] [--steady D] [--no-nice] [--no-limit] [--json] [--config FILE] -- <cmd…>"
   if cmd.isEmpty then bad h usage
-  let (pos, fl) ← orBad h (Args.parse (sizeFlags ++ ["--claim", "--dir"]) ["--no-nice", "--no-limit", "--keep", "--detach"]
+  let (pos, fl) ← orBad h (Args.parse (sizeFlags ++ ["--claim", "--dir"]) ["--no-nice", "--no-limit", "--keep", "--detach", "--json"]
     opts ([], []))
   wireCheck h fl
   if let p :: _ := pos then bad h s!"unexpected {p} before --"
   if fl.has "--keep" && !fl.has "--claim" then bad h "--keep: only with --claim"
+  if fl.has "--json" && !fl.has "--detach" then bad h "--json: only with --detach (otherwise the job's own output is what is printed)"
   if fl.has "--claim" && (fl.has "--on" || fl.has "--cores" || fl.has "--mem" || fl.has "--est") then
     bad h "--claim: the claim's own size and machine; no --on, --cores, --mem or --est"
   let r ← request h fl
@@ -435,20 +483,22 @@ def runCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 := do
   let detach := fl.has "--detach"
   let under (id : String) (c m : Int) (others : Bool) (keep : Bool) : ExceptT UInt32 IO UInt32 := do
     unless ← System.FilePath.isDir dir do
-      (leave h id pid keep r.ttl : IO Unit)
+      discard (leave h id pid keep r.ttl : IO Bool)
       die h s!"{dir}: no such directory here; name the job's directory with --dir"
     let g : Wrap.Grant := { cores := c, memKib := m, id }
     let job := Wrap.substArgv g cmd
     if word.contains '{' then
-      try notFound (job.headD "") catch e => do (leave h id pid keep r.ttl : IO Unit); throw e
+      try notFound (job.headD "") catch e => do discard (leave h id pid keep r.ttl : IO Bool); throw e
     if detach then
-      try detachJob h r.s caps g job (!others) dir keep r.ttl
-      catch e => do (leave h id pid keep r.ttl : IO Unit); throw e
-      (leave h id pid keep r.ttl : IO Unit)
-      h.out id
+      let jid ← try detachJob h r.s caps g job (!others) dir keep r.ttl
+        catch e => do discard (leave h id pid keep r.ttl : IO Bool); throw e
+      discard (leave h id pid keep r.ttl : IO Bool)
+      h.out (detached (fl.has "--json") none id jid)
       return 0
     let rc ← (runJob h r.s caps g job (!others) dir : IO _)
-    (leave h id pid keep r.ttl : IO Unit)
+    if ← (leave h id pid keep r.ttl : IO Bool) then
+      h.err "claim: the job was stopped: this machine was drained"
+      return DRAINED
     return rc
   if let some (id, mach) := claimRef then
     if let some m := mach then return ← remoteRun h r fl m id cmd dir false
@@ -468,14 +518,15 @@ def runCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 := do
   if let some m := chosen then return ← remoteRun h r fl m id cmd dir true
   under id got gotMem false false
 
-/-- `claim supervise --id ID --mem KIB --ttl S [--unit U] [--keep] -- argv…`: a detached job's supervisor (`detachJob`). -/
+/-- `claim supervise --id CLAIM --job JOB --mem KIB --ttl S [--unit U] [--keep] -- argv…`: a detached job's supervisor (`detachJob`). -/
 def superviseCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 := do
   let (opts, argv) := (args.takeWhile (· != "--"), (args.dropWhile (· != "--")).drop 1)
-  let (_, fl) ← orBad h (Args.parse ["--id", "--mem", "--ttl", "--unit"] ["--keep"] opts ([], []))
+  let (_, fl) ← orBad h (Args.parse ["--id", "--job", "--mem", "--ttl", "--unit"] ["--keep"] opts ([], []))
   let some id := fl.get "--id" | bad h "supervise: no --id"
+  let some job := fl.get "--job" | bad h "supervise: no --job"
   let mem ← orBad h (Args.count0 "--mem" ((fl.get "--mem").getD "0"))
   let ttl ← orBad h (Args.count "--ttl" ((fl.get "--ttl").getD (toString Ledger.TIMED)))
-  let d := Jobs.dir h.dir id
+  let d := Jobs.dir h.dir job
   let note (s : String) : IO Unit := do
     let f ← IO.FS.Handle.mk (d ++ "/log") .append
     f.putStrLn s
@@ -488,16 +539,18 @@ def superviseCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 :
       let o := Wrap.finish { argv, unit := some u, enforced := true } { cores := 0, memKib := mem, id } rc.toNat result
       if let some msg := o.message then note msg
       if let some ru := o.resetFailed then discard <| h.run ["systemctl", "--user", "reset-failed", ru]
-  (leave h id pid (fl.has "--keep") ttl : IO Unit)
-  Jobs.writeWhole (d ++ "/rc") s!"{rc}\n"
+  if ← (leave h id pid (fl.has "--keep") ttl : IO Bool) then
+    IO.FS.writeFile (d ++ "/drained") ""
+    Jobs.writeWhole (d ++ "/rc") s!"{DRAINED}\n"
+  else Jobs.writeWhole (d ++ "/rc") s!"{rc}\n"
   return 0
 
-/-- `claim wait ID[@M] [--json]`: waits for a detached job and exits with its code; a lost job (its supervisor ended
-without one) is 255. A record whose code it read is removed. -/
+/-- `claim wait JOB[@M] [--json]`: waits for a detached job and exits with its code, as often as it is asked; a lost job (its
+supervisor and process group ended without a code) is 255. -/
 def waitCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 := do
   let (pos, fl) ← orBad h (Args.parse ["--config", "--wire", "--poll"] ["--json"] args ([], []))
   wireCheck h fl
-  let [x] := pos | bad h "usage: claim wait ID[@M] [--json]"
+  let [x] := pos | bad h "usage: claim wait JOB[@M] [--json]"
   let f ← readFile h (fl.get "--config")
   let (id, mach) ← orBad h (f.ref x)
   let json := fl.has "--json"
@@ -505,28 +558,27 @@ def waitCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 := do
     let poll := (Config.resolve f.parsed {} none).pollMs.toNat
     return ← (ended h x (← remoteWait h (← orDie h (f.there {} m)) m id poll) json : IO _)
   repeat
-    match ← (Jobs.state h.procs h.dir id : IO _) with
+    match ← (Jobs.state (jobProcs h) h.dir id : IO _) with
     | .none => die h s!"no job {id} here"
     | .running => h.sleep 200
-    | .exited rc =>
-      try IO.FS.removeDirAll (Jobs.dir h.dir id) catch _ => pure ()
-      return ← (ended h id (.exited rc) json : IO _)
+    | .exited rc => return ← (ended h id (.exited rc) json : IO _)
+    | .drained => return ← (ended h id .drained json : IO _)
     | .lost => return ← (ended h id .lost json : IO _)
   return 255
 
-/-- `claim log ID[@M] [-f] [--from N]`: a detached job's output (from byte N), `-f`: followed until the job ends. -/
+/-- `claim log JOB[@M] [-f] [--from N]`: a detached job's output (from byte N), `-f`: followed until the job ends. -/
 def logCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 := do
   let (pos, fl) ← orBad h (Args.parse ["--config", "--wire", "--from"] ["-f"] args ([], []))
   wireCheck h fl
-  let [x] := pos | bad h "usage: claim log ID[@M] [-f] [--from N]"
+  let [x] := pos | bad h "usage: claim log JOB[@M] [-f] [--from N]"
   let start ← orBad h (Args.count0 "--from" ((fl.get "--from").getD "0"))
   let f ← readFile h (fl.get "--config")
   let (id, mach) ← orBad h (f.ref x)
   if let some m := mach then
     relayLog h (← orDie h (f.there {} m)) m id (fl.has "-f") (Config.resolve f.parsed {} none).pollMs.toNat
     return 0
-  if (← (Jobs.state h.procs h.dir id : IO _)) == .none then die h s!"no job {id} here"
-  Jobs.copyLog h.dir id start.toNat (fl.has "-f") (return (← Jobs.state h.procs h.dir id) != .running) (h.sleep 200) h.write
+  if (← (Jobs.state (jobProcs h) h.dir id : IO _)) == .none then die h s!"no job {id} here"
+  Jobs.copyLog h.dir id start.toNat (fl.has "-f") (return (← Jobs.state (jobProcs h) h.dir id) != .running) (h.sleep 200) h.write
   return 0
 
 /-- What `take` prints of a grant: `<machine> <id>`, or its JSON. -/
@@ -610,19 +662,116 @@ def opCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 := do
   unless r.err.isEmpty do h.err s!"claim: {r.err}"
   return r.code
 
+/-- `claim drain M [--deadline D] [--grace D] [--poll D] [--json]`: runs on `M` itself, through its transport when it is another
+machine, and prints what it did once the machine's claims are gone. -/
+def drainCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 := do
+  let (pos, fl) ← orBad h (Args.parse ["--deadline", "--grace", "--poll", "--config", "--wire", "--as"] ["--json"] args ([], []))
+  wireCheck h fl
+  let [n] := pos | bad h "usage: claim drain <machine|here> [--deadline D] [--grace D] [--poll D] [--json]"
+  let name := (fl.get "--as").getD n
+  let f ← readFile h (fl.get "--config")
+  let target ← orDie h (f.target n)
+  let deadlineArg := (fl.get "--deadline").getD "10m"
+  let graceArg := (fl.get "--grace").getD "30s"
+  let when_ ← orBad h (Drain.parseWhen deadlineArg)
+  let grace ← orBad h (Drain.parseSeconds "--grace" graceArg)
+  let pollMs ← match fl.get "--poll" with
+    | some p => do pure (← orBad h (Args.durationMs "--poll" p)).toNat
+    | none => pure 1000
+  let json := fl.has "--json"
+  let report (r : Drain.Result) : IO Unit := h.out (if json then (r.json name).compress else r.text name)
+  if let some m := target then
+    let there ← orDie h (f.there {} m)
+    let buf ← IO.mkRef ByteArray.empty
+    let argv := there (["drain", "here", "--wire", toString PROTOCOL, "--as", n, "--json", "--deadline", deadlineArg,
+      "--grace", graceArg, "--poll", toString pollMs ++ "ms"])
+    let some code ← (h.stream argv fun b => buf.modify (·.append b) : IO _) | die h s!"{m}: the transport did not start"
+    if code != 0 then
+      die h s!"{m}: the drain ended with exit {code}; the machine stays off, and its deadline is enforced only while the drain runs"
+    let text := (String.fromUTF8? (← buf.get)).getD ""
+    let some r := (Json.parse (strip text)).toOption.bind Drain.Result.ofJson | die h s!"{m}: unreadable answer to drain: {text.quote}"
+    report r
+    return 0
+  let now ← h.now
+  let deadline ← match when_ with
+    | .after s => pure (now + s)
+    | .clock t =>
+      let out ← (h.run ["date", "+%H:%M:%S"] : IO _)
+      let some here := out.bind fun (c, o) => if c == 0 then Drain.parseTimeOfDay o else none
+        | die h "cannot read the local time (date +%H:%M:%S)"
+      pure (now + Drain.secondsUntil here t)
+  match ← (Drain.run h name deadline grace pollMs).run with
+  | .error e => die h s!"drain {name}: {e}"
+  | .ok r => report r; return 0
+
+/-- The commands that are claim's own: a plugin of the same name is never run. -/
+def commands : List String :=
+  ["show", "cap", "reserve", "off", "on", "run", "take", "renew", "drop", "wait", "log", "drain", "op", "supervise", "help", "version"]
+
+/-- The help, then the plugins on PATH. -/
+def helpWithPlugins (h : Host IO) : IO Unit := do
+  h.out help
+  let ps ← h.plugins
+  h.out ""
+  if ps.isEmpty then h.out "Plugins: none (an executable claim-<name> on PATH is run by claim <name> …; claim help <name> runs claim-<name> --help)"
+  else
+    h.out "Plugins (an executable claim-<name> on PATH is run by claim <name> …; claim help <name> runs claim-<name> --help):"
+    for (n, p) in ps do h.out s!"  {n}  {p}"
+
+/-- `claim help <name>`: a command's help, or its plugin's own. -/
+def helpFor (h : Host IO) (name : String) : ExceptT UInt32 IO UInt32 := do
+  if commands.contains name then h.out help; return 0
+  match (← h.plugins).lookup name with
+  | some p => (h.exec p ["--help"] : IO _)
+  | none => bad h s!"no command or plugin {name}"
+
+/-- `claim <name> …` for a first word that is no command of claim's: a machine of the settings (or here) is shown, else the
+plugin `claim-<name>` on PATH runs with the rest of the words, its exit code claim's; else it is a usage error. -/
+def named (h : Host IO) (name : String) (args : List String) : ExceptT UInt32 IO UInt32 := do
+  let flag := (args.dropWhile (· != "--config")).drop 1 |>.head?
+  let parsed ← (Config.load flag (pure h.config) : IO _)
+  let machines := match parsed with | .ok p => (Config.resolve p {} none).machines | .error _ => []
+  if name == "here" || machines.contains name then
+    compute h args
+    return 0
+  let plugins ← if okPluginName name then (h.plugins : IO _) else pure []
+  match plugins.lookup name with
+  | some p => (h.exec p (args.drop 1) : IO _)
+  | none =>
+    match parsed with
+    | .error e => die h e
+    | .ok p =>
+      let f : File := { name := (flag <|> h.config).getD "the settings file (neither XDG_CONFIG_HOME nor HOME is set)", parsed := p }
+      bad h s!"unknown command {name}: {f.noMachine name}, and no claim-{name} on PATH"
+
+/-- `claim version [--json]`: claim's version and its wire version. -/
+def versionCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 := do
+  let (pos, fl) ← orBad h (Args.parse [] ["--json"] args ([], []))
+  if let p :: _ := pos then bad h s!"unexpected {p}"
+  h.out (if fl.has "--json" then (Json.mkObj [("v", .int JSON_VERSION), ("version", .str VERSION), ("wire", .nat PROTOCOL)]).compress
+         else s!"claim {VERSION} (wire {PROTOCOL})")
+  return 0
+
 /-- `claim` on a world `h`. -/
 def cli (h : Host IO) (args : List String) : IO UInt32 := do
   let r ← match args with
-    | ["-h"] | ["--help"] | ["help"] => do h.out help; pure (.ok 0)
+    | ["-h"] | ["--help"] | ["help"] => do helpWithPlugins h; pure (.ok 0)
+    | "help" :: name :: _ => (helpFor h name).run
     | "op" :: rest => (opCmd h rest).run
     | "run" :: rest => (runCmd h rest).run
     | "take" :: rest => (takeCmd h rest).run
     | "wait" :: rest => (waitCmd h rest).run
     | "log" :: rest => (logCmd h rest).run
     | "supervise" :: rest => (superviseCmd h rest).run
+    | "drain" :: rest => (drainCmd h rest).run
+    | ["--version"] => (versionCmd h []).run
+    | ["--skill"] => do h.out Skill.text; pure (.ok 0)
+    | "version" :: rest => (versionCmd h rest).run
     | "renew" :: rest => (claimOp h "renew" rest).run
     | "drop" :: rest => (claimOp h "drop" rest).run
-    | _ => (compute h args *> pure 0).run
+    | name :: _ =>
+      if name.startsWith "-" || commands.contains name then (compute h args *> pure 0).run else (named h name args).run
+    | [] => (compute h args *> pure 0).run
   match r with | .ok c => pure c | .error c => pure c
 
 end Claims
