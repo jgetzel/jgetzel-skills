@@ -62,8 +62,8 @@ def table : List Command := [
   { name := "help", flags := { tail := .after 1 }, run := none,
     rows := [
       { usage := ["claim --skill"],
-        summary := ["prints a manual for agents: when to run a command under claim, how, and what",
-                    "the exit codes mean (claim installs it nowhere)"] },
+        summary := ["prints a manual for agents, in markdown: when to run a command under claim, how,",
+                    "and what the exit codes mean (claim installs it nowhere)"] },
       { usage := ["claim help [NAME]"],
         summary := ["this help; of a plugin, its own (claim-NAME --help)"] },
       { usage := ["claim <name> …"],
