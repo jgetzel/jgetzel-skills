@@ -68,6 +68,7 @@ def test_claim_show_and_op (t : T) : IO Unit := do
   has (← claim w []).stdout "here: 0 of 8 cores claimed (cap 8 of 8, 0.0 busy), 0.0 of 16.0G claimed (16.0G available)"
   eq ((splitlines (← claim w ["op", "here", "ls"]).stdout).take 2) ["claim-op 1", "8 0.00 16777216 16777216 8 16777216 0 0 0"]
   has (← claim w ["--json"]).stdout "\"ncpu\":8"
+  has (← claim w ["--json"]).stdout "{\"v\":1,\"here\":{\"avail_kb\":16777216,\"busy\":0,"
   eq (← claim w ["op", "here", "bogus"]).code 2
 
 def test_claim_cap_off_on (t : T) : IO Unit := do
@@ -193,7 +194,7 @@ def test_claim_reserve_and_the_one_machine_view (t : T) : IO Unit := do
   eq (← claim w ["reserve", "here", "3", "--mem", "2"]).code 0
   let j ← claim w ["--json", "here"]
   has j.stdout "\"reserve_cores\":3"; has j.stdout "\"reserve_mem_kb\":2097152"; has j.stdout "\"limit_cores\":5"
-  has j.stdout "{\"here\":"; hasnt j.stdout "laptop"
+  has j.stdout "{\"v\":1,\"here\":"; hasnt j.stdout "laptop"
   has (← claim w ["--json"]).stdout "laptop"
   let x ← claim w ["here"]
   has x.stdout "3 reserved, "; has x.stdout "2.0G reserved, "; has x.stdout "0 of 5 cores claimed"
@@ -278,7 +279,7 @@ def test_claim_show_asks_every_machine_at_once (t : T) : IO Unit := do
   has r.stdout "dead1: unreachable"; has r.stdout "dead2: unreachable"
   unless took < 3500 do fail s!"the show took {took} ms: the dead machines' two seconds each were not waited at once"
   let j ← claim w ["show", "--json", "dead2", "here"]
-  has j.stdout "{\"dead2\":{\"state\":\"unreachable\""; has j.stdout "\"here\":{"
+  has j.stdout "{\"v\":1,\"dead2\":{\"state\":\"unreachable\""; has j.stdout "\"here\":{"
 
 /-- The size comes from the flags, then the settings file (`--config` or the default), then 2 cores and 2G; a machine's
 table wins over the top level. -/

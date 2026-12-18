@@ -8,7 +8,6 @@ import Claims.Job
 ops `claim` runs on other machines. -/
 
 namespace Claims
-open Lean (Json)
 
 /-- `claim`'s help. -/
 def help : String := "claim: sized claims on a machine's cores and memory (ledger: $XDG_STATE_HOME/claim, else
@@ -92,7 +91,7 @@ def showCmd (h : Host IO) (f : File) (names : List String) (json : Bool) : Excep
       out := out ++ [s!"{n}: {e}"]
       js := js ++ [(n, Json.mkObj [("state", .str (if e.startsWith "unreachable" then "unreachable" else "refused")), ("why", .str e)])]
     | .error e => out := out ++ [s!"{n}: unreachable ({e})"]; js := js ++ [(n, Json.mkObj [("state", .str "unreachable")])]
-  if json then h.out (Json.mkObj js).compress else for l in out do h.out l
+  if json then h.out (Json.mkObj (("v", .int JSON_VERSION) :: js)).compress else for l in out do h.out l
 
 /-- An op on a machine that must succeed: none, or the error naming the machine. -/
 def must (h : Host IO) (via : Via) (n : String) (c : Option String) (args : List String) : ExceptT UInt32 IO Unit := do

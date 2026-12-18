@@ -1,10 +1,9 @@
-import Lean.Data.Json
+import Claims.Json
 import Claims.Types
 
 /-! How a machine's `ls` is shown: the lines of `claim`, the wait lines of a request that waits, and the machine's JSON. -/
 
 namespace Claims
-open Lean (Json)
 
 /-- The busy cores no claim explains, one decimal (`outside` before the noise floor). -/
 def Ls.unclaimed (l : Ls) : String :=
@@ -101,24 +100,21 @@ def render (name : String) (l : Ls) (now : Int) : List String :=
     s!"  waiting: {q.who} {q.what} {span (now - q.first)}" ++
       (match l.whyHeld now q with | [] => "" | w => ", " ++ ", ".intercalate w)
 
-/-- An integer as JSON. -/
-def jint (i : Int) : Json := .num (Lean.JsonNumber.fromInt i)
+/-- The version of claim's JSON output, its `v`. -/
+def JSON_VERSION : Int := 1
 
-/-- A float as JSON: an integral one as the integer, as cjson's `%.16g` prints it. -/
-def jfloat (f : Float) : Json :=
-  if f == f.floor && f.abs < 1e15 then jint f.toInt64.toInt else Lean.toJson f
-
-/-- A machine's `ls` as JSON; `now` is for `held`. -/
+/-- A machine's `ls` as JSON, keys in alphabetical order; `now` is for `held`. -/
 def Ls.json (l : Ls) (now : Int) : Json :=
   let m := l.model now
-  Json.mkObj [("ncpu", jint l.ncpu), ("busy", jfloat l.busy), ("total_kb", jint l.total_kb), ("avail_kb", jint l.avail_kb),
-    ("cap_cores", jint l.cap_cores), ("cap_mem_kb", jint l.cap_mem_kb), ("off", .bool l.off),
-    ("reserve_cores", jint l.res_cores), ("reserve_mem_kb", jint l.res_mem_kb),
-    ("limit_cores", jint (Admit.limC m)), ("limit_mem_kb", jint (Admit.limM m)),
-    ("claims", .arr (l.claims.toArray.map fun c => Json.mkObj [("id", .str c.id), ("cores", jint c.cores), ("mem_kb", jint c.mem_kb),
-      ("holder", .str c.holder), ("start", jint c.start), ("est_s", c.est.elim .null jint), ("who", .str c.who), ("cmd", .str c.cmd)])),
-    ("queue", .arr (l.queue.toArray.map fun q => Json.mkObj [("id", .str q.id), ("first", jint q.first), ("cores", jint (q.cores.getD l.ncpu)),
-      ("mem_kb", jint q.mem_kb), ("who", .str q.who), ("exclusive", .bool q.cores.isNone),
-      ("held", .bool !(l.whyHeld now q).isEmpty), ("since", q.since.elim .null jint)]))]
+  Json.mkObj [("avail_kb", .int l.avail_kb), ("busy", .float l.busy), ("cap_cores", .int l.cap_cores),
+    ("cap_mem_kb", .int l.cap_mem_kb),
+    ("claims", .arr (l.claims.toArray.map fun c => Json.mkObj [("cmd", .str c.cmd), ("cores", .int c.cores),
+      ("est_s", .intOrNull c.est), ("holder", .str c.holder), ("id", .str c.id), ("mem_kb", .int c.mem_kb),
+      ("start", .int c.start), ("who", .str c.who)])),
+    ("limit_cores", .int (Admit.limC m)), ("limit_mem_kb", .int (Admit.limM m)), ("ncpu", .int l.ncpu), ("off", .bool l.off),
+    ("queue", .arr (l.queue.toArray.map fun q => Json.mkObj [("cores", .int (q.cores.getD l.ncpu)),
+      ("exclusive", .bool q.cores.isNone), ("first", .int q.first), ("held", .bool !(l.whyHeld now q).isEmpty),
+      ("id", .str q.id), ("mem_kb", .int q.mem_kb), ("since", .intOrNull q.since), ("who", .str q.who)])),
+    ("reserve_cores", .int l.res_cores), ("reserve_mem_kb", .int l.res_mem_kb), ("total_kb", .int l.total_kb)]
 
 end Claims
