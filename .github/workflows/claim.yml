@@ -1,0 +1,38 @@
+# claim (claim/): check.sh builds claim and claim-tests, refuses partial def and panicking access, and runs claim-tests.
+# Linux only: the tests read /proc and ps as on Linux.
+name: claim
+on:
+  push:
+    branches: [main]
+    paths: [claim/**, flake.nix, flake.lock, .github/workflows/claim.yml]
+  pull_request:
+    paths: [claim/**, flake.nix, flake.lock, .github/workflows/claim.yml]
+  workflow_dispatch:
+
+jobs:
+  claim:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      # nixpkgs' elan, as check.sh uses locally: its leanc finds glibc's headers (c/shim.c needs errno.h and the rest);
+      # upstream elan's leanc ships none. Pinned to flake.lock's nixpkgs: elan patches the toolchains it installs against
+      # its own store paths, so the ~/.elan cache is keyed on elan's store path too.
+      - name: Lean through nixpkgs' elan (lean-toolchain picks the version)
+        id: elan
+        run: |
+          nix build --inputs-from . nixpkgs#elan -o "$RUNNER_TEMP/elan"
+          echo "$RUNNER_TEMP/elan/bin" >> "$GITHUB_PATH"
+          echo "store=$(basename "$(readlink "$RUNNER_TEMP/elan")")" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.elan
+          key: elan-nix-${{ runner.os }}-${{ runner.arch }}-${{ steps.elan.outputs.store }}-${{ hashFiles('claim/lean-toolchain') }}
+      - uses: actions/cache@v4
+        with:
+          path: claim/.lake
+          key: claim-lake-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('claim/lean-toolchain') }}-${{ hashFiles('claim/**/*.lean') }}
+          restore-keys: claim-lake-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('claim/lean-toolchain') }}-
+      - name: check.sh
+        run: claim/check.sh

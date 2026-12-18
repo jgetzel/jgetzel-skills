@@ -18,7 +18,7 @@
       srcOf = dirs: lib.fileset.toSource { root = ./.; fileset = lib.fileset.unions dirs; };
       # the swarm CLI in Lean (swarm/lean), built by lake with nixpkgs' Lean
       swarm-lean = pkgs: pkgs.stdenv.mkDerivation {
-        pname = "swarm-lean"; version = "0"; src = srcOf [ ./swarm/lean ./swarm/model ./claim ];
+        pname = "swarm-lean"; version = "0"; src = srcOf [ ./swarm/lean ./swarm/model ];
         nativeBuildInputs = [ (lean4 pkgs) ];
         SWARM_SQLITE = sqlite pkgs;
         buildPhase = ''
@@ -28,7 +28,7 @@
         installPhase = "install -Dm755 -t $out/bin .lake/build/bin/swarm-lean .lake/build/bin/swarm-report .lake/build/bin/harness-retro .lake/build/bin/herdr-mods";
         meta.mainProgram = "swarm-lean";
       };
-      # claim (claim/), the compute claims tool: Lean core only (no sqlite), its own Lake package that swarm-lean also builds from
+      # claim (claim/), the compute claims tool: Lean core only (no sqlite), its own Lake package; swarm-lean builds its own copy
       claim = pkgs: pkgs.stdenv.mkDerivation {
         pname = "claim"; version = "0"; src = srcOf [ ./claim ];
         nativeBuildInputs = [ (lean4 pkgs) ];
