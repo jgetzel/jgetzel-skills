@@ -152,6 +152,22 @@ def test_drain_claims_left_after_kill_are_an_error (t : T) : IO Unit := do
   has (← d.err.get) "1 claims are still held after KILL"
   eq (← d.out.get) ""
 
+/-- The last holder to leave with `keep` times the claim in the same step, so a claim whose own time ran out while it was held is
+kept, not cleaned between the leaving and the timing. -/
+def test_unhold_with_keep_times_the_claim_at_once (t : T) : IO Unit := do
+  let w ← World.new t
+  discard <| claim w ["take", "--id", "k", "--ttl", "60s"]
+  w.live.modify (· ++ [(4242, "s4242"), (4343, "s4343")])
+  eq (← op w ["hold", "k", "4242"]).out "2 2097152 0\n"
+  eq (← op w ["hold", "k", "4343"]).out "2 2097152 1\n"
+  w.now.set 1001000
+  eq (← op w ["unhold", "k", "4242", "120"]).out "1 0\n"
+  eq (← op w ["unhold", "k", "4343", "120"]).out "0 0\n"
+  has (← ledgerText w) " 1001120 - take take\n"
+  w.now.set 1001100
+  has (← ledgerText w) "c k 2 2097152 1000000 - 1001120 - "
+  eq (← op w ["unhold", "k", "4343", "0"]).code 2
+
 /-- The ops: `stop` ends the claims no process holds and marks the others, `on` lifts the drain. -/
 def test_drain_ops_stop_and_on (t : T) : IO Unit := do
   let w ← World.new t
@@ -273,6 +289,7 @@ def tests : List Case := [
   ("test_drain_term_then_kill_after_the_grace", test_drain_term_then_kill_after_the_grace),
   ("test_drain_ended_by_on", test_drain_ended_by_on),
   ("test_drain_claims_left_after_kill_are_an_error", test_drain_claims_left_after_kill_are_an_error),
+  ("test_unhold_with_keep_times_the_claim_at_once", test_unhold_with_keep_times_the_claim_at_once),
   ("test_drain_ops_stop_and_on", test_drain_ops_stop_and_on),
   ("test_drain_clock_deadline", test_drain_clock_deadline),
   ("test_drain_stops_a_foreground_and_a_detached_job", test_drain_stops_a_foreground_and_a_detached_job),

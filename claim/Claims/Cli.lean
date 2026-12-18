@@ -330,14 +330,12 @@ def File.ref (f : File) (x : String) : Except String (String × Option String) :
   | _ => .error s!"not a claim id: {x}"
 
 /-- Ends this process's part in claim `id` here, which it holds: when no other process holds it, it is dropped, or with
-`keep` timed for `ttl` seconds from now (a claim the drain stopped is dropped). Whether the claim was stopped by the drain. -/
+`keep` timed for `ttl` seconds from now, in the same step that takes this holder off (a claim the drain stopped is dropped). Whether the claim was stopped by the drain. -/
 def leave (h : Host IO) (id : String) (pid : Nat) (keep : Bool) (ttl : Int) : IO Bool := do
-  let r ← callReply h Via.hereOnly none ["unhold", id, toString pid]
+  let r ← callReply h Via.hereOnly none (["unhold", id, toString pid] ++ if keep then [toString ttl] else [])
   if r.code != 0 then return false
   let [live, stopped] := words r.out | return false
-  if live == "0" then
-    if keep && stopped != "1" then discard <| callReply h Via.hereOnly none ["renew", id, toString ttl]
-    else release h Via.hereOnly none id
+  if live == "0" && (!keep || stopped == "1") then release h Via.hereOnly none id
   return stopped == "1"
 
 /-- The exit code of a `claim run` or supervisor whose claim the drain stopped. -/

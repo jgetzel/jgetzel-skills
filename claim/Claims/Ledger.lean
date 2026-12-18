@@ -237,7 +237,7 @@ structure Reply where
 /-- The ledger's ops, as `claim op` takes them. `try`'s holder is a pid or `t`, `t<seconds>`: a claim timed for 15 minutes or
 those seconds. `drop` fails on an id that is neither a claim nor a ticket. `hold id pid` adds a holder, which keeps the claim
 alive while it runs, past the claim's expiry too; `hold id t` starts a timed claim's time again; both answer the claim's cores, memory and how many other
-running processes hold it. `unhold id pid` takes a holder off and answers how many running ones are left. `held pid…` names the claim the first of these processes holds, with its cores and memory.
+running processes hold it. `unhold id pid [secs]` takes a holder off and answers how many running ones are left and whether the claim is stopped; with `secs`, when none is left and the claim is not stopped, it also times the claim for `secs` from now, in the same step. `held pid…` names the claim the first of these processes holds, with its cores and memory.
 `cap`: none keeps a field, `some none` lifts it. `drain d` turns the machine off with the deadline `d` and answers how many claims are
 left; `draining` changes nothing and answers that count and the deadline (`-` once `on` lifted the drain); `on` lifts both. `stop` marks every claim stopped (a claim no process holds ends at once; a stopped claim takes no new
 holder, and `hold`, `renew` of it answer no such claim) and answers the pids of the running holders, then the ids of the claims it stopped. -/
@@ -247,7 +247,7 @@ inductive Op
   | hold (id : String) (pid : Option Nat)
   | held (pids : List Nat)
   | renew (id : String) (secs : Int)
-  | unhold (id : String) (pid : Nat)
+  | unhold (id : String) (pid : Nat) (keep : Option Int)
   | ls
   | cap (cores mem : Option (Option Int))
   | reserve (cores mem : Int)
@@ -260,7 +260,7 @@ inductive Op
 
 def usage : String :=
   "ops: try <id> <cores|all> <mem_kb> <est|-> <pid|t|t<s>> <wait_s> <who> <cmd…> | drop <id> | hold <id> <pid|t> | " ++
-  "held <pid…> | renew <id> <seconds> | unhold <id> <pid> | ls | " ++
+  "held <pid…> | renew <id> <seconds> | unhold <id> <pid> [seconds] | ls | " ++
   "cap <cores|-|=> <mem_kb|-|=> | reserve <cores> <mem_kb> | off | on | drain <deadline> | draining | stop"
 
 def Op.parse (args : List String) : Except Reply Op :=
@@ -286,11 +286,14 @@ def Op.parse (args : List String) : Except Reply Op :=
     else match num? s with
       | some n => if n ≥ 1 then .ok (.renew id n) else bad "bad seconds"
       | none => bad "bad seconds"
-  | ["unhold", id, p] =>
+  | "unhold" :: id :: p :: rest =>
     if !okId id then bad "bad id"
-    else match num? p with
-      | some n => .ok (.unhold id n.toNat)
-      | none => bad "bad pid"
+    else match num? p, rest with
+      | some n, [] => .ok (.unhold id n.toNat none)
+      | some n, [s] => match num? s with
+        | some k => if k ≥ 1 then .ok (.unhold id n.toNat (some k)) else bad "bad seconds"
+        | none => bad "bad seconds"
+      | _, _ => bad "bad pid"
   | "held" :: ps =>
     match ps.mapM num? with
     | some ns => .ok (.held (ns.map Int.toNat))
@@ -372,13 +375,16 @@ def Op.apply (op : Op) (l : Ledger) (s : Option Sample) (now : Int) (procs : Opt
     if l.claims.any (·.id == id) || l.tickets.any (·.id == id) then
       ({ l with claims := l.claims.filter (·.id != id), tickets := l.tickets.filter (·.id != id) }, {})
     else (l, { code := 3, err := s!"no claim {id}" })
-  | .unhold id p =>
+  | .unhold id p keep =>
     match l.claims.find? (·.id == id) with
     | none => (l, { code := 3, err := s!"no claim {id}" })
     | some c =>
       let hs := c.holders.filter (·.pid != p)
       let live := hs.filter fun x => (procs.getD []).contains (x.pid, x.start)
-      ({ l with claims := l.claims.map fun x => if x.id == id then { c with holders := hs } else x },
+      let expires := match keep with
+        | some secs => if live.isEmpty && !c.stopped then some (now + secs) else c.expires
+        | none => c.expires
+      ({ l with claims := l.claims.map fun x => if x.id == id then { c with holders := hs, expires } else x },
        { out := s!"{live.length} {if c.stopped then 1 else 0}\n" })
   | .renew id secs =>
     if l.claims.any (fun c => c.id == id && !c.stopped) then
