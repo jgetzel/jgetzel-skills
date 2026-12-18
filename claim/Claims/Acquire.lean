@@ -55,10 +55,20 @@ structure Ask where
 
 /-- Real idle cores of a machine: `ncpu - max busy claimed`, at least 0. -/
 def idleCores (l : Ls) : Float :=
-  let cc : Int := l.claims.foldl (fun s c => s + c.cores) 0
+  let cc : Int := l.ledger.claims.foldl (fun s c => s + c.cores) 0
   let used := if l.busy > Float.ofInt cc then l.busy else Float.ofInt cc
-  let x := Float.ofInt l.ncpu - used
+  let x := Float.ofInt l.sample.ncpu - used
   if x < 0 then 0 else x
+
+/-- The memory (KiB) the live claims hold. -/
+def Ls.claimedMem (l : Ls) : Int := (l.ledger.claims.map (·.mem_kb)).sum
+
+/-- A sized request of `mem` KiB is short of memory by unclaimed use: more than is available plus what every live claim
+holds, so no claim ending lets it in. -/
+def Ls.memShort (l : Ls) (mem : Int) : Bool := mem > l.sample.avail_kb + l.claimedMem
+
+/-- The most memory (KiB) a sized request could hold with every live claim ended (`Admit.freeM + Admit.cm`). -/
+def Ls.memRoom (l : Ls) (now : Int) : Int := let m := l.model now; Admit.freeM m + Admit.cm m
 
 /-- `us` by real idle cores, most first; a tie keeps the order given (here first), a machine that did not answer goes last. -/
 def rankByIdle (xs : List (Option String × Option Float)) : List (Option String × Option Float) :=

@@ -1,7 +1,7 @@
 import Claims.Text
 import Claims.Admit
-import Claims.Types
 import Claims.Sample
+import Claims.Json
 
 /-! The ledger of one machine and user: the cap, the reservation, the off switch, the claims and the waiting tickets, kept
 as one versioned text file. Here are its rows, the file's text, the cleaning and the ops, as pure functions; `Claims.Store`
@@ -181,21 +181,108 @@ def model (l : Ledger) (s : Sample) (now : Int) : Admit.Machine where
   claims := l.claims.map (·.model)
   tickets := l.tickets.map (·.model)
 
-/-- A claim's holders as `ls` shows them in one word: `p<pid@start>` each, and `t<expires>`. -/
-def Claim.holderWord (c : Claim) : String :=
-  let ws := c.holders.map (s!"p{·.text}") ++ c.expires.toList.map (s!"t{·}")
-  if ws.isEmpty then "-" else ",".intercalate ws
+end Ledger
 
-/-- What `ls` shows of this ledger on a machine read as `s`. -/
-def toLs (l : Ledger) (s : Sample) : Ls :=
-  { ncpu := s.ncpu, busy := Float.ofInt s.busy / 100, total_kb := s.total_kb, avail_kb := s.avail_kb,
-    cap_cores := l.cap.1.getD s.ncpu, cap_mem_kb := l.cap.2.getD s.total_kb, off := l.off, drain := l.drain,
-    res_cores := min l.res.1 s.ncpu, res_mem_kb := min l.res.2 s.total_kb,
-    claims := l.claims.map fun c =>
-      { id := c.id, cores := c.cores, mem_kb := c.mem_kb, holder := c.holderWord, start := c.start, est := c.est, who := c.who,
-        cmd := c.cmd },
-    queue := l.tickets.map fun t =>
-      { id := t.id, first := t.first, cores := t.cores, mem_kb := t.mem_kb, since := t.since, who := t.who } }
+/-- Whether claimed memory is a hard limit on a machine, and why not when it is not. -/
+inductive Enforcement
+  | scope
+  | unlimited
+  | noScope
+  deriving BEq, Repr
+
+/-- The word `ls` and the show carry it as. -/
+def Enforcement.word : Enforcement → String
+  | .scope => "scope"
+  | .unlimited => "limit-off"
+  | .noScope => "no-scope"
+
+def Enforcement.ofWord? : String → Option Enforcement
+  | "scope" => some .scope
+  | "limit-off" => some .unlimited
+  | "no-scope" => some .noScope
+  | _ => none
+
+/-- Whether claimed memory is a hard limit. -/
+def Enforcement.on : Enforcement → Bool
+  | .scope => true
+  | _ => false
+
+/-- One machine's `ls`: its reading, its cleaned ledger, and whether claimed memory is enforced there (none from a machine
+that does not say). -/
+structure Ls where
+  sample : Sample
+  ledger : Ledger
+  enforced : Option Enforcement := none
+  deriving BEq, Repr
+
+/-- The admission model's machine for an `ls` at `now`. -/
+def Ls.model (l : Ls) (now : Int) : Admit.Machine := l.ledger.model l.sample now
+
+/-! The records as JSON: the ledger's file and the replies of the ops on the wire. -/
+
+def Holder.toJson (h : Holder) : Json := Json.mkObj [("pid", .nat h.pid), ("start", .str h.start)]
+
+def Holder.ofJson? (j : Json) : Option Holder := do return ⟨← j.field "pid" Json.nat?, ← j.field "start" Json.str?⟩
+
+namespace Ledger
+
+/-- A claim: `est` and `expires` null when it has none. -/
+def Claim.toJson (c : Claim) : Json :=
+  Json.mkObj [("id", .str c.id), ("cores", .int c.cores), ("mem_kb", .int c.mem_kb), ("start", .int c.start),
+    ("est", .intOrNull c.est), ("expires", .intOrNull c.expires), ("holders", .arr (c.holders.toArray.map (·.toJson))),
+    ("who", .str c.who), ("cmd", .str c.cmd), ("stopped", .bool c.stopped)]
+
+def Claim.ofJson? (j : Json) : Option Claim := do
+  return { id := ← j.field "id" Json.str?, cores := ← j.field "cores" Json.int?, mem_kb := ← j.field "mem_kb" Json.int?,
+           start := ← j.field "start" Json.int?, est := ← j.field "est" Json.intOrNull?,
+           expires := ← j.field "expires" Json.intOrNull?, holders := ← j.field "holders" (Json.list? Holder.ofJson?),
+           who := ← j.field "who" Json.str?, cmd := ← j.field "cmd" Json.str?, stopped := ← j.field "stopped" Json.bool? }
+
+/-- A ticket: `cores` null for an exclusive one, `since` null when it has none. -/
+def Ticket.toJson (t : Ticket) : Json :=
+  Json.mkObj [("id", .str t.id), ("first", .int t.first), ("cores", .intOrNull t.cores), ("mem_kb", .int t.mem_kb),
+    ("since", .intOrNull t.since), ("expires", .int t.expires), ("who", .str t.who)]
+
+def Ticket.ofJson? (j : Json) : Option Ticket := do
+  return { id := ← j.field "id" Json.str?, first := ← j.field "first" Json.int?, cores := ← j.field "cores" Json.intOrNull?,
+           mem_kb := ← j.field "mem_kb" Json.int?, since := ← j.field "since" Json.intOrNull?,
+           expires := ← j.field "expires" Json.int?, who := ← j.field "who" Json.str? }
+
+/-- The ledger's members: a cap null where there is none, the drain's deadline null when it is not draining. -/
+def fields (l : Ledger) : List (String × Json) :=
+  [("cap_cores", .intOrNull l.cap.1), ("cap_mem_kb", .intOrNull l.cap.2), ("reserve_cores", .int l.res.1),
+   ("reserve_mem_kb", .int l.res.2), ("off", .bool l.off), ("drain", .intOrNull l.drain),
+   ("claims", .arr (l.claims.toArray.map (·.toJson))), ("tickets", .arr (l.tickets.toArray.map (·.toJson)))]
+
+def toJson (l : Ledger) : Json := Json.mkObj l.fields
+
+/-- A ledger from its members (others are no matter). -/
+def ofJson? (j : Json) : Option Ledger := do
+  return { cap := (← j.field "cap_cores" Json.intOrNull?, ← j.field "cap_mem_kb" Json.intOrNull?),
+           res := (← j.field "reserve_cores" Json.int?, ← j.field "reserve_mem_kb" Json.int?),
+           off := ← j.field "off" Json.bool?, drain := ← j.field "drain" Json.intOrNull?,
+           claims := ← j.field "claims" (Json.list? Claim.ofJson?), tickets := ← j.field "tickets" (Json.list? Ticket.ofJson?) }
+
+end Ledger
+
+def Sample.toJson (s : Sample) : Json :=
+  Json.mkObj [("ncpu", .int s.ncpu), ("busy", .int s.busy), ("total_kb", .int s.total_kb), ("avail_kb", .int s.avail_kb)]
+
+def Sample.ofJson? (j : Json) : Option Sample := do
+  return { ncpu := ← j.field "ncpu" Json.int?, busy := ← j.field "busy" Json.int?, total_kb := ← j.field "total_kb" Json.int?,
+           avail_kb := ← j.field "avail_kb" Json.int? }
+
+/-- An `ls`: `enforced` the word, or null. -/
+def Ls.toJson (l : Ls) : Json :=
+  Json.mkObj [("sample", l.sample.toJson), ("ledger", l.ledger.toJson),
+    ("enforced", l.enforced.elim .null fun e => .str e.word)]
+
+def Ls.ofJson? (j : Json) : Option Ls := do
+  let e ← j.get? "enforced"
+  return { sample := ← j.field "sample" Sample.ofJson?, ledger := ← j.field "ledger" Ledger.ofJson?,
+           enforced := ← if e.isNull then pure none else (e.str?.bind Enforcement.ofWord?).map some }
+
+namespace Ledger
 
 /-- A request to `try`: `holder` the pid whose claim it is (none: a claim timed for `ttl` seconds), `wait_s` how long its
 ticket keeps its place without another try. -/
@@ -268,7 +355,7 @@ those seconds. `drop` fails on an id that is neither a claim nor a ticket. `hold
 alive while it runs, past the claim's expiry too; `hold id t` starts a timed claim's time again; both answer the claim's cores, memory and how many other
 running processes hold it. `unhold id pid [secs]` takes a holder off and answers how many running ones are left and whether the claim is stopped; with `secs`, when none is left and the claim is not stopped, it also times the claim for `secs` from now, in the same step. `held pid…` names the claim the first of these processes holds, with its cores and memory.
 `cap`: none keeps a field, `some none` lifts it. `drain d` turns the machine off with the deadline `d` and answers how many claims are
-left; `draining` changes nothing and answers that count and the deadline (`-` once `on` lifted the drain); `on` lifts both. `stop` marks every claim stopped (a claim no process holds ends at once; a stopped claim takes no new
+left; `draining` changes nothing and answers that count and the deadline (none once `on` lifted the drain); `on` lifts both. `stop` marks every claim stopped (a claim no process holds ends at once; a stopped claim takes no new
 holder, and `hold`, `renew` of it answer no such claim) and answers the pids of the running holders, then the ids of the claims it stopped. -/
 inductive Op
   | try_ (r : Req)
@@ -388,7 +475,7 @@ def Op.apply (op : Op) (l : Ledger) (s : Option Sample) (now : Int) (procs : Opt
       | none => .error (false, s!"no process {p}")
   match op with
   | .ls => match s with
-    | some s => (l, { out := .ls (l.toLs s) })
+    | some s => (l, { out := .ls { sample := s, ledger := l } })
     | none => (l, { code := 1, err := "no reading" })
   | .try_ r => match s with
     | none => (l, { out := .undecided "no reading" })
@@ -451,43 +538,56 @@ def Op.apply (op : Op) (l : Ledger) (s : Option Sample) (now : Int) (procs : Opt
     let pids := (kept.flatMap fun c => c.holders.map (·.pid)).eraseDups
     ({ l with claims := kept }, { out := .stop pids (marked.map (·.id)) })
 
-/-- The text `claim op` prints of an answer. -/
-def Out.text : Out → String
-  | .done => ""
-  | .answer a => a.line ++ "\n"
-  | .undecided why => s!"error {why}\n"
-  | .hold c m o => s!"{c} {m} {o}\n"
-  | .unhold live stopped => s!"{live} {if stopped then 1 else 0}\n"
-  | .held none => ""
-  | .held (some (id, c, m)) => s!"{id} {c} {m}\n"
-  | .renew e => s!"{e}\n"
-  | .drain n => s!"{n}\n"
-  | .draining n d => s!"{n} {optText d}\n"
-  | .stop pids ids => s!"{" ".intercalate (pids.map toString)}\n{" ".intercalate ids}\n"
-  | .ls l => l.text
+/-- An answer as JSON, its shape the op's: null for `drop`, `cap`, `reserve`, `off`, `on` and `held` of no claim. -/
+def Out.toJson : Out → Json
+  | .done => .null
+  | .answer (.ok c m) => Json.mkObj [("answer", .str "ok"), ("cores", .int c), ("mem_kb", .int m)]
+  | .answer (.wait fc fm n) =>
+    Json.mkObj [("answer", .str "wait"), ("free_cores", .int fc), ("free_mem_kb", .int fm), ("ahead", .int n)]
+  | .answer (.never c m) => Json.mkObj [("answer", .str "never"), ("cap_cores", .int c), ("cap_mem_kb", .int m)]
+  | .answer .off => Json.mkObj [("answer", .str "off")]
+  | .undecided why => Json.mkObj [("answer", .str "undecided"), ("why", .str why)]
+  | .hold c m o => Json.mkObj [("cores", .int c), ("mem_kb", .int m), ("others", .nat o)]
+  | .unhold live stopped => Json.mkObj [("live", .nat live), ("stopped", .bool stopped)]
+  | .held none => .null
+  | .held (some (id, c, m)) => Json.mkObj [("id", .str id), ("cores", .int c), ("mem_kb", .int m)]
+  | .renew e => Json.mkObj [("expires", .int e)]
+  | .drain n => Json.mkObj [("claims", .nat n)]
+  | .draining n d => Json.mkObj [("claims", .nat n), ("deadline", .intOrNull d)]
+  | .stop pids ids => Json.mkObj [("pids", .arr (pids.toArray.map .nat)), ("ids", .arr (ids.toArray.map .str))]
+  | .ls l => l.toJson
 
-/-- The answer to `op` in the text `Out.text` prints; none when it does not read. -/
-def Out.ofText (op : Op) (s : String) : Option Out :=
-  let n (x : String) : Option Nat := x.toNat?
-  match op, words s with
-  | .ls, _ => (parseLs s).map .ls
-  | .try_ _, ["ok", c, g] => do return .answer (.ok (← parseInt c) (← parseInt g))
-  | .try_ _, ["wait", a, b, k] => do return .answer (.wait (← parseInt a) (← parseInt b) (← parseInt k))
-  | .try_ _, ["never", a, b] => do return .answer (.never (← parseInt a) (← parseInt b))
-  | .try_ _, ["off"] => some (.answer .off)
-  | .try_ _, "error" :: why => some (.undecided (" ".intercalate why))
-  | .hold .., [c, m, o] => do return .hold (← parseInt c) (← parseInt m) (← n o)
-  | .unhold .., [live, st] => do return .unhold (← n live) (st == "1")
-  | .held _, [] => some (.held none)
-  | .held _, [id, c, m] => do return .held (some (id, ← parseInt c, ← parseInt m))
-  | .renew .., [e] => (parseInt e).map .renew
-  | .drain _, [k] => (n k).map .drain
-  | .draining, [k, d] => do return .draining (← n k) (← if d == "-" then pure none else some <$> parseInt d)
-  | .stop, _ => match s.splitOn "\n" with
-    | pids :: ids :: _ => do return .stop (← (words pids).mapM n) (words ids)
+/-- The answer to `op` from its JSON; none when it is not that op's shape. -/
+def Out.ofJson? (op : Op) (j : Json) : Option Out :=
+  let int (k : String) : Option Int := j.field k Json.int?
+  let nat (k : String) : Option Nat := j.field k Json.nat?
+  match op with
+  | .ls => .ls <$> Ls.ofJson? j
+  | .try_ _ => do
+    match ← j.field "answer" Json.str? with
+    | "ok" => return .answer (.ok (← int "cores") (← int "mem_kb"))
+    | "wait" => return .answer (.wait (← int "free_cores") (← int "free_mem_kb") (← int "ahead"))
+    | "never" => return .answer (.never (← int "cap_cores") (← int "cap_mem_kb"))
+    | "off" => return .answer .off
+    | "undecided" => return .undecided (← j.field "why" Json.str?)
     | _ => none
-  | .drop _, [] | .cap .., [] | .reserve .., [] | .off, [] | .on, [] => some .done
-  | _, _ => none
+  | .hold .. => do return .hold (← int "cores") (← int "mem_kb") (← nat "others")
+  | .unhold .. => do return .unhold (← nat "live") (← j.field "stopped" Json.bool?)
+  | .held _ => if j.isNull then some (.held none) else do return .held (some (← j.field "id" Json.str?, ← int "cores", ← int "mem_kb"))
+  | .renew .. => .renew <$> int "expires"
+  | .drain _ => .drain <$> nat "claims"
+  | .draining => do return .draining (← nat "claims") (← j.field "deadline" Json.intOrNull?)
+  | .stop => do return .stop (← j.field "pids" (Json.list? Json.nat?)) (← j.field "ids" (Json.list? Json.str?))
+  | .drop _ | .cap .. | .reserve .. | .off | .on => if j.isNull then some .done else none
+
+/-- A reply as the wire carries it: `{code, err, out}`, `out` null unless the op succeeded. -/
+def Reply.toJson (r : Reply) : Json := Json.mkObj [("code", .nat r.code.toNat), ("err", .str r.err), ("out", r.out.toJson)]
+
+/-- The reply to `op` from its JSON; none when it does not read. -/
+def Reply.ofJson? (op : Op) (j : Json) : Option Reply := do
+  let code ← j.field "code" Json.nat?
+  let out ← if code == 0 then Out.ofJson? op (← j.get? "out") else pure .done
+  return { code := code.toUInt32, out, err := ← j.field "err" Json.str? }
 
 end Ledger
 end Claims

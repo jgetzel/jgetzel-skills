@@ -6,7 +6,7 @@ namespace Claims
 def VERSION : String := "0.1.0"
 
 /-- The version of the ops' wire: sent with each op (`--wire`) and the first line of each reply, `claim-op <version>`. -/
-def PROTOCOL : Nat := 3
+def PROTOCOL : Nat := 4
 
 /-- The version of claim's JSON output, its `v`. -/
 def JSON_VERSION : Int := 1

@@ -1,7 +1,6 @@
 import Claims.Text
 import Claims.Version
 import Claims.Args
-import Claims.Types
 import Claims.View
 import Claims.Sample
 import Claims.Host

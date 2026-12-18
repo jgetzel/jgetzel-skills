@@ -1,6 +1,7 @@
 import Claims.System
 import Claims.Store
 import ClaimTests.Harness
+import ClaimTests.Text
 
 /-! A world for in-process tests: the real ledger store in the test's dir, a clock, readings, a process table and the
 machine's offer to a job (no systemd scope, no ionice unless the test says) that the test sets, the jobs' argvs, and stdout
@@ -137,7 +138,7 @@ def World.host (w : World) : Host IO where
   dir := w.dir
   cwd := pure w.home
 
-/-- A ledger op's reply as a test reads it: its exit code, its answer as `claim op` prints it, and its error. -/
+/-- A ledger op's reply as a test reads it: its exit code, its answer as text (`outText`), and its error. -/
 structure Said where
   code : UInt32
   out : String
@@ -146,7 +147,7 @@ structure Said where
 /-- A ledger op here, as another process would make it. -/
 def op (w : World) (args : List String) : IO Said := do
   let r ← runArgs w.host args
-  return { code := r.code, out := r.out.text, err := r.err }
+  return { code := r.code, out := outText r.out, err := r.err }
 
 /-- The `ls` lines of a kind (`c` or `q`). -/
 def rows (w : World) (tag : String) : IO (List String) :=

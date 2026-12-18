@@ -37,11 +37,10 @@ private def drained : Ledger :=
 #guard drained.print == "claim-ledger 1\ncap - -\nreserve 0 0\noff 1\ndrain 77\nc a 1 2 3 - - 4@s w c\nc b 1 2 3 - 9 - w c\ns a\n"
 #guard (Ledger.parse drained.print).toOption == some drained
 #guard (Ledger.parse "claim-ledger 1\ncap - -\nreserve 0 0\noff 1\ns a\n").toOption == none
-private def lsOfDrain : Ls :=
-  { ncpu := 2, busy := 0, total_kb := 3, avail_kb := 3, cap_cores := 2, cap_mem_kb := 3, off := true, drain := some 5 }
+private def lsOfDrain : Ls := { sample := { ncpu := 2, busy := 0, total_kb := 3, avail_kb := 3 }, ledger := { off := true, drain := some 5 } }
 
-#guard (parseLs lsOfDrain.text).bind (·.drain) == some 5
-#guard (parseLs { lsOfDrain with drain := none }.text).bind (·.drain) == none
+#guard ((Json.parse lsOfDrain.toJson.compress).toOption.bind Ls.ofJson?).bind (·.ledger.drain) == some 5
+#guard ((Json.parse { lsOfDrain with ledger.drain := none }.toJson.compress).toOption.bind Ls.ofJson?).bind (·.ledger.drain) == none
 
 /-- A process the fake world knows, as a claim's holder. -/
 def holder (w : World) (pid : Nat) (id : String) : IO Unit := do

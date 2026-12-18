@@ -32,7 +32,7 @@ def test_shapes_show (t : T) : IO Unit := do
 /-- A machine that answers says whether claimed memory is enforced on it: a far side's own answer, its key in place. -/
 def test_shapes_show_far (t : T) : IO Unit := do
   let w ← World.new t
-  let far ← script t "far-claim" "echo claim-op 3\necho '8 0.00 16777216 16777216 8 16777216 0 0 0'\necho enforced scope\n"
+  let far ← farReply t "far-claim" (idleLs (some .scope))
   farConfig t ["laptop"] s!"[machine.laptop]\nremote = {far.quote}\n"
   eq (← claim w ["--json", "laptop"]).stdout
     ("{\"v\":1,\"laptop\":" ++ (machine "[]" "[]" "null").replace "\"mem_enforced\":false" "\"mem_enforced\":true" ++ "}\n")
@@ -86,9 +86,9 @@ def test_shapes_drain_and_version (t : T) : IO Unit := do
   let r ← claim w ["drain", "here", "--deadline", "10m", "--json"]
   eq r.code 0
   eq r.stdout "{\"v\":1,\"machine\":\"here\",\"state\":\"drained\",\"deadline\":1000600,\"stopped\":0,\"killed\":0}\n"
-  eq (← claim w ["version", "--json"]).stdout "{\"v\":1,\"version\":\"0.1.0\",\"wire\":3}\n"
-  eq (← claim w ["version"]).stdout "claim 0.1.0 (wire 3)\n"
-  eq (← claim w ["--version"]).stdout "claim 0.1.0 (wire 3)\n"
+  eq (← claim w ["version", "--json"]).stdout "{\"v\":1,\"version\":\"0.1.0\",\"wire\":4}\n"
+  eq (← claim w ["version"]).stdout "claim 0.1.0 (wire 4)\n"
+  eq (← claim w ["--version"]).stdout "claim 0.1.0 (wire 4)\n"
   eq (← claim w ["version", "x"]).code 2
 
 def tests : List Case := tests%

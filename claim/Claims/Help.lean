@@ -147,8 +147,8 @@ def table : List Command := [
   { name := "op", flags := { tail := .after 1 }, header := some opHeader, run := some opCmd,
     rows := [
       { usage := ["claim op <machine|here> <try|drop|hold|unhold|held|renew|ls|cap|reserve|off|on|drain|draining|stop> <args…>"],
-        summary := ["a ledger op, its output as is after a first line `claim-op 3` (exit 1:",
-                    "failed or no answer, 2: bad args, 3: no such claim)"] }] },
+        summary := [s!"a ledger op: a first line `claim-op {PROTOCOL}`, then its reply as JSON {"{"}code,err,out}",
+                    "(code and exit 1: failed or no answer, 2: bad args, 3: no such claim)"] }] },
   { name := "supervise", run := some superviseCmd,
     flags := { valued := ["--id", "--job", "--mem", "--ttl", "--unit"], bare := ["--keep"], tail := .dashes } }]
 
@@ -184,8 +184,8 @@ def help : String := "\n".intercalate <|
    "where seconds are meant. SIZE is a number with K, M or G (powers of 1024), a bare number being G (8, 512M, 1.5G).",
    "Every command takes --config FILE and --wire VERSION (a caller's other wire is refused) anywhere before -- (op: before",
    "its op); a plugin's words are its own. A machine is `here` or one the settings name (`machines`, [machine.NAME] tables);",
-   "an op on one runs `<transport> <remote> op here --wire 3 …`, by default",
-   "`ssh -o BatchMode=yes -o ConnectTimeout=5 NAME claim op here --wire 3 …`."]
+   s!"an op on one runs `<transport> <remote> op here --wire {PROTOCOL} …`, by default",
+   s!"`ssh -o BatchMode=yes -o ConnectTimeout=5 NAME claim op here --wire {PROTOCOL} …`."]
 
 /-- The help, then the plugins on PATH. -/
 def helpWithPlugins (h : Host IO) : IO Unit := do

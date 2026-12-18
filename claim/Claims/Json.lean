@@ -144,6 +144,15 @@ def float? : Json → Option Float | .num n => some n.toFloat | _ => none
 /-- Whether the value is null. -/
 def isNull : Json → Bool | .null => true | _ => false
 
+/-- The member `k` of an object, read by `f`. -/
+def field (j : Json) (k : String) (f : Json → Option α) : Option α := (j.get? k).bind f
+
+/-- An integer, or null as none. -/
+def intOrNull? (j : Json) : Option (Option Int) := if j.isNull then some none else j.int?.map some
+
+/-- The elements of an array value, each read by `f`. -/
+def list? (f : Json → Option α) (j : Json) : Option (List α) := do (← j.arr?).toList.mapM f
+
 /-- `s` as a JSON string literal: `"` and `\`, control characters escaped, the rest as UTF-8. -/
 def quote (s : String) : String := Id.run do
   let mut out := "\""

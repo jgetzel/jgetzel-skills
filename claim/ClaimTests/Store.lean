@@ -19,8 +19,9 @@ def sampleLedger : Ledger :=
 #guard (Ledger.parse "").toOption == some {}
 #guard (Ledger.parse "claim-ledger 2\n").toOption.isNone
 #guard (Ledger.parse "claim-ledger 1\nc a 1 2 3\n").toOption.isNone
-#guard (sampleLedger.toLs IDLE).text.startsWith "8 0.00 16777216 16777216 6 16777216 1 2 1048576\nc a 2 1024 p12@345,p13@Wed_Dec_17_10:00:00_2026,t900 5 ~60 w a b  c\n"
-#guard (parseLs (sampleLedger.toLs IDLE).text).map (·.queue.map (·.cores)) == some [none, some 2]
+#guard (lsText { sample := IDLE, ledger := sampleLedger }).startsWith "8 0.00 16777216 16777216 6 16777216 1 2 1048576\nc a 2 1024 p12@345,p13@Wed_Dec_17_10:00:00_2026,t900 5 ~60 w a b  c\n"
+#guard ((Json.parse (Ls.toJson { sample := IDLE, ledger := sampleLedger }).compress).toOption.bind Ls.ofJson?).map
+  (·.ledger.tickets.map (·.cores)) == some [none, some 2]
 -- a claim lives while a holder runs or until it expires; a ticket until it expires
 #guard ((sampleLedger.clean 899 fun _ => false).claims.map (·.id)) == ["a"]
 #guard ((sampleLedger.clean 900 fun h => h.start == "345").claims.map (·.id)) == ["a"]

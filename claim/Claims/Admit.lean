@@ -146,10 +146,6 @@ def decide (m : Machine) (r : Req) : Answer :=
   if fitsNow m r && ((aheadOf m r).isEmpty || bf) then .ok (take m r).1 (take m r).2
   else .wait (max 0 (freeC m)) (max 0 (freeM m)) (aheadOf m r).length
 
-/-- The line `try` prints. -/
-def Answer.line : Answer → String
-  | .ok c g => s!"ok {c} {g}" | .wait a b n => s!"wait {a} {b} {n}" | .never a b => s!"never {a} {b}" | .off => "off"
-
 def grant (m : Machine) (r : Req) : Machine :=
   { m with claims := m.claims ++ [⟨(take m r).1, (take m r).2, m.now, r.est⟩],
            tickets := m.tickets.filter (·.id != r.id) }

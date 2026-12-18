@@ -17,7 +17,7 @@ def running (pid : Nat) : IO Bool := do
 /-- The `c` row of claim `id` as the built `claim` sees this machine's processes, or "". -/
 def row (t : T) (id : String) : IO String := do
   let r ← t.exec [← bin, "op", "here", "ls"]
-  return ((splitlines r.stdout).find? (·.startsWith s!"c {id} ")).getD ""
+  return ((splitlines (lsIn r.stdout)).find? (·.startsWith s!"c {id} ")).getD ""
 
 /-- A process the test starts, in the world's process table with its real start time. -/
 def known (w : World) (pid : Nat) : IO Unit := do
@@ -86,7 +86,7 @@ def test_job_a_nested_run_neither_waits_nor_claims (t : T) : IO Unit := do
   let id := s!"sh-{← IO.Process.getPID}-1000000"
   has r.stdout s!"inner 2 1024 {id}\n"
   has r.stdout "rc=0\n"
-  eq ((splitlines r.stdout).filter (·.startsWith "c ")).length 1
+  eq ((splitlines (lsIn r.stdout)).filter (·.startsWith "c ")).length 1
   eq (← rows w "c").length 0
 
 /-- A holder is a pid and its start time: a pid that now runs another process holds nothing. -/
@@ -137,8 +137,8 @@ def test_take_run_claim_consumes_or_keeps (t : T) : IO Unit := do
   eq r.code 0
   let job := (words ((splitlines r.stdout).headD "")).getD 3 ""
   has r.stdout s!"3 1024 c1 {job}\n"
-  has r.stdout s!"c c1 3 1048576 p{← IO.Process.getPID}@"
-  has r.stdout s!",p{job}@"
+  has (lsIn r.stdout) s!"c c1 3 1048576 p{← IO.Process.getPID}@"
+  has (lsIn r.stdout) s!",p{job}@"
   eq (← cRow w "c1") ""
   discard <| claim w ["take", "--id", "c2", "--ttl", "60s"]
   eq (← claim w ["run", "--claim", "c2", "--keep", "--ttl", "120s", "--", "sh", "-c", "exit 4"]).code 4

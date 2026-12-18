@@ -1,13 +1,34 @@
-import Claims.Json
-import Claims.Types
+import Claims.Ledger
 
-/-! How a machine's `ls` is shown: the lines of `claim`, the wait lines of a request that waits, and the machine's JSON. -/
+/-! How a machine's `ls` is shown: what it comes to (the cap and the reservation as they apply, busy cores, a claim's
+holders in one word), the lines of `claim`, the wait lines of a request that waits, and the machine's JSON. -/
 
 namespace Claims
+open Ledger (Claim Ticket)
+
+/-- The cores claims may take: the cap, else the machine's. -/
+def Ls.capCores (l : Ls) : Int := l.ledger.cap.1.getD l.sample.ncpu
+
+/-- The memory (KiB) claims may take: the cap, else the machine's. -/
+def Ls.capMem (l : Ls) : Int := l.ledger.cap.2.getD l.sample.total_kb
+
+/-- The reserved cores, no more than the machine has. -/
+def Ls.resCores (l : Ls) : Int := min l.ledger.res.1 l.sample.ncpu
+
+/-- The reserved memory (KiB), no more than the machine has. -/
+def Ls.resMem (l : Ls) : Int := min l.ledger.res.2 l.sample.total_kb
+
+/-- The busy cores. -/
+def Ls.busy (l : Ls) : Float := Float.ofInt l.sample.busy / 100
+
+/-- A claim's holders in one word: `p<pid@start>` each, and `t<expires>`. -/
+def Ledger.Claim.holderWord (c : Claim) : String :=
+  let ws := c.holders.map (s!"p{·.text}") ++ c.expires.toList.map (s!"t{·}")
+  if ws.isEmpty then "-" else ",".intercalate ws
 
 /-- The busy cores no claim explains, one decimal (`outside` before the noise floor). -/
 def Ls.unclaimed (l : Ls) : String :=
-  let cc : Int := (l.claims.map (·.cores)).sum
+  let cc : Int := (l.ledger.claims.map (·.cores)).sum
   fixed (if l.busy > Float.ofInt cc then l.busy - Float.ofInt cc else 0) 1
 
 /-- Why a waiting ticket is held (the model's `held`), in words: none when it is not held. -/
@@ -23,13 +44,13 @@ def Ls.whyHeld (l : Ls) (now : Int) (q : Ticket) : List String :=
     ["held: " ++ ", ".intercalate rs]
 
 /-- A claim, for a wait line: `who (4 cores, no estimate, 2h10m)` or `who (4 cores, ~12m left)`. -/
-def Claim.brief (c : Claim) (now : Int) : String :=
+def Ledger.Claim.brief (c : Claim) (now : Int) : String :=
   s!"{c.who} ({c.cores} cores, " ++ match c.est with
     | none => s!"no estimate, {spanHM (now - c.start)})"
     | some e => s!"~{spanHM (c.start + e - now)} left)"
 
 /-- A ticket's size in words. -/
-def Ticket.what (q : Ticket) : String := q.cores.elim "whole machine" fun c => s!"{c} cores {gi q.mem_kb}G"
+def Ledger.Ticket.what (q : Ticket) : String := q.cores.elim "whole machine" fun c => s!"{c} cores {gi q.mem_kb}G"
 
 /-- What a waiting ticket that is not held waits on, in words, as if it were the head: the claims it waits for (by
 name, those without an estimate as such, since nothing passes a head that waits on one), unclaimed use (with the
@@ -38,13 +59,14 @@ def Ls.waitsOn (l : Ls) (now : Int) (q : Ticket) : String :=
   let m := l.model now
   let t := q.model
   let r : Admit.Req := { id := q.id, cores := q.cores, mem := q.mem_kb, est := none }
-  let noEst := l.claims.filter (·.est.isNone)
+  let claims := l.ledger.claims
+  let noEst := claims.filter (·.est.isNone)
   let yieldIn := match q.since with
     | some s => s!", yields in {spanHM (s + Admit.YIELD - now)}"
     | none => if Admit.blockedOut m r then s!", yields in {spanHM Admit.YIELD}" else ""
   let unclaimed := s!"{l.unclaimed} cores unclaimed use{yieldIn}"
   let byClaims : Option String :=
-    if l.claims.isEmpty then none else
+    if claims.isEmpty then none else
     match q.cores with
     | some c => if c ≤ Admit.limC m - Admit.cc m then none else some ""
     | none => some ""
@@ -52,11 +74,11 @@ def Ls.waitsOn (l : Ls) (now : Int) (q : Ticket) : String :=
     match Admit.shadow m t with
     | none => ", ".intercalate (noEst.map (·.brief now))
     | some τ =>
-      let ending := l.claims.filter fun c => (c.est.map (fun e => max now (c.start + e))).any (· ≤ τ)
+      let ending := claims.filter fun c => (c.est.map (fun e => max now (c.start + e))).any (· ≤ τ)
       ", ".intercalate (ending.map (·.brief now))
   let coresOut := match q.cores with
     | some c => c > Admit.freeC m && c ≤ Admit.limC m - Admit.cc m
-    | none => l.claims.isEmpty && Admit.outside m > 0
+    | none => claims.isEmpty && Admit.outside m > 0
   let memPart : Option String := match q.cores with
     | some _ => if q.mem_kb > Admit.freeM m then some s!"memory ({gi (max 0 (Admit.freeM m))}G free)" else none
     | none => none
@@ -66,7 +88,7 @@ def Ls.waitsOn (l : Ls) (now : Int) (q : Ticket) : String :=
 /-- The wait line of the request whose ticket is `id`: what it, or the head before it, waits on; none when the ledger has
 no such ticket. -/
 def Ls.waitLine (l : Ls) (now : Int) (id : String) : Option String := do
-  let q ← l.queue.find? (·.id == id)
+  let q ← l.ledger.tickets.find? (·.id == id)
   let m := l.model now
   let r : Admit.Req := { id := q.id, cores := q.cores, mem := q.mem_kb, est := none }
   let held := l.whyHeld now q
@@ -75,7 +97,7 @@ def Ls.waitLine (l : Ls) (now : Int) (id : String) : Option String := do
   | none => return s!"{q.what} {l.waitsOn now q}"
   | some h =>
     let n := (Admit.aheadOf m r).length
-    let hq := (l.queue.find? (·.id == h.id)).getD q
+    let hq := (l.ledger.tickets.find? (·.id == h.id)).getD q
     return s!"{q.what}, {n} ahead: {hq.who} ({hq.what}, {spanHM (now - hq.first)}) {l.waitsOn now hq}"
 
 /-- A wait line with its numbers taken out: what `acquire` compares to say it again only when the reason changes. -/
@@ -83,41 +105,45 @@ def waitKey (s : String) : String := String.ofList (s.toList.filter fun c => !c.
 
 /-- What a machine's drain comes to at `now`: none when it is not draining; drained once no claim is left. -/
 def Ls.drainWord (l : Ls) (now : Int) : Option String :=
-  l.drain.map fun d =>
-    if l.claims.isEmpty then "drained"
+  l.ledger.drain.map fun d =>
+    if l.ledger.claims.isEmpty then "drained"
     else if now < d then s!"draining, deadline in {span (d - now)}"
     else "past its drain deadline, stopping its claims"
 
 /-- The lines that show a machine. -/
 def render (name : String) (l : Ls) (now : Int) : List String :=
-  let cc := (l.claims.map (·.cores)).sum
-  let cm := (l.claims.map (·.mem_kb)).sum
+  let claims := l.ledger.claims
+  let cc := (claims.map (·.cores)).sum
+  let cm := (claims.map (·.mem_kb)).sum
   let m := l.model now
-  let resC := if l.res_cores > 0 then s!"{l.res_cores} reserved, " else ""
-  let resM := if l.res_mem_kb > 0 then s!"{gi l.res_mem_kb}G reserved, " else ""
+  let off := l.ledger.off
+  let resC := if l.resCores > 0 then s!"{l.resCores} reserved, " else ""
+  let resM := if l.resMem > 0 then s!"{gi l.resMem}G reserved, " else ""
   let drain := (l.drainWord now).elim "" (· ++ ", ")
-  if l.off && l.claims.isEmpty && l.queue.isEmpty then [s!"{name}: off" ++ (l.drainWord now).elim "" (s!" ({·})")] else
-  [s!"{name}: {if l.off then "off, " else ""}{drain}{cc} of {Admit.limC m} cores claimed (cap {l.cap_cores} of {l.ncpu}, {resC}{fixed l.busy 1} busy), " ++
-    s!"{gi cm} of {gi (Admit.limM m)}G claimed ({resM}{gi l.avail_kb}G available)"] ++
-  l.claims.map (fun c => s!"  {c.who}   {c.cores} cores  {gi c.mem_kb}G  {span (now - c.start)}{c.est.elim "" fun e => s!" of ~{span e}"}  {c.cmd}") ++
-  l.queue.map fun q =>
+  if off && claims.isEmpty && l.ledger.tickets.isEmpty then [s!"{name}: off" ++ (l.drainWord now).elim "" (s!" ({·})")] else
+  [s!"{name}: {if off then "off, " else ""}{drain}{cc} of {Admit.limC m} cores claimed (cap {l.capCores} of {l.sample.ncpu}, {resC}{fixed l.busy 1} busy), " ++
+    s!"{gi cm} of {gi (Admit.limM m)}G claimed ({resM}{gi l.sample.avail_kb}G available)"] ++
+  claims.map (fun c => s!"  {c.who}   {c.cores} cores  {gi c.mem_kb}G  {span (now - c.start)}{c.est.elim "" fun e => s!" of ~{span e}"}  {c.cmd}") ++
+  l.ledger.tickets.map fun q =>
     s!"  waiting: {q.who} {q.what} {span (now - q.first)}" ++
       (match l.whyHeld now q with | [] => "" | w => ", " ++ ", ".intercalate w)
 
 /-- A machine's `ls` as JSON, keys in alphabetical order; `now` is for `held`. -/
 def Ls.json (l : Ls) (now : Int) : Json :=
   let m := l.model now
-  Json.mkObj [("avail_kb", .int l.avail_kb), ("busy", .float l.busy), ("cap_cores", .int l.cap_cores),
-    ("cap_mem_kb", .int l.cap_mem_kb),
-    ("claims", .arr (l.claims.toArray.map fun c => Json.mkObj [("cmd", .str c.cmd), ("cores", .int c.cores),
-      ("est_s", .intOrNull c.est), ("holder", .str c.holder), ("id", .str c.id), ("mem_kb", .int c.mem_kb),
+  let claims := l.ledger.claims
+  Json.mkObj [("avail_kb", .int l.sample.avail_kb), ("busy", .float l.busy), ("cap_cores", .int l.capCores),
+    ("cap_mem_kb", .int l.capMem),
+    ("claims", .arr (claims.toArray.map fun c => Json.mkObj [("cmd", .str c.cmd), ("cores", .int c.cores),
+      ("est_s", .intOrNull c.est), ("holder", .str c.holderWord), ("id", .str c.id), ("mem_kb", .int c.mem_kb),
       ("start", .int c.start), ("who", .str c.who)])),
-    ("drain_deadline", .intOrNull l.drain), ("draining", .bool (l.drain.isSome && !l.claims.isEmpty)),
+    ("drain_deadline", .intOrNull l.ledger.drain), ("draining", .bool (l.ledger.drain.isSome && !claims.isEmpty)),
     ("limit_cores", .int (Admit.limC m)), ("limit_mem_kb", .int (Admit.limM m)),
-    ("mem_enforced", match l.enforced with | some e => .bool e.on | none => .null), ("ncpu", .int l.ncpu), ("off", .bool l.off),
-    ("queue", .arr (l.queue.toArray.map fun q => Json.mkObj [("cores", .int (q.cores.getD l.ncpu)),
+    ("mem_enforced", match l.enforced with | some e => .bool e.on | none => .null), ("ncpu", .int l.sample.ncpu),
+    ("off", .bool l.ledger.off),
+    ("queue", .arr (l.ledger.tickets.toArray.map fun q => Json.mkObj [("cores", .int (q.cores.getD l.sample.ncpu)),
       ("exclusive", .bool q.cores.isNone), ("first", .int q.first), ("held", .bool !(l.whyHeld now q).isEmpty),
       ("id", .str q.id), ("mem_kb", .int q.mem_kb), ("since", .intOrNull q.since), ("who", .str q.who)])),
-    ("reserve_cores", .int l.res_cores), ("reserve_mem_kb", .int l.res_mem_kb), ("total_kb", .int l.total_kb)]
+    ("reserve_cores", .int l.resCores), ("reserve_mem_kb", .int l.resMem), ("total_kb", .int l.sample.total_kb)]
 
 end Claims

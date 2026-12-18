@@ -12,10 +12,6 @@ def lsOf (h : Host IO) (via : Via) (mach : Option String) : IO (Except String Ls
   | .ok { out := .ls l, .. } => return .ok l
   | .ok r => return .error (if r.err.isEmpty then s!"ls failed (exit {r.code})" else r.err)
 
-/-- Whether claimed memory is enforced on a machine with these settings and capabilities. -/
-def enforcement (limit : Bool) (caps : Wrap.Caps) : Enforcement :=
-  if !limit then .unlimited else if caps.systemdRun then .scope else .noScope
-
 /-- The line that says whether claimed memory is enforced, on `where_` (here, there). -/
 def Enforcement.line (e : Enforcement) (where_ : String) : String :=
   match e with
@@ -30,23 +26,15 @@ def showNames (h : Host IO) (f : File) (names : List String) (json : Bool) : Exc
   let names := if names.isEmpty then "here" :: s.machines else names.eraseDups
   let targets ← names.mapM fun n => do pure (n, ← orDie h (f.target n))
   let via := f.via {}
-  let caps ← if s.limit && targets.any (·.2.isNone) then some <$> IO.asTask h.caps .dedicated else pure none
   let tasks ← targets.mapM fun (n, c) => do
     let t ← IO.asTask (lsOf h via c) .dedicated
     pure (n, c, t)
-  let here : Enforcement ← match caps with
-    | some t => do
-      match ← IO.wait t with
-      | .ok c => pure (enforcement true c)
-      | .error _ => pure (enforcement true { systemdRun := false, ionice := false })
-    | none => pure (enforcement s.limit { systemdRun := false, ionice := false })
   let now ← h.now
   let mut out := []
   let mut js := []
   for (n, c, t) in tasks do
     match ← IO.wait t with
     | .ok (.ok l) =>
-      let l := if c.isNone then { l with enforced := some here } else l
       out := out ++ render n l now ++ (l.enforced.map (·.line (if c.isNone then "here" else "there"))).toList
       let j := l.json now
       js := js ++ [(n, j)]
@@ -56,9 +44,10 @@ def showNames (h : Host IO) (f : File) (names : List String) (json : Bool) : Exc
     | .error e => out := out ++ [s!"{n}: unreachable ({e})"]; js := js ++ [(n, Json.mkObj [("state", .str "unreachable")])]
   if json then h.out (Json.doc js).compress else for l in out do h.out l
 
-/-- An op on a machine that must succeed: none, or the error naming the machine. -/
+/-- An op on a machine that must succeed: nothing, or its error, once. -/
 def must (h : Host IO) (via : Via) (n : String) (c : Option String) (args : List String) : ExceptT UInt32 IO Unit := do
-  if (← (call h via c args : IO _)).isNone then die h s!"{n}: no answer"
+  let r ← (callReply h via c args : IO _)
+  if r.code != 0 then die h (if r.err.isEmpty then s!"{n}: no answer" else r.err)
 
 /-- `claim [show] [--json] [here|<machine>…]`. -/
 def showCmd (h : Host IO) (i : Invocation) : ExceptT UInt32 IO UInt32 := do
@@ -95,27 +84,23 @@ def switchCmd (w : String) (h : Host IO) (i : Invocation) : ExceptT UInt32 IO UI
   must h (f.via {}) n (← orDie h (f.target n)) [w]
   return 0
 
-/-- `claim op <machine|here> <op> args…`: the ledger op, its output as is after this claim's `claim-op` line. -/
+/-- `claim op <machine|here> <op> args…`: the ledger op's reply as JSON (`Ledger.Reply.toJson`) after this claim's `claim-op`
+line, its exit code the reply's. Here, the settings file need not read: an `ls` then says memory is limited where a scope
+works. -/
 def opCmd (h : Host IO) (i : Invocation) : ExceptT UInt32 IO UInt32 := do
   let (mach, op) ← match i.pos, i.tail with
     | [m], op@(_ :: _) => pure (m, op)
     | _, _ => bad h i.usage
-  let (c, via) ← if mach == "here" then pure (none, Via.hereOnly) else do
-    let f ← readFile h i.config
-    pure (← orDie h (f.target mach), f.via {})
+  let (c, via) ← if mach == "here" then do
+      match ← loadFile h i.config with
+      | .ok f => pure (none, f.via {})
+      | .error _ => pure (none, Via.hereOnly)
+    else do
+      let f ← readFile h i.config
+      pure (← orDie h (f.target mach), f.via {})
   let r ← (callReply h via c op : IO _)
-  let r ← match r.out with
-    | .ls l =>
-      if mach != "here" then pure r else do
-      let limit ← match ← loadFile h i.config with
-        | .ok f => pure (Config.resolve f.parsed {} none).limit
-        | .error _ => pure true
-      pure { r with out := .ls { l with enforced := some (enforcement limit (← h.caps)) } }
-    | _ => pure r
   h.out opHeader
-  let text := r.out.text
-  unless text.isEmpty do h.out (if text.endsWith "\n" then String.ofList text.toList.dropLast else text)
-  unless r.err.isEmpty do h.err s!"claim: {r.err}"
+  h.out r.toJson.compress
   return r.code
 
 end Claims

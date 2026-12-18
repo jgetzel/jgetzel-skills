@@ -158,8 +158,8 @@ def regions (m : Machine) (r : Req) : List String :=
 
 /-- The cases reach every region of the rule, and the desktop's and the Slurm-style ones say what they did. -/
 def test_cases_cover_the_rule (_ : T) : IO Unit := do
-  eq (Admit.decide desktop.1 desktop.2).line s!"ok 3 {12 * GiB}" "the desktop's case"
-  eq (slurm.map fun (m, r) => (Admit.decide m r).line) ["wait 1 15728640 1", "ok 1 0", "wait 1 15728640 1", "ok 1 0", "wait 6 16777216 1"]
+  eq (Admit.decide desktop.1 desktop.2) (.ok 3 (12 * GiB)) "the desktop's case"
+  eq (slurm.map fun (m, r) => Admit.decide m r) [.wait 1 15728640 1, .ok 1 0, .wait 1 15728640 1, .ok 1 0, .wait 6 16777216 1]
     "the Slurm-style cases"
   let counts := (cases.flatMap fun (m, r) => regions m r).foldl (fun (acc : List (String × Nat)) k =>
     match acc.find? (·.1 == k) with
