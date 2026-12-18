@@ -84,6 +84,8 @@ def World.host (w : World) : Host IO where
   config := some (w.home ++ "/.config/claim/config.toml")
   caps := w.caps.get
   found cmd := do return (← System.whichIn (w.home ++ "/bin:" ++ (← IO.getEnv "PATH").getD "") cmd).isSome
+  plugins := do System.pluginsIn (w.home ++ "/bin:" ++ (← IO.getEnv "PATH").getD "")
+  exec := System.execFile
   spawn j := do
     w.spawned.modify (· ++ [j.argv])
     let some cmd := j.argv.head? | return 127

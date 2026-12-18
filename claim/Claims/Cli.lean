@@ -20,6 +20,11 @@ def help : String := "claim: sized claims on a machine's cores and memory (ledge
   claim cap <machine|here> [--cores N|all] [--mem G|all]   the most that claims may take (all: no cap)
   claim reserve <machine|here> <cores> [--mem G]   the part of the machine kept for you, now: claims wait for the rest;
                                                    states the whole reservation, so `reserve here 0` lifts it
+  claim help [NAME]                                this help; of a plugin, its own (claim-NAME --help)
+  claim <name> …                                   when <name> is no command here, nor here or a configured machine: runs the
+                                                   first executable claim-<name> on PATH ([a-z0-9-]+), its output, input and
+                                                   exit code as they are, with the same environment; a plugin never replaces a
+                                                   command here; claim -h lists the plugins on PATH
   claim off|on <machine|here>                      refuses every claim / allows them again (on also ends a drain)
   claim drain <machine|here> [--deadline D] [--grace D] [--poll D] [--json]
                                                    turns the machine off, with its drain and deadline in its ledger (claim
@@ -686,10 +691,51 @@ def drainCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 := do
   | .error e => die h s!"drain {name}: {e}"
   | .ok r => report r; return 0
 
+/-- The commands that are claim's own: a plugin of the same name is never run. -/
+def commands : List String :=
+  ["show", "cap", "reserve", "off", "on", "run", "take", "renew", "drop", "wait", "log", "drain", "op", "supervise", "help"]
+
+/-- The help, then the plugins on PATH. -/
+def helpWithPlugins (h : Host IO) : IO Unit := do
+  h.out help
+  let ps ← h.plugins
+  h.out ""
+  if ps.isEmpty then h.out "Plugins: none (an executable claim-<name> on PATH is run by claim <name> …; claim help <name> runs claim-<name> --help)"
+  else
+    h.out "Plugins (an executable claim-<name> on PATH is run by claim <name> …; claim help <name> runs claim-<name> --help):"
+    for (n, p) in ps do h.out s!"  {n}  {p}"
+
+/-- `claim help <name>`: a command's help, or its plugin's own. -/
+def helpFor (h : Host IO) (name : String) : ExceptT UInt32 IO UInt32 := do
+  if commands.contains name then h.out help; return 0
+  match (← h.plugins).lookup name with
+  | some p => (h.exec p ["--help"] : IO _)
+  | none => bad h s!"no command or plugin {name}"
+
+/-- `claim <name> …` for a first word that is no command of claim's: a machine of the settings (or here) is shown, else the
+plugin `claim-<name>` on PATH runs with the rest of the words, its exit code claim's; else it is a usage error. -/
+def named (h : Host IO) (name : String) (args : List String) : ExceptT UInt32 IO UInt32 := do
+  let flag := (args.dropWhile (· != "--config")).drop 1 |>.head?
+  let parsed ← (Config.load flag (pure h.config) : IO _)
+  let machines := match parsed with | .ok p => (Config.resolve p {} none).machines | .error _ => []
+  if name == "here" || machines.contains name then
+    compute h args
+    return 0
+  let plugins ← if okPluginName name then (h.plugins : IO _) else pure []
+  match plugins.lookup name with
+  | some p => (h.exec p (args.drop 1) : IO _)
+  | none =>
+    match parsed with
+    | .error e => die h e
+    | .ok p =>
+      let f : File := { name := (flag <|> h.config).getD "the settings file (neither XDG_CONFIG_HOME nor HOME is set)", parsed := p }
+      bad h s!"unknown command {name}: {f.noMachine name}, and no claim-{name} on PATH"
+
 /-- `claim` on a world `h`. -/
 def cli (h : Host IO) (args : List String) : IO UInt32 := do
   let r ← match args with
-    | ["-h"] | ["--help"] | ["help"] => do h.out help; pure (.ok 0)
+    | ["-h"] | ["--help"] | ["help"] => do helpWithPlugins h; pure (.ok 0)
+    | "help" :: name :: _ => (helpFor h name).run
     | "op" :: rest => (opCmd h rest).run
     | "run" :: rest => (runCmd h rest).run
     | "take" :: rest => (takeCmd h rest).run
@@ -699,7 +745,9 @@ def cli (h : Host IO) (args : List String) : IO UInt32 := do
     | "drain" :: rest => (drainCmd h rest).run
     | "renew" :: rest => (claimOp h "renew" rest).run
     | "drop" :: rest => (claimOp h "drop" rest).run
-    | _ => (compute h args *> pure 0).run
+    | name :: _ =>
+      if name.startsWith "-" || commands.contains name then (compute h args *> pure 0).run else (named h name args).run
+    | [] => (compute h args *> pure 0).run
   match r with | .ok c => pure c | .error c => pure c
 
 end Claims

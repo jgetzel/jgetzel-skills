@@ -63,5 +63,10 @@ structure Host (m : Type → Type) where
   caps : m Wrap.Caps
   /-- Whether a command word names a file to run, as execvp finds it. -/
   found : String → m Bool
+  /-- The plugins on PATH: for each name, the first executable file `claim-<name>` (`[a-z0-9-]+`), in PATH's order. -/
+  plugins : m (List (String × String))
+  /-- Runs a file with these arguments, the standard streams and the environment passed on: its exit code, 127 when it did
+  not start. -/
+  exec : String → List String → m UInt32
 
 end Claims

@@ -62,7 +62,7 @@ def test_claim_help_and_op_from_the_binary (t : T) : IO Unit := do
   has (← readF [t.d, ".state", "claim", "ledger"]) "off 1"
   -- the default settings file is under XDG_CONFIG_HOME
   let r ← t.exec [← bin, "nowhere"]
-  eq r.code 1; has r.stderr s!"no machine nowhere: {t.d}/.config/claim/config.toml does not exist"
+  eq r.code 2; has r.stderr s!"no machine nowhere: {t.d}/.config/claim/config.toml does not exist"
 
 def test_claim_show_and_op (t : T) : IO Unit := do
   let w ← World.new t
@@ -229,7 +229,8 @@ def test_claim_reserve_and_the_one_machine_view (t : T) : IO Unit := do
   eq (← claim w ["reserve", "here", "x"]).code 2
   eq (← claim w ["reserve", "here", "2", "--mem", "x"]).code 2
   eq (← claim w ["reserve", "nowhere", "2"]).code 1
-  eq (← claim w ["nowhere"]).code 1
+  eq (← claim w ["nowhere"]).code 2
+  eq (← claim w ["show", "nowhere"]).code 1
 
 /-- Another machine's ledger ops run `claim op here …` there through the transport, every word reaching the far side as
 written though its shell reads the line again. -/
@@ -253,9 +254,11 @@ def test_claim_ops_on_another_machine_run_claim_there (t : T) : IO Unit := do
 def test_claim_an_unknown_machine (t : T) : IO Unit := do
   let w ← World.new t
   let r ← claim w ["nowhere"]
-  eq r.code 1; has r.stderr s!"no machine nowhere: {t.d}/.config/claim/config.toml does not exist"
+  eq r.code 2; has r.stderr s!"no machine nowhere: {t.d}/.config/claim/config.toml does not exist"
   farConfig t ["laptop"]
-  for args in [["nowhere"], ["show", "here", "nowhere"], ["cap", "nowhere", "--cores", "2"], ["reserve", "nowhere", "1"],
+  let r ← claim w ["nowhere"]
+  eq r.code 2; has r.stderr s!"no machine nowhere in {t.d}/.config/claim/config.toml"; eq r.stdout ""
+  for args in [["show", "nowhere"], ["show", "here", "nowhere"], ["cap", "nowhere", "--cores", "2"], ["reserve", "nowhere", "1"],
       ["off", "nowhere"], ["op", "nowhere", "ls"]] do
     let r ← claim w args
     eq r.code 1; has r.stderr s!"no machine nowhere in {t.d}/.config/claim/config.toml"; eq r.stdout ""

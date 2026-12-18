@@ -165,6 +165,30 @@ def whichIn (path cmd : String) : IO (Option String) := do
     if ← isFile p then return some p
   return none
 
+/-- The plugins in the search path `path`: for each name, the first executable file `claim-<name>`, in the path's order. -/
+def pluginsIn (path : String) : IO (List (String × String)) := do
+  let mut found : List (String × String) := []
+  for d in path.splitOn ":" do
+    let dir : System.FilePath := if d.isEmpty then "." else d
+    let entries ← try dir.readDir catch _ => pure #[]
+    let names := (entries.map (·.fileName)).qsort (· < ·)
+    for fileName in names do
+      let some name := if fileName.startsWith "claim-" then some (fileName.drop 6).toString else none | continue
+      if !Claims.okPluginName name || found.any (·.1 == name) then continue
+      let p := (dir / fileName).toString
+      let isFile ← try pure ((← System.FilePath.metadata p).type != .dir) catch _ => pure false
+      if isFile && (← succeeds ["test", "-x", p]) then found := found ++ [(name, p)]
+  return found
+
+/-- Runs a file with the standard streams and the environment passed on. -/
+def execFile (path : String) (args : List String) : IO UInt32 := do
+  try
+    let c ← IO.Process.spawn { cmd := path, args := args.toArray }
+    return (← c.wait)
+  catch e =>
+    IO.eprintln s!"claim: {path}: {e}"
+    return 127
+
 /-- `whichIn` on PATH, the search path the job is started with. -/
 def which (cmd : String) : IO (Option String) := do
   whichIn ((← IO.getEnv "PATH").getD "/usr/bin:/bin") cmd
@@ -261,6 +285,8 @@ def host (dir : System.FilePath) (config : Option String) (self : List String :=
   config := config
   caps := caps
   found cmd := return (← which cmd).isSome
+  plugins := do pluginsIn ((← IO.getEnv "PATH").getD "")
+  exec := execFile
   spawn := spawnJob
   ancestors := ancestors
   detach := detachArgv
