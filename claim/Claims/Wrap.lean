@@ -2,7 +2,7 @@ import Claims.Config
 import Claims.Text
 
 /-! How a granted claim and a command become the process claim starts: placeholder substitution, the wrapper argv, and the
-reading of how the job ended. All pure. -/
+reading of how the job ended. All pure but `endScope`, which runs `systemctl` through the `run` it is given. -/
 
 namespace Claims.Wrap
 open Claims
@@ -91,5 +91,15 @@ def finish (unit : Option String) (g : Grant) (result : Option String) : Outcome
       some s!"claim: the job used more than its {gi g.memKib}G claim and was stopped; claim more with --mem"
     else none
   { message, resetFailed := reset }
+
+/-- Ends the scope `unit` of a job under grant `g` that exited `rc`: when it failed, the scope's `Result` is read through
+`run`, an out-of-memory kill said through `say`, and a failed scope reset. -/
+def endScope {m : Type → Type} [Monad m] (run : List String → m (Option (Int × String))) (say : String → m Unit)
+    (unit : String) (g : Grant) (rc : UInt32) : m Unit := do
+  if rc != 0 then
+    let result := (← run ["systemctl", "--user", "show", "-p", "Result", "--value", unit]).map (strip ·.2)
+    let o := finish (some unit) g result
+    if let some msg := o.message then say msg
+    if let some ru := o.resetFailed then discard <| run ["systemctl", "--user", "reset-failed", ru]
 
 end Claims.Wrap

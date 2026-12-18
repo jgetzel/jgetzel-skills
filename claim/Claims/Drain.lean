@@ -1,5 +1,4 @@
-import Claims.Args
-import Claims.Remote
+import Claims.Cmd
 import Claims.Jobs
 import Claims.Json
 
@@ -148,3 +147,49 @@ def run (h : Host IO) (name : String) (deadline grace : Int) (pollMs : Nat) : Ex
   return { deadline, stopped := stopped, killed }
 
 end Claims.Drain
+
+namespace Claims
+
+/-- `claim drain M [--deadline D] [--grace D] [--poll D] [--json]`: runs on `M` itself, through its transport when it is another
+machine, and prints what it did once the machine's claims are gone. -/
+def drainCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 := do
+  let (pos, fl) ← orBad h (Args.parse ["--deadline", "--grace", "--poll", "--config", "--wire", "--as"] ["--json"] args ([], []))
+  wireCheck h fl
+  let [n] := pos | bad h "usage: claim drain <machine|here> [--deadline D] [--grace D] [--poll D] [--json]"
+  let name := (fl.get "--as").getD n
+  let f ← readFile h (fl.get "--config")
+  let target ← orDie h (f.target n)
+  let deadlineArg := (fl.get "--deadline").getD "10m"
+  let graceArg := (fl.get "--grace").getD "30s"
+  let when_ ← orBad h (Drain.parseWhen deadlineArg)
+  let grace ← orBad h (Drain.parseSeconds "--grace" graceArg)
+  let pollMs ← match fl.get "--poll" with
+    | some p => do pure (← orBad h (Args.durationMs "--poll" p)).toNat
+    | none => pure 1000
+  let json := fl.has "--json"
+  let report (r : Drain.Result) : IO Unit := h.out (if json then (r.json name).compress else r.text name)
+  if let some m := target then
+    let there ← orDie h (f.there {} m)
+    let buf ← IO.mkRef ByteArray.empty
+    let argv := there (["drain", "here", "--wire", toString PROTOCOL, "--as", n, "--json", "--deadline", deadlineArg,
+      "--grace", graceArg, "--poll", toString pollMs ++ "ms"])
+    let some code ← (h.stream argv fun b => buf.modify (·.append b) : IO _) | die h s!"{m}: the transport did not start"
+    if code != 0 then
+      die h s!"{m}: the drain ended with exit {code}; the machine stays off, and its deadline is enforced only while the drain runs"
+    let text := (String.fromUTF8? (← buf.get)).getD ""
+    let some r := (Json.parse (strip text)).toOption.bind Drain.Result.ofJson | die h s!"{m}: unreadable answer to drain: {text.quote}"
+    report r
+    return 0
+  let now ← h.now
+  let deadline ← match when_ with
+    | .after s => pure (now + s)
+    | .clock t =>
+      let out ← (h.run ["date", "+%H:%M:%S"] : IO _)
+      let some here := out.bind fun (c, o) => if c == 0 then Drain.parseTimeOfDay o else none
+        | die h "cannot read the local time (date +%H:%M:%S)"
+      pure (now + Drain.secondsUntil here t)
+  match ← (Drain.run h name deadline grace pollMs).run with
+  | .error e => die h s!"drain {name}: {e}"
+  | .ok r => report r; return 0
+
+end Claims

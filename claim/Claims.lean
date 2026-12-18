@@ -12,6 +12,13 @@ import Claims.Json
 import Claims.Remote
 import Claims.Admit
 import Claims.Acquire
+import Claims.Cmd
+import Claims.Show
+import Claims.Request
+import Claims.RemoteJob
+import Claims.Run
+import Claims.Take
+import Claims.Help
 import Claims.Cli
 import Claims.Config
 import Claims.Wrap
