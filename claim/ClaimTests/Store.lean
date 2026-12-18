@@ -35,7 +35,7 @@ def sampleLedger : Ledger :=
 #guard (Ledger.Op.parse ["bogus"]) matches .error { code := 2, .. }
 -- a try held by a pid, with the process table unreadable, is no answer but an error; one by a pid not running is refused
 def heldTry : Ledger.Op := .try_ { id := "a", cores := some 1, mem := 0, holder := some 7, wait_s := 60, who := "w", cmd := "" }
-#guard (heldTry.apply {} (some IDLE) 0 none).2 == { out := "error the process table could not be read\n" }
+#guard (heldTry.apply {} (some IDLE) 0 none).2 == { out := .undecided "the process table could not be read" }
 #guard (heldTry.apply {} (some IDLE) 0 (some [])).2.code == 2
 
 -- the readings: busy cores from two /proc/stat lines, macOS's vm_stat, process start times

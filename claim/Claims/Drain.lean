@@ -81,26 +81,20 @@ claims left are stopped (their jobs' records marked drained, their holders' grou
 the groups still running are sent KILL. An error when claims remain after that. Progress goes to stderr as `name`'s. -/
 def run (h : Host IO) (name : String) (deadline grace : Int) (pollMs : Nat) : ExceptT String IO Result := do
   let say (s : String) : IO Unit := h.err s!"claim: drain {name}: {s}"
-  let ask (args : List String) : ExceptT String IO String := do
+  let ask (args : List String) : ExceptT String IO Ledger.Out := do
     let r ← (callReply h Via.hereOnly none args : IO _)
     if r.code != 0 then throw (if r.err.isEmpty then s!"{args.headD ""} failed" else r.err)
     return r.out
-  let count (out : String) : ExceptT String IO Nat :=
-    match (strip out).toNat? with
-    | some n => pure n
-    | none => throw s!"unreadable answer {out.quote}"
+  let unread {α} (args : List String) : ExceptT String IO α := throw s!"no answer to {args.headD ""}"
   let poll : ExceptT String IO (Nat × Option Int) := do
-    let out ← ask ["draining"]
-    match words out with
-    | [n, d] => return (← count n, if d == "-" then none else parseInt d)
-    | _ => throw s!"unreadable answer {out.quote}"
+    let .draining n d ← ask ["draining"] | unread ["draining"]
+    return (n, d)
   let stop : ExceptT String IO (List Nat × List String) := do
-    let out ← ask ["stop"]
-    match out.splitOn "\n" with
-    | pids :: ids :: _ => return ((words pids).filterMap String.toNat?, words ids)
-    | _ => throw s!"unreadable answer {out.quote}"
+    let .stop pids ids ← ask ["stop"] | unread ["stop"]
+    return (pids, ids)
   let mut deadline := deadline
-  let mut n ← count (← ask ["drain", toString deadline])
+  let .drain first ← ask ["drain", toString deadline] | unread ["drain"]
+  let mut n := first
   say s!"off, deadline in {span (deadline - (← h.now))}, {n} claims to wait for"
   let mut told := n
   let mut saidAt ← h.now

@@ -10,9 +10,7 @@ namespace Claims
 def nestedIn (h : Host IO) (pid : Nat) : IO (Option (String × Int × Int)) := do
   let anc ← h.ancestors
   if anc.isEmpty then return none
-  let r ← callReply h Via.hereOnly none ("held" :: anc.map toString)
-  let [id, c, m] := words r.out | return none
-  let (some c, some m) := (parseInt c, parseInt m) | return none
+  let .held (some (id, c, m)) := (← callReply h Via.hereOnly none ("held" :: anc.map toString)).out | return none
   let j ← callReply h Via.hereOnly none ["hold", id, toString pid]
   return if j.code == 0 then some (id, c, m) else none
 
@@ -50,11 +48,10 @@ def detachJob (h : Host IO) (s : Config.Settings) (caps : Wrap.Caps) (g : Wrap.G
 /-- Ends this process's part in claim `id` here, which it holds: when no other process holds it, it is dropped, or with
 `keep` timed for `ttl` seconds from now, in the same step that takes this holder off (a claim the drain stopped is dropped). Whether the claim was stopped by the drain. -/
 def leave (h : Host IO) (id : String) (pid : Nat) (keep : Bool) (ttl : Int) : IO Bool := do
-  let r ← callReply h Via.hereOnly none (["unhold", id, toString pid] ++ if keep then [toString ttl] else [])
-  if r.code != 0 then return false
-  let [live, stopped] := words r.out | return false
-  if live == "0" && (!keep || stopped == "1") then release h Via.hereOnly none id
-  return stopped == "1"
+  let .unhold live stopped := (← callReply h Via.hereOnly none (["unhold", id, toString pid] ++ if keep then [toString ttl] else [])).out
+    | return false
+  if live == 0 && (!keep || stopped) then release h Via.hereOnly none id
+  return stopped
 
 /-- What `run --detach` prints of the job it started under claim `claim`: its id (`JOB@M` on another machine), or its JSON. -/
 def detached (json : Bool) (mach : Option String) (claim job : String) : String :=
@@ -141,7 +138,7 @@ def runCmd (h : Host IO) (i : Invocation) : ExceptT UInt32 IO UInt32 := do
       h.err s!"claim: no claim {id} here (it ended, or its time ran out)"
       return NOT_RUN
     if j.code != 0 then die h (if j.err.isEmpty then s!"hold {id} failed" else j.err)
-    let [some c, some m, some o] := (words j.out).map parseInt | die h s!"hold {id}: {j.out.quote}"
+    let .hold c m o := j.out | die h s!"hold {id}: no answer"
     return ← under id c m (o != 0) (fl.has "--keep")
   if cands == [none] then
     if let some (id, c, m) ← (nestedIn h pid : IO _) then return ← under id c m true false

@@ -19,16 +19,13 @@ def sampled {m : Type → Type} [Monad m] (h : Host m) (tries : Nat := 3) : m (E
       if i + 1 < tries then h.sleep 200
   return .error s!"reading the machine failed {tries} times: {last}"
 
-/-- Runs the op `args` (`Ledger.Op.parse`) on this machine's ledger. -/
-def runOp {m : Type → Type} [Monad m] (h : Host m) (args : List String) : m Reply := do
-  let op ← match Op.parse args with
-    | .ok op => pure op
-    | .error r => return r
+/-- Runs `op` on this machine's ledger. -/
+def runOp {m : Type → Type} [Monad m] (h : Host m) (op : Op) : m Reply := do
   let mut reading : Option Sample := none
   if op.reads then
     match ← sampled h with
     | .ok x => reading := some x
-    | .error e => return (match op with | .try_ _ => { out := s!"error {e}\n" } | _ => { code := 1, err := e })
+    | .error e => return (match op with | .try_ _ => { out := .undecided e } | _ => { code := 1, err := e })
   let s := reading
   h.store.withLock fun txt => do
     match Ledger.parse txt with
@@ -40,5 +37,11 @@ def runOp {m : Type → Type} [Monad m] (h : Host m) (args : List String) : m Re
       let (l', r) := op.apply (l.clean now alive) s now procs
       let t := l'.print
       return (if t == txt then none else some t, r)
+
+/-- Runs the op `args` (`Ledger.Op.parse`) on this machine's ledger. -/
+def runArgs {m : Type → Type} [Monad m] (h : Host m) (args : List String) : m Reply :=
+  match Op.parse args with
+  | .ok op => runOp h op
+  | .error r => pure r
 
 end Claims

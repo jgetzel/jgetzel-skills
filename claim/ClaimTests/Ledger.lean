@@ -6,14 +6,31 @@ import Claims.Acquire
 
 open Claims
 
-#guard parseTry "ok 4 1024" == .ok 4 1024
-#guard parseTry "ok 4" == .gone
-#guard parseTry "wait 2 1024 3" == .wait 2 1024 3
-#guard parseTry "never 8 16" == .never 8 16
-#guard parseTry "off" == .off
-#guard parseTry "" == .gone
-#guard parseTry "wait 2" == .gone
-#guard parseTry "error reading the machine failed" == .error "reading the machine failed"
+open Ledger in
+def tryOp : Op := .try_ { id := "a", cores := some 1, mem := 0, wait_s := 60, who := "w", cmd := "" }
+
+open Ledger in
+#guard Out.ofText tryOp "ok 4 1024" == some (.answer (.ok 4 1024))
+open Ledger in
+#guard Out.ofText tryOp "ok 4" == none
+open Ledger in
+#guard Out.ofText tryOp "wait 2 1024 3" == some (.answer (.wait 2 1024 3))
+open Ledger in
+#guard Out.ofText tryOp "never 8 16" == some (.answer (.never 8 16))
+open Ledger in
+#guard Out.ofText tryOp "off" == some (.answer .off)
+open Ledger in
+#guard Out.ofText tryOp "" == none
+open Ledger in
+#guard Out.ofText tryOp "wait 2" == none
+open Ledger in
+#guard Out.ofText tryOp "error reading the machine failed" == some (.undecided "reading the machine failed")
+-- every answer reads back as the op that asked
+open Ledger in
+#guard [(Op.hold "a" none, Out.hold 2 1024 1), (.unhold "a" 4 none, .unhold 0 true), (.held [4], .held (some ("a", 2, 1024))),
+  (.held [4], .held none), (.renew "a" 60, .renew 1060), (.drain 9, .drain 3), (.draining, .draining 3 (some 9)),
+  (.draining, .draining 0 none), (.stop, .stop [4, 5] ["a", "b"]), (.stop, .stop [] []), (.off, .done)].all fun (op, o) =>
+  Out.ofText op o.text == some o
 
 def lsSample : String := "24 9.30 25165824 15000000 24 25165824 0 4 8388608
 c a1 6 8388608 p31 700 ~600 sr-3 nix build .#x

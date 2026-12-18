@@ -9,11 +9,8 @@ namespace Claims
 def lsOf (h : Host IO) (via : Via) (mach : Option String) : IO (Except String Ls) := do
   match ← ask h via mach ["ls"] with
   | .error e => return .error e
-  | .ok r =>
-    if r.code != 0 then return .error (if r.err.isEmpty then s!"ls failed (exit {r.code})" else r.err)
-    match parseLs r.out with
-    | some l => return .ok l
-    | none => return .error "unreachable (its ls does not read)"
+  | .ok { out := .ls l, .. } => return .ok l
+  | .ok r => return .error (if r.err.isEmpty then s!"ls failed (exit {r.code})" else r.err)
 
 /-- Whether claimed memory is enforced on a machine with these settings and capabilities. -/
 def enforcement (limit : Bool) (caps : Wrap.Caps) : Enforcement :=
@@ -107,14 +104,17 @@ def opCmd (h : Host IO) (i : Invocation) : ExceptT UInt32 IO UInt32 := do
     let f ← readFile h i.config
     pure (← orDie h (f.target mach), f.via {})
   let r ← (callReply h via c op : IO _)
-  let r ← if mach == "here" && op == ["ls"] && r.code == 0 then do
+  let r ← match r.out with
+    | .ls l =>
+      if mach != "here" then pure r else do
       let limit ← match ← loadFile h i.config with
         | .ok f => pure (Config.resolve f.parsed {} none).limit
         | .error _ => pure true
-      pure { r with out := r.out ++ s!"enforced {(enforcement limit (← h.caps)).word}\n" }
-    else pure r
+      pure { r with out := .ls { l with enforced := some (enforcement limit (← h.caps)) } }
+    | _ => pure r
   h.out opHeader
-  unless r.out.isEmpty do h.out (if r.out.endsWith "\n" then String.ofList r.out.toList.dropLast else r.out)
+  let text := r.out.text
+  unless text.isEmpty do h.out (if text.endsWith "\n" then String.ofList text.toList.dropLast else text)
   unless r.err.isEmpty do h.err s!"claim: {r.err}"
   return r.code
 

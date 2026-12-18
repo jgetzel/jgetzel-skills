@@ -230,10 +230,36 @@ def admit (l : Ledger) (s : Sample) (now : Int) (holder : Option Holder) (r : Re
     ({ l with tickets := rest ++ [ticket] }, d)
   | _ => ({ l with tickets := rest }, d)
 
-/-- An op's exit code, stdout and stderr: 0 done, 1 failed, 2 bad arguments, 3 no such claim. -/
+/-- What an op answers when it succeeds. -/
+inductive Out
+  /-- nothing: `drop`, `cap`, `reserve`, `off`, `on`, and an op that failed -/
+  | done
+  /-- `try`: the rule's decision -/
+  | answer (a : Admit.Answer)
+  /-- `try`: the machine could not decide now (its reading or its process table failed); asking again may -/
+  | undecided (why : String)
+  /-- `hold`: the claim's cores and memory, and how many other running processes hold it -/
+  | hold (cores mem_kb : Int) (others : Nat)
+  /-- `unhold`: how many running holders are left, and whether the drain stopped the claim -/
+  | unhold (live : Nat) (stopped : Bool)
+  /-- `held`: the claim the first of the processes holds, with its cores and memory -/
+  | held (claim : Option (String × Int × Int))
+  /-- `renew`: when the claim expires now -/
+  | renew (expires : Int)
+  /-- `drain`: how many claims are left -/
+  | drain (claims : Nat)
+  /-- `draining`: how many claims are left, and the drain's deadline (none once `on` lifted it) -/
+  | draining (claims : Nat) (deadline : Option Int)
+  /-- `stop`: the pids of the running holders, and the ids of the claims it stopped -/
+  | stop (pids : List Nat) (ids : List String)
+  /-- `ls` -/
+  | ls (l : Ls)
+  deriving BEq, Repr
+
+/-- An op's exit code, answer and error: 0 done, 1 failed, 2 bad arguments, 3 no such claim. -/
 structure Reply where
   code : UInt32 := 0
-  out : String := ""
+  out : Out := .done
   err : String := ""
   deriving BEq, Repr
 
@@ -352,8 +378,8 @@ def Op.pids : Op → List Nat
   | _ => []
 
 /-- The op on a cleaned ledger, the machine read as `s` (for `try` and `ls`) at `now`, with `procs` the running
-processes among `Op.pids` (none: unknown): the ledger to keep and the reply. A `try` that cannot be answered says
-`error <why>`. -/
+processes among `Op.pids` (none: unknown): the ledger to keep and the reply. A `try` that cannot be answered is
+`undecided`. -/
 def Op.apply (op : Op) (l : Ledger) (s : Option Sample) (now : Int) (procs : Option (List (Nat × String))) : Ledger × Reply :=
   let holderOf (p : Nat) : Except (Bool × String) Holder := match procs with
     | none => .error (true, "the process table could not be read")
@@ -362,18 +388,18 @@ def Op.apply (op : Op) (l : Ledger) (s : Option Sample) (now : Int) (procs : Opt
       | none => .error (false, s!"no process {p}")
   match op with
   | .ls => match s with
-    | some s => (l, { out := (l.toLs s).text })
+    | some s => (l, { out := .ls (l.toLs s) })
     | none => (l, { code := 1, err := "no reading" })
   | .try_ r => match s with
-    | none => (l, { out := "error no reading\n" })
+    | none => (l, { out := .undecided "no reading" })
     | some s =>
       let h : Except (Bool × String) (Option Holder) := match r.holder with
         | none => .ok none
         | some p => some <$> holderOf p
       match h with
-      | .error (true, e) => (l, { out := s!"error {e}\n" })
+      | .error (true, e) => (l, { out := .undecided e })
       | .error (false, e) => (l, { code := 2, err := e })
-      | .ok h => let (l', d) := l.admit s now h r; (l', { out := d.line ++ "\n" })
+      | .ok h => let (l', d) := l.admit s now h r; (l', { out := .answer d })
   | .drop id =>
     if l.claims.any (·.id == id) || l.tickets.any (·.id == id) then
       ({ l with claims := l.claims.filter (·.id != id), tickets := l.tickets.filter (·.id != id) }, {})
@@ -388,11 +414,11 @@ def Op.apply (op : Op) (l : Ledger) (s : Option Sample) (now : Int) (procs : Opt
         | some secs => if live.isEmpty && !c.stopped then some (now + secs) else c.expires
         | none => c.expires
       ({ l with claims := l.claims.map fun x => if x.id == id then { c with holders := hs, expires } else x },
-       { out := s!"{live.length} {if c.stopped then 1 else 0}\n" })
+       { out := .unhold live.length c.stopped })
   | .renew id secs =>
     if l.claims.any (fun c => c.id == id && !c.stopped) then
       ({ l with claims := l.claims.map fun c => if c.id == id then { c with expires := some (now + secs) } else c },
-       { out := s!"{now + secs}\n" })
+       { out := .renew (now + secs) })
     else (l, { code := 3, err := s!"no claim {id}" })
   | .hold id p =>
     match l.claims.find? (fun c => c.id == id && !c.stopped) with
@@ -406,24 +432,62 @@ def Op.apply (op : Op) (l : Ledger) (s : Option Sample) (now : Int) (procs : Opt
       | .ok c' =>
         let others := c.holders.filter fun x => p != some x.pid && (procs.getD []).contains (x.pid, x.start)
         ({ l with claims := l.claims.map fun x => if x.id == id then c' else x },
-         { out := s!"{c'.cores} {c'.mem_kb} {others.length}\n" })
+         { out := .hold c'.cores c'.mem_kb others.length })
   | .held ps =>
     match procs with
     | none => (l, { code := 1, err := "the process table could not be read" })
     | some live =>
       let hit := ps.findSome? fun p => (live.lookup p).bind fun st => l.claims.find? (·.holders.contains ⟨p, st⟩)
-      (l, { out := hit.elim "" fun c => s!"{c.id} {c.cores} {c.mem_kb}\n" })
+      (l, { out := .held (hit.map fun c => (c.id, c.cores, c.mem_kb)) })
   | .cap c m => ({ l with cap := (c.getD l.cap.1, m.getD l.cap.2) }, {})
   | .reserve c m => ({ l with res := (c, m) }, {})
   | .off => ({ l with off := true }, {})
   | .on => ({ l with off := false, drain := none }, {})
-  | .drain d => ({ l with off := true, drain := some d }, { out := s!"{l.claims.length}\n" })
-  | .draining => (l, { out := s!"{l.claims.length} {optText l.drain}\n" })
+  | .drain d => ({ l with off := true, drain := some d }, { out := .drain l.claims.length })
+  | .draining => (l, { out := .draining l.claims.length l.drain })
   | .stop =>
     let marked := l.claims.map fun c => { c with stopped := true, expires := none }
     let kept := marked.filter (!·.holders.isEmpty)
     let pids := (kept.flatMap fun c => c.holders.map (·.pid)).eraseDups
-    ({ l with claims := kept }, { out := s!"{" ".intercalate (pids.map toString)}\n{" ".intercalate (marked.map (·.id))}\n" })
+    ({ l with claims := kept }, { out := .stop pids (marked.map (·.id)) })
+
+/-- The text `claim op` prints of an answer. -/
+def Out.text : Out → String
+  | .done => ""
+  | .answer a => a.line ++ "\n"
+  | .undecided why => s!"error {why}\n"
+  | .hold c m o => s!"{c} {m} {o}\n"
+  | .unhold live stopped => s!"{live} {if stopped then 1 else 0}\n"
+  | .held none => ""
+  | .held (some (id, c, m)) => s!"{id} {c} {m}\n"
+  | .renew e => s!"{e}\n"
+  | .drain n => s!"{n}\n"
+  | .draining n d => s!"{n} {optText d}\n"
+  | .stop pids ids => s!"{" ".intercalate (pids.map toString)}\n{" ".intercalate ids}\n"
+  | .ls l => l.text
+
+/-- The answer to `op` in the text `Out.text` prints; none when it does not read. -/
+def Out.ofText (op : Op) (s : String) : Option Out :=
+  let n (x : String) : Option Nat := x.toNat?
+  match op, words s with
+  | .ls, _ => (parseLs s).map .ls
+  | .try_ _, ["ok", c, g] => do return .answer (.ok (← parseInt c) (← parseInt g))
+  | .try_ _, ["wait", a, b, k] => do return .answer (.wait (← parseInt a) (← parseInt b) (← parseInt k))
+  | .try_ _, ["never", a, b] => do return .answer (.never (← parseInt a) (← parseInt b))
+  | .try_ _, ["off"] => some (.answer .off)
+  | .try_ _, "error" :: why => some (.undecided (" ".intercalate why))
+  | .hold .., [c, m, o] => do return .hold (← parseInt c) (← parseInt m) (← n o)
+  | .unhold .., [live, st] => do return .unhold (← n live) (st == "1")
+  | .held _, [] => some (.held none)
+  | .held _, [id, c, m] => do return .held (some (id, ← parseInt c, ← parseInt m))
+  | .renew .., [e] => (parseInt e).map .renew
+  | .drain _, [k] => (n k).map .drain
+  | .draining, [k, d] => do return .draining (← n k) (← if d == "-" then pure none else some <$> parseInt d)
+  | .stop, _ => match s.splitOn "\n" with
+    | pids :: ids :: _ => do return .stop (← (words pids).mapM n) (words ids)
+    | _ => none
+  | .drop _, [] | .cap .., [] | .reserve .., [] | .off, [] | .on, [] => some .done
+  | _, _ => none
 
 end Ledger
 end Claims

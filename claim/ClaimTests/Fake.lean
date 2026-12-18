@@ -137,8 +137,16 @@ def World.host (w : World) : Host IO where
   dir := w.dir
   cwd := pure w.home
 
+/-- A ledger op's reply as a test reads it: its exit code, its answer as `claim op` prints it, and its error. -/
+structure Said where
+  code : UInt32
+  out : String
+  err : String
+
 /-- A ledger op here, as another process would make it. -/
-def op (w : World) (args : List String) : IO Ledger.Reply := runOp w.host args
+def op (w : World) (args : List String) : IO Said := do
+  let r ← runArgs w.host args
+  return { code := r.code, out := r.out.text, err := r.err }
 
 /-- The `ls` lines of a kind (`c` or `q`). -/
 def rows (w : World) (tag : String) : IO (List String) :=
