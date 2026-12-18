@@ -10,10 +10,16 @@ open Claims Claims.Tests
 /-- The `claim` next to claim-tests. -/
 def bin : IO String := return ((← IO.appPath).parent.getD ".").toString ++ "/claim"
 
-/-- `claim args…` in-process in `w`, polling every 200 ms, with `steady` as the memory wait: its code, stdout and stderr. -/
+/-- A `run` polling every 200 ms, with `steady` as the memory wait. -/
+def quick (args : List String) (steady : Int) : List String :=
+  match args with
+  | "run" :: rest => ["run", "--poll", "200ms", "--steady", s!"{steady}s"] ++ rest
+  | _ => args
+
+/-- `claim args…` in-process in `w` (a `run` as `quick`): its code, stdout and stderr. -/
 def claim (w : World) (args : List String) (steady : Int := STEADY) : IO R := do
   let w ← w.fresh
-  let code ← Claims.cli w.host { pollMs := 200, steadyS := steady } args
+  let code ← Claims.cli w.host (quick args steady)
   return { stdout := ← w.out.get, stderr := ← w.err.get, code := code.toNat }
 
 /-- A ledger op here, as another process would make it. -/
@@ -26,7 +32,7 @@ def rows (w : World) (tag : String) : IO (List String) :=
 /-- `claim run …` in the background: its world, whose `out` and `err` are its own, and its exit code to come. -/
 def bgRun (w : World) (args : List String) (steady : Int := STEADY) : IO (World × Task (Except IO.Error UInt32)) := do
   let w ← w.fresh
-  let task ← IO.asTask (Claims.cli w.host { pollMs := 200, steadyS := steady } ("run" :: args)) .dedicated
+  let task ← IO.asTask (Claims.cli w.host (quick ("run" :: args) steady)) .dedicated
   return (w, task)
 
 /-- Waits (100 ms steps, up to 20 s) for `p`. -/
@@ -47,17 +53,23 @@ def test_claim_help_and_op_from_the_binary (t : T) : IO Unit := do
   has (← t.exec [← bin, "-h"]).stdout "claim: sized claims"
   -- this machine's real reading, and its ledger under XDG_STATE_HOME
   let r ← t.exec [← bin, "op", "here", "ls"]
-  eq r.code 0; eq (words ((splitlines r.stdout).headD "")).length 9
+  eq r.code 0; eq ((splitlines r.stdout).headD "") "claim-op 1"; eq (words ((splitlines r.stdout).getD 1 "")).length 9
+  eq ((splitlines (← t.exec [← bin, "op", "here", "bogus"]).stdout).headD "") "claim-op 1"
   eq (← t.exec [← bin, "op", "here", "bogus"]).code 2
   eq (← t.exec [← bin, "op", "here", "off"]).code 0
-  eq (strip (← t.exec [← bin, "here"]).stdout) "here: off"
+  let r ← t.exec [← bin, "here"]
+  eq ((splitlines r.stdout).headD "") "here: off"; has r.stdout "  claimed memory is "
   has (← readF [t.d, ".state", "claim", "ledger"]) "off 1"
+  -- the default settings file is under XDG_CONFIG_HOME
+  let r ← t.exec [← bin, "nowhere"]
+  eq r.code 1; has r.stderr s!"no machine nowhere: {t.d}/.config/claim/config.toml does not exist"
 
 def test_claim_show_and_op (t : T) : IO Unit := do
   let w ← World.new t
   has (← claim w []).stdout "here: 0 of 8 cores claimed (cap 8 of 8, 0.0 busy), 0.0 of 16.0G claimed (16.0G available)"
-  eq ((splitlines (← claim w ["op", "here", "ls"]).stdout).headD "") "8 0.00 16777216 16777216 8 16777216 0 0 0"
+  eq ((splitlines (← claim w ["op", "here", "ls"]).stdout).take 2) ["claim-op 1", "8 0.00 16777216 16777216 8 16777216 0 0 0"]
   has (← claim w ["--json"]).stdout "\"ncpu\":8"
+  has (← claim w ["--json"]).stdout "{\"v\":1,\"here\":{\"avail_kb\":16777216,\"busy\":0,"
   eq (← claim w ["op", "here", "bogus"]).code 2
 
 def test_claim_cap_off_on (t : T) : IO Unit := do
@@ -65,7 +77,7 @@ def test_claim_cap_off_on (t : T) : IO Unit := do
   discard <| claim w ["cap", "here", "--cores", "3"]
   has (← claim w []).stdout "cap 3 of 8"
   discard <| claim w ["off", "here"]
-  eq (strip (← claim w []).stdout) "here: off" "off, nothing claimed"
+  eq (splitlines (← claim w []).stdout) ["here: off", "  claimed memory is not enforced here (no systemd user scope): a reservation only"] "off, nothing claimed"
   discard <| claim w ["on", "here"]
   discard <| claim w ["cap", "here", "--cores", "all"]
   has (← claim w []).stdout "cap 8 of 8"
@@ -74,11 +86,12 @@ def test_claim_cap_off_on (t : T) : IO Unit := do
 def test_claim_run_holds_the_claim_while_it_runs (t : T) : IO Unit := do
   let w ← World.new t
   let b ← bin
-  let r ← claim w ["run", "--cores", "3", "--mem", "1.5", "--", "sh", "-c", s!"echo $SWARM_CORES $SWARM_MEM_KB $MAKEFLAGS; {shquote b} op here ls"]
+  let r ← claim w ["run", "--cores", "3", "--mem", "1.5", "--", "sh", "-c", s!"echo {"{"}cores} {"{"}mem} {"{"}claim}; {shquote b} op here ls"]
   eq r.code 0
-  has r.stdout "3 1572864 -j3"
+  let id := s!"sh-{← IO.Process.getPID}-1000000"
+  has r.stdout s!"3 1536 {id}\n"
   -- held by this process, by its pid and start time
-  has r.stdout s!" 3 1572864 p{(← IO.Process.getPID)}@"
+  has r.stdout s!"c {id} 3 1572864 p{(← IO.Process.getPID)}@"
   -- and drops it
   eq (← rows w "c").length 0
 
@@ -86,6 +99,21 @@ def test_claim_run_exits_with_the_commands_code (t : T) : IO Unit := do
   let w ← World.new t
   eq (← claim w ["run", "--cores", "1", "--", "sh", "-c", "exit 7"]).code 7
   eq (← claim w ["run", "--cores", "1", "--", "true"]).code 0
+
+/-- A command that is not there is 127, said before anything is claimed, even on a full machine; one named by a placeholder
+is looked for once it is known, and its claim is dropped. -/
+def test_claim_run_a_missing_command_is_127 (t : T) : IO Unit := do
+  let w ← World.new t
+  for flags in [[], ["--no-nice", "--no-limit"]] do
+    let r ← claim w (["run", "--cores", "1"] ++ flags ++ ["--", "no-such-command-x", "a"])
+    eq r.code 127; has r.stderr "claim: no-such-command-x: command not found"
+  has (← op w ["try", "hog", "8", "1024", "-", "t", "60", "w", "cmd"]).out "ok 8"
+  eq (← claim w ["run", "--cores", "1", "--", "no-such-command-x"]).code 127
+  discard <| op w ["drop", "hog"]
+  let r ← claim w ["run", "--cores", "1", "--", "x{cores}"]
+  eq r.code 127; has r.stderr "claim: x1: command not found"
+  eq (← rows w "c").length 0; eq (← rows w "q").length 0
+  eq (← w.spawned.get) []
 
 def test_claim_run_nothing_fits_is_255 (t : T) : IO Unit := do
   let w ← World.new t
@@ -96,11 +124,12 @@ def test_claim_run_nothing_fits_is_255 (t : T) : IO Unit := do
 def test_claim_run_at_the_lowest_priority_and_with_its_claim (t : T) : IO Unit := do
   let w ← World.new t
   let niced := strip (← t.exec ["nice", "-n", "19", "sh", "-c", "ps -o nice= -p $$ | tr -d ' '"]).stdout
-  let r ← claim w ["run", "--cores", "2", "--", "sh", "-c", "echo $SWARM_CORES nice=$(ps -o nice= -p $$ | tr -d ' ')"]
+  let r ← claim w ["run", "--cores", "2", "--", "sh", "-c", "echo {cores} nice=$(ps -o nice= -p $$ | tr -d ' ')"]
   eq r.stdout s!"2 nice={niced}\n"; eq r.code 0
   eq (← rows w "c").length 0
   -- where ionice works the job's I/O class is idle
   if (← t.exec ["ionice", "-c3", "true"]).code == 0 then
+    w.caps.modify ({ · with ionice := true })
     has (← claim w ["run", "--", "sh", "-c", "ionice -p $$"]).stdout "idle"
 
 def test_claim_run_est_is_in_the_claim_line (t : T) : IO Unit := do
@@ -146,17 +175,44 @@ def test_claim_run_a_failed_reading_is_asked_again (t : T) : IO Unit := do
   eq r.code 0; eq r.stdout "ran\n"
   has r.stderr "here: reading the machine failed 3 times: the fake reading failed; asking again"
 
-/-- A hc that knows one machine and answers nothing else. -/
-def hcWith (t : T) : IO Unit := do
-  put (t.d ++ "/bin/hc") "#!/bin/sh\ncase \"$1 $2\" in \"machine ls\") echo '{\"machines\": [{\"name\": \"laptop\", \"state\": \"connected\"}]}';; *) exit 1;; esac\n"
+/-- Writes the default settings file. -/
+def configure (t : T) (text : String) : IO Unit := do
+  mkdir (t.d ++ "/.config/claim")
+  put (t.d ++ "/.config/claim/config.toml") text
+
+/-- One configured machine that never answers. -/
+def oneDeadMachine (t : T) : IO Unit := configure t "machines = [\"laptop\"]\ntransport = \"false {host}\"\n"
+
+/-- A transport that hands its words to `sh -c` as ssh hands them to the far shell, on a machine whose state and settings
+are `far/<host>` in the test's dir; a host named `dead…` waits two seconds and fails as ssh does when it cannot connect. -/
+def fakeTransport (t : T) : IO String := do
+  let p := t.d ++ "/bin/fake-ssh"
+  let far := shquote (t.d ++ "/far") ++ "/\"$host\""
+  put p ("#!/bin/sh\nhost=$1; shift\ncase $host in dead*) sleep 2; exit 255;; esac\n" ++
+    s!"mkdir -p {far}\nXDG_STATE_HOME={far} XDG_CONFIG_HOME={far} exec sh -c \"$*\"\n")
+  discard <| t.exec ["chmod", "+x", p]
+  return p
+
+/-- Settings naming `machines`, reached through `fakeTransport` with the built `claim` as the remote, then `extra`. -/
+def farConfig (t : T) (machines : List String) (extra : String := "") : IO Unit := do
+  let tr ← fakeTransport t
+  configure t (s!"machines = [{", ".intercalate (machines.map (·.quote))}]\ntransport = {(tr ++ " {host}").quote}\n" ++
+    s!"remote = {(shquote (← bin)).quote}\n" ++ extra)
+
+/-- An executable script in the test's `bin`. -/
+def script (t : T) (name body : String) : IO String := do
+  let p := t.d ++ "/bin/" ++ name
+  put p ("#!/bin/sh\n" ++ body)
+  discard <| t.exec ["chmod", "+x", p]
+  return p
 
 def test_claim_reserve_and_the_one_machine_view (t : T) : IO Unit := do
   let w ← World.new t
-  hcWith t
+  oneDeadMachine t
   eq (← claim w ["reserve", "here", "3", "--mem", "2"]).code 0
   let j ← claim w ["--json", "here"]
   has j.stdout "\"reserve_cores\":3"; has j.stdout "\"reserve_mem_kb\":2097152"; has j.stdout "\"limit_cores\":5"
-  has j.stdout "{\"here\":"; hasnt j.stdout "laptop"
+  has j.stdout "{\"v\":1,\"here\":"; hasnt j.stdout "laptop"
   has (← claim w ["--json"]).stdout "laptop"
   let x ← claim w ["here"]
   has x.stdout "3 reserved, "; has x.stdout "2.0G reserved, "; has x.stdout "0 of 5 cores claimed"
@@ -173,28 +229,106 @@ def test_claim_reserve_and_the_one_machine_view (t : T) : IO Unit := do
   eq (← claim w ["reserve", "nowhere", "2"]).code 1
   eq (← claim w ["nowhere"]).code 1
 
-/-- Another machine's ledger ops run `claim op here …` there through `hc exec`: here a hc whose `exec` runs the built
-`claim` with a ledger of its own. -/
+/-- Another machine's ledger ops run `claim op here …` there through the transport, every word reaching the far side as
+written though its shell reads the line again. -/
 def test_claim_ops_on_another_machine_run_claim_there (t : T) : IO Unit := do
   let w ← World.new t
-  mkdir (t.d ++ "/far")
-  put (t.d ++ "/bin/hc") ("#!/bin/sh\ncase \"$1\" in\n  machine) echo '{\"machines\": [{\"name\": \"laptop\", \"state\": \"connected\"}]}';;\n" ++
-    s!"  exec) shift 5; XDG_STATE_HOME={shquote (t.d ++ "/far")} PATH={shquote (← bin |>.map fun b => (System.FilePath.mk b).parent.getD "." |>.toString)}:$PATH exec \"$@\";;\n  *) exit 1;;\nesac\n")
-  discard <| t.exec ["chmod", "+x", t.d ++ "/bin/hc"]
+  farConfig t ["laptop"]
   eq (← claim w ["cap", "laptop", "--cores", "3"]).code 0
-  has (← readF [t.d, "far", "claim", "ledger"]) "cap 3 -"
+  has (← readF [t.d, "far", "laptop", "claim", "ledger"]) "cap 3 -"
   has (← claim w ["laptop"]).stdout "laptop: 0 of 3 cores claimed (cap 3 of "
   has (← claim w ["--json"]).stdout "\"laptop\":{"
   eq (← claim w ["op", "laptop", "bogus"]).code 2
   eq (← claim w ["op", "laptop", "hold", "none", "t"]).code 3
+  let odd := ["a b", "\"q\"", "$HOME", "it's", "*", "{cores}", ";", "\\", "`id`"]
+  let r ← claim w (["op", "laptop", "try", "x", "1", "1024", "-", "t", "60", "who"] ++ odd)
+  eq r.code 0; eq (splitlines r.stdout) ["claim-op 1", "ok 1 1024"]
+  has (← readF [t.d, "far", "laptop", "claim", "ledger"]) (" who " ++ " ".intercalate odd ++ "\n")
   -- this machine's ledger is untouched
   has (← claim w ["here"]).stdout "cap 8 of 8"
+
+/-- A machine the settings do not name is an error naming the settings file, before anything is asked. -/
+def test_claim_an_unknown_machine (t : T) : IO Unit := do
+  let w ← World.new t
+  let r ← claim w ["nowhere"]
+  eq r.code 1; has r.stderr s!"no machine nowhere: {t.d}/.config/claim/config.toml does not exist"
+  farConfig t ["laptop"]
+  for args in [["nowhere"], ["show", "here", "nowhere"], ["cap", "nowhere", "--cores", "2"], ["reserve", "nowhere", "1"],
+      ["off", "nowhere"], ["op", "nowhere", "ls"]] do
+    let r ← claim w args
+    eq r.code 1; has r.stderr s!"no machine nowhere in {t.d}/.config/claim/config.toml"; eq r.stdout ""
+  eq (← exists_ (t.d ++ "/far/nowhere")) false
+  put (t.d ++ "/other.toml") "machines = [\"desk\"]\n"
+  has (← claim w ["--config", t.d ++ "/other.toml", "laptop"]).stderr s!"no machine laptop in {t.d}/other.toml"
+  configure t "machines = [\"here\"]\n"
+  let r ← claim w []
+  eq r.code 1; has r.stderr "machines: here names this machine"
+
+/-- A reply in another protocol version is refused, naming both; a reply with none is no answer. -/
+def test_claim_a_different_protocol_version_is_refused (t : T) : IO Unit := do
+  let w ← World.new t
+  let old ← script t "old-claim" "echo claim-op 2\necho '8 0.00 16777216 16777216 8 16777216 0 0 0'\n"
+  let other ← script t "not-claim" "echo hello\n"
+  farConfig t ["laptop", "old", "other"] s!"[machine.old]\nremote = {old.quote}\n[machine.other]\nremote = {other.quote}\n"
+  let r ← claim w ["cap", "old", "--cores", "1"]
+  eq r.code 1; has r.stderr "old: claim there speaks claim-op 2, this claim speaks claim-op 1"
+  let r ← claim w ["op", "old", "ls"]
+  eq r.code 1; eq r.stdout "claim-op 1\n"; has r.stderr "old: claim there speaks claim-op 2, this claim speaks claim-op 1"
+  let r ← claim w []
+  eq r.code 0
+  has r.stdout "laptop: 0 of "
+  has r.stdout "old: claim there speaks claim-op 2, this claim speaks claim-op 1"
+  has r.stdout "other: unreachable (no claim-op reply"
+  let j ← claim w ["--json", "old", "other"]
+  has j.stdout "\"old\":{\"state\":\"refused\""; has j.stdout "\"other\":{\"state\":\"unreachable\""
+
+/-- `claim` asks here and every configured machine at once, and shows them in the settings' order; a machine that does not
+answer is unreachable and holds up no other. -/
+def test_claim_show_asks_every_machine_at_once (t : T) : IO Unit := do
+  let w ← World.new t
+  farConfig t ["laptop", "dead1", "desk", "dead2"]
+  let t0 ← IO.monoMsNow
+  let r ← claim w []
+  let took := (← IO.monoMsNow) - t0
+  eq r.code 0
+  let heads := (splitlines r.stdout).filter (!·.startsWith " ")
+  eq (heads.map fun l : String => (l.splitOn ":").headD "") ["here", "laptop", "dead1", "desk", "dead2"]
+  has r.stdout "laptop: 0 of "; has r.stdout "desk: 0 of "
+  has r.stdout "dead1: unreachable"; has r.stdout "dead2: unreachable"
+  unless took < 3500 do fail s!"the show took {took} ms: the dead machines' two seconds each were not waited at once"
+  eq ((← claim w ["show", "here", "here"]).stdout.splitOn "here: ").length 2
+  let j ← claim w ["show", "--json", "dead2", "here", "dead2"]
+  has j.stdout "{\"v\":1,\"dead2\":{\"state\":\"unreachable\""; has j.stdout "\"here\":{"
+
+/-- The size comes from the flags, then the settings file (`--config` or the default), then 2 cores and 2G; a machine's
+table wins over the top level. -/
+def test_claim_settings_through_the_command_line (t : T) : IO Unit := do
+  let w ← World.new t
+  let size := ["sh", "-c", "echo {cores} {mem}"]
+  eq (← claim w (["run", "--"] ++ size)).stdout "2 2048\n"
+  configure t "cores = 3\nmem = \"3G\"\n"
+  eq (← claim w (["run", "--"] ++ size)).stdout "3 3072\n"
+  eq (← claim w (["run", "--cores", "5", "--mem", "1", "--"] ++ size)).stdout "5 1024\n"
+  eq (← claim w (["run", "--mem", "512M", "--"] ++ size)).stdout "3 512\n"
+  put (t.d ++ "/other.toml") "cores = 4\n"
+  eq (← claim w (["run", "--config", t.d ++ "/other.toml", "--"] ++ size)).stdout "4 2048\n"
+  put (t.d ++ "/bad.toml") "cores = 2\nbogus = 1\n"
+  let r ← claim w ["run", "--config", t.d ++ "/bad.toml", "--", "true"]
+  eq r.code 1; has r.stderr s!"{t.d}/bad.toml:2: unknown key bogus"
+  let r ← claim w ["--config", t.d ++ "/missing.toml"]
+  eq r.code 1; has r.stderr s!"{t.d}/missing.toml: no such file"
+  eq (← claim w ["run", "--poll", "0s", "--", "true"]).code 1
+  eq (← claim w ["run", "--no-such-flag", "--", "true"]).code 1
+  farConfig t ["laptop"] "[machine.desk]\nhost = \"far-desk\"\n"
+  eq (← claim w ["cap", "desk", "--cores", "2"]).code 0
+  has (← readF [t.d, "far", "far-desk", "claim", "ledger"]) "cap 2 -"
+  eq (← exists_ (t.d ++ "/far/desk")) false
 
 def test_claim_run_all_is_exclusive_and_refuses_mem (t : T) : IO Unit := do
   let w ← World.new t
   eq (← claim w ["run", "--cores", "all", "--mem", "1", "--", "true"]).code 1
-  let r ← claim w ["run", "--cores", "all", "--", "sh", "-c", "echo $SWARM_CORES $SWARM_MEM_KB"]
-  eq r.stdout "8 16777216\n"
+  let r ← claim w ["run", "--cores", "all", "--", "sh", "-c", "echo {cores} {mem}"]
+  eq r.stdout "8 16384\n"
   -- held by a reservation: it waits, and runs when that is lifted
   discard <| claim w ["reserve", "here", "1"]
   let (r, task) ← bgRun w ["--cores", "all", "--", "echo", "alone"]
@@ -206,7 +340,7 @@ def test_claim_run_all_is_exclusive_and_refuses_mem (t : T) : IO Unit := do
 /-- The fixture's available memory, in KiB. -/
 def availKb (w : World) (kb : Int) : IO Unit := w.sample.set { IDLE with avail_kb := kb }
 
-/-- Board #104: a request short of memory by unclaimed use does not wait for it. A given --mem is refused with the reason;
+/-- A request short of memory by unclaimed use does not wait for it. A given --mem is refused with the reason;
 a defaulted one is lowered to what is free, or refused under 1 GiB; the wait line says which and when. -/
 def test_claim_run_short_of_memory_by_unclaimed_use (t : T) : IO Unit := do
   let w ← World.new t
@@ -218,8 +352,9 @@ def test_claim_run_short_of_memory_by_unclaimed_use (t : T) : IO Unit := do
   eq (← rows w "q").length 0
   -- the default 2G, with 1.5G free: lowered to nine tenths of it
   availKb w 1572864
-  let r ← claim w ["run", "--cores", "1", "--", "sh", "-c", "echo $SWARM_MEM_KB"] (steady := 0)
-  eq r.code 0; eq r.stdout "1415577\n"
+  let r ← claim w ["run", "--cores", "1", "--", "sh", "-c", s!"echo {"{"}mem}; {shquote (← bin)} op here ls"] (steady := 0)
+  eq r.code 0; has r.stdout "claim-op 1\n"; eq ((splitlines r.stdout).headD "") "1382"
+  has r.stdout s!" 1 1415577 p{(← IO.Process.getPID)}@"
   has r.stderr "not 2.0G: unclaimed use leaves at most 1.5G with every claim ended"
   -- with 0.5G free there is nothing to lower it to
   availKb w 524288
@@ -232,14 +367,99 @@ def test_claim_run_short_of_memory_by_unclaimed_use (t : T) : IO Unit := do
   discard <| claim w ["off", "here"]
   eq (← ended task) 255
 
-/-- Board #104: a defaulted core count over the cap is lowered to it, with a line; a given one is refused. -/
+/-- A defaulted core count over the cap is lowered to it, with a line; a given one is refused. -/
 def test_claim_run_defaulted_cores_over_the_cap_are_lowered (t : T) : IO Unit := do
   let w ← World.new t
   discard <| claim w ["cap", "here", "--cores", "1"]
-  let r ← claim w ["run", "--", "sh", "-c", "echo $SWARM_CORES"]
+  let r ← claim w ["run", "--", "sh", "-c", "echo {cores}"]
   eq r.code 0; eq r.stdout "1\n"
   has r.stderr "claiming 1 cores, 2.0G, not 2 cores, 2.0G: here's cap is 1 cores"
   eq (← claim w ["run", "--cores", "2", "--", "true"]).code 255
+
+/-- The job gets its size only through its words: no `jobVars` variable reaches it. -/
+def test_claim_run_sets_no_variables (t : T) : IO Unit := do
+  let w ← World.new t
+  let r ← claim w ["run", "--cores", "3", "--", "env"]
+  eq r.code 0; has r.stdout "XDG_STATE_HOME="
+  for v in jobVars do hasnt r.stdout (v ++ "=")
+
+/-- Fakes for systemd-run and ionice that write their words to a file and run the rest, and a systemctl that logs its words
+and answers `show` with the file `result` (else success). -/
+def fakeSystemd (t : T) : IO Unit := do
+  let d := shquote t.d
+  discard <| script t "systemd-run" s!"printf '%s\\n' \"$@\" > {d}/systemd-run.args\nwhile [ \"$1\" != -- ]; do shift; done; shift\nexec \"$@\"\n"
+  discard <| script t "ionice" s!"echo \"$@\" > {d}/ionice.args\nshift\nexec \"$@\"\n"
+  discard <| script t "systemctl" s!"echo \"$@\" >> {d}/systemctl.log\ncase $2 in show) cat {d}/result 2>/dev/null || echo success;; esac\n"
+
+/-- The job's argv as each offer of the machine and each setting make it: systemd-run outermost with the claimed memory as
+MemoryMax, then ionice, then nice. -/
+def test_claim_run_wraps_the_job_as_the_machine_allows (t : T) : IO Unit := do
+  let w ← World.new t
+  fakeSystemd t
+  let pid ← IO.Process.getPID
+  let job := ["sh", "-c", "echo {cores}"]
+  let ran := ["sh", "-c", "echo 2"]
+  let scope := ["systemd-run", "--user", "--scope", "--quiet", "-p", "MemoryMax=1073741824", "-p", "MemorySwapMax=0",
+    s!"--unit=claim-sh-{pid}-1000000.scope", "--"]
+  let prio := ["ionice", "-c3", "nice", "-n", "19"]
+  for (sd, io, flags, want) in [
+      (true, true, [], scope ++ prio ++ ran),
+      (true, false, [], scope ++ ["nice", "-n", "19"] ++ ran),
+      (false, true, [], prio ++ ran),
+      (false, false, [], ["nice", "-n", "19"] ++ ran),
+      (true, true, ["--no-nice"], scope ++ ran),
+      (true, true, ["--no-limit"], prio ++ ran),
+      (true, true, ["--no-nice", "--no-limit"], ran)] do
+    w.caps.set { systemdRun := sd, ionice := io, os := .linux }
+    w.spawned.set []
+    let r ← claim w (["run", "--cores", "2", "--mem", "1"] ++ flags ++ ["--"] ++ job)
+    eq r.code 0 s!"{sd} {io} {flags}"; eq r.stdout "2\n"
+    eq (← w.spawned.get) [want] s!"systemd {sd}, ionice {io}, {flags}"
+  has (← readF [t.d, "systemd-run.args"]) "MemoryMax=1073741824\n"
+  eq (strip (← readF [t.d, "ionice.args"])) "-c3 nice -n 19 sh -c echo 2"
+  configure t "nice = false\nlimit = false\n"
+  w.spawned.set []
+  discard <| claim w (["run", "--cores", "2", "--mem", "1", "--"] ++ job)
+  eq (← w.spawned.get) [ran]
+
+/-- A job its scope stopped for memory says so with its claim's size and keeps its code; a failed scope is reset; a job
+that exits 0 leaves systemctl alone. -/
+def test_claim_run_reports_an_oom_kill_and_resets_the_scope (t : T) : IO Unit := do
+  let w ← World.new t
+  fakeSystemd t
+  w.caps.set { systemdRun := true, ionice := false, os := .linux }
+  let unit := s!"claim-sh-{← IO.Process.getPID}-1000000.scope"
+  eq (← claim w ["run", "--mem", "1", "--", "sh", "-c", "exit 0"]).code 0
+  eq (← exists_ (t.d ++ "/systemctl.log")) false
+  put (t.d ++ "/result") "oom-kill\n"
+  let r ← claim w ["run", "--mem", "1", "--", "sh", "-c", "exit 137"]
+  eq r.code 137
+  has r.stderr "claim: the job used more than its 1.0G claim and was stopped; claim more with --mem"
+  eq (splitlines (← readF [t.d, "systemctl.log"])) [s!"--user show -p Result --value {unit}", s!"--user reset-failed {unit}"]
+  put (t.d ++ "/result") "exit-code\n"
+  put (t.d ++ "/systemctl.log") ""
+  let r ← claim w ["run", "--mem", "1", "--", "sh", "-c", "exit 3"]
+  eq r.code 3; hasnt r.stderr "claim more"
+  eq (splitlines (← readF [t.d, "systemctl.log"])) [s!"--user show -p Result --value {unit}", s!"--user reset-failed {unit}"]
+  eq (← rows w "c").length 0
+
+/-- The show says whether claimed memory is enforced here, in text and JSON. -/
+def test_claim_show_says_whether_memory_is_enforced_here (t : T) : IO Unit := do
+  let w ← World.new t
+  oneDeadMachine t
+  w.caps.set { systemdRun := true, ionice := true, os := .linux }
+  let r ← claim w []
+  eq ((splitlines r.stdout).take 2).getLast? (some "  claimed memory is enforced here (a systemd scope per job)")
+  hasnt ((splitlines r.stdout).drop 2 |> "\n".intercalate) "claimed memory"
+  has (← claim w ["--json"]).stdout "\"limit_mem_kb\":16777216,\"mem_enforced\":true,\"ncpu\":8"
+  hasnt (← claim w ["--json", "laptop"]).stdout "mem_enforced"
+  w.caps.set { systemdRun := false, ionice := true, os := .linux }
+  has (← claim w ["here"]).stdout "  claimed memory is not enforced here (no systemd user scope): a reservation only"
+  has (← claim w ["--json"]).stdout "\"mem_enforced\":false"
+  configure t "limit = false\n"
+  w.caps.set { systemdRun := true, ionice := true, os := .linux }
+  has (← claim w ["here"]).stdout "  claimed memory is not enforced (limit = false)"
+  has (← claim w ["--json"]).stdout "\"mem_enforced\":false"
 
 def tests : List Case := [
   ("test_claim_help_and_op_from_the_binary", test_claim_help_and_op_from_the_binary),
@@ -247,6 +467,7 @@ def tests : List Case := [
   ("test_claim_cap_off_on", test_claim_cap_off_on),
   ("test_claim_run_holds_the_claim_while_it_runs", test_claim_run_holds_the_claim_while_it_runs),
   ("test_claim_run_exits_with_the_commands_code", test_claim_run_exits_with_the_commands_code),
+  ("test_claim_run_a_missing_command_is_127", test_claim_run_a_missing_command_is_127),
   ("test_claim_run_nothing_fits_is_255", test_claim_run_nothing_fits_is_255),
   ("test_claim_run_at_the_lowest_priority_and_with_its_claim", test_claim_run_at_the_lowest_priority_and_with_its_claim),
   ("test_claim_run_est_is_in_the_claim_line", test_claim_run_est_is_in_the_claim_line),
@@ -255,8 +476,16 @@ def tests : List Case := [
   ("test_claim_run_a_failed_reading_is_asked_again", test_claim_run_a_failed_reading_is_asked_again),
   ("test_claim_reserve_and_the_one_machine_view", test_claim_reserve_and_the_one_machine_view),
   ("test_claim_ops_on_another_machine_run_claim_there", test_claim_ops_on_another_machine_run_claim_there),
+  ("test_claim_an_unknown_machine", test_claim_an_unknown_machine),
+  ("test_claim_a_different_protocol_version_is_refused", test_claim_a_different_protocol_version_is_refused),
+  ("test_claim_show_asks_every_machine_at_once", test_claim_show_asks_every_machine_at_once),
+  ("test_claim_settings_through_the_command_line", test_claim_settings_through_the_command_line),
   ("test_claim_run_all_is_exclusive_and_refuses_mem", test_claim_run_all_is_exclusive_and_refuses_mem),
   ("test_claim_run_short_of_memory_by_unclaimed_use", test_claim_run_short_of_memory_by_unclaimed_use),
-  ("test_claim_run_defaulted_cores_over_the_cap_are_lowered", test_claim_run_defaulted_cores_over_the_cap_are_lowered)]
+  ("test_claim_run_defaulted_cores_over_the_cap_are_lowered", test_claim_run_defaulted_cores_over_the_cap_are_lowered),
+  ("test_claim_run_sets_no_variables", test_claim_run_sets_no_variables),
+  ("test_claim_run_wraps_the_job_as_the_machine_allows", test_claim_run_wraps_the_job_as_the_machine_allows),
+  ("test_claim_run_reports_an_oom_kill_and_resets_the_scope", test_claim_run_reports_an_oom_kill_and_resets_the_scope),
+  ("test_claim_show_says_whether_memory_is_enforced_here", test_claim_show_says_whether_memory_is_enforced_here)]
 
 end Claims.Tests.Cli

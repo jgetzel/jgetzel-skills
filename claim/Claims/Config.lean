@@ -174,9 +174,9 @@ def viaArgs (ctx : Ctx) (rest : List Char) (e : Except String α) : Except Strin
   | .ok a => .ok a
   | .error m => ctx.fail rest m
 
-/-- A whole number of seconds from a duration. -/
+/-- A whole number of seconds from a duration, 0 allowed. -/
 def secondsOf (what x : String) : Except String Int :=
-  match Args.durationMs what x with
+  match Args.durationMs what x (zero := true) with
   | .ok ms => if ms % 1000 == 0 then .ok (ms / 1000) else .error s!"{what}: not a whole number of seconds: {x}"
   | .error e => .error e
 
@@ -188,6 +188,8 @@ def setTop (ctx : Ctx) (rest : List Char) (f : Parsed) (k : String) (v : Value) 
     dup f.machines.isSome
     let a ← asArr ctx rest k v
     if a.any (·.isEmpty) then ctx.fail rest "machines: a machine name is empty"
+    else if a.contains "here" then ctx.fail rest "machines: here names this machine"
+    else if a.contains "v" then ctx.fail rest "machines: v is the version in claim's JSON"
     else pure { f with machines := some a }
   | "transport" => do dup f.transport.isSome; pure { f with transport := some (← asStr ctx rest k v) }
   | "remote" => do dup f.remote.isSome; pure { f with remote := some (← asStr ctx rest k v) }
@@ -231,6 +233,8 @@ def parseHeader (ctx : Ctx) (start : List Char) (cs : List Char) : Except String
         let n := r.takeWhile isBare
         if n.isEmpty then bad else .ok (String.ofList n, r.drop n.length)
     if name.isEmpty then ctx.fail start "a machine name is empty" else
+    if name == "here" then ctx.fail start "[machine.here]: here names this machine" else
+    if name == "v" then ctx.fail start "[machine.v]: v is the version in claim's JSON" else
     match skipWs r with
     | ']' :: r => do pure (name, ← expectEol ctx r)
     | _ => bad
@@ -347,15 +351,18 @@ def Settings.transportArgv (s : Settings) : Except String (List String) :=
   | .ok ws => if ws.isEmpty then .error "transport: empty" else .ok (ws.map fun w => w.replace "{host}" s.host)
   | .error e => .error e
 
-/-- The settings file to read: `path` if given (it must exist), else `$XDG_CONFIG_HOME/claim/config.toml`, else
-`$HOME/.config/claim/config.toml`; none when the default file is absent. -/
-def load (path : Option String) : IO (Except String (Option Parsed)) := do
+/-- The default settings file: `$XDG_CONFIG_HOME/claim/config.toml`, else `$HOME/.config/claim/config.toml`. -/
+def defaultPath : IO (Option String) := do
+  let xdg := (← IO.getEnv "XDG_CONFIG_HOME").filter (· != "")
+  let home := (← IO.getEnv "HOME").filter (· != "")
+  return (xdg.map (· ++ "/claim/config.toml")) <|> (home.map (· ++ "/.config/claim/config.toml"))
+
+/-- The settings file to read: `path` if given (it must exist), else the default `dflt`; none when the default file is
+absent. -/
+def load (path : Option String) (dflt : IO (Option String) := defaultPath) : IO (Except String (Option Parsed)) := do
   let (p, required) ← match path with
     | some p => pure (some p, true)
-    | none =>
-      let xdg := (← IO.getEnv "XDG_CONFIG_HOME").filter (· != "")
-      let home := (← IO.getEnv "HOME").filter (· != "")
-      pure ((xdg.map (· ++ "/claim/config.toml")) <|> (home.map (· ++ "/.config/claim/config.toml")), false)
+    | none => pure (← dflt, false)
   match p with
   | none => pure (.ok none)
   | some p =>

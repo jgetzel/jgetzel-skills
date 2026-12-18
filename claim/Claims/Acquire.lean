@@ -1,4 +1,4 @@
-import Claims.Store
+import Claims.Remote
 import Claims.View
 
 /-! The claim loop of `claim run`: try each usable machine, wait for room, give up when nothing can ever
@@ -7,7 +7,7 @@ fit. -/
 namespace Claims
 
 /-- How long (s) every machine a sized request waits on must find it short of memory by unclaimed use (`Ls.memShort`)
-before `acquire` lowers a defaulted size or refuses a given one (board #104). -/
+before `acquire` lowers a defaulted size or refuses a given one. -/
 def STEADY : Int := 120
 
 /-- The least memory (KiB) `acquire` lowers a defaulted size to: 1 GiB. -/
@@ -53,6 +53,8 @@ structure Ask where
   steadyS : Int := STEADY
   /-- How often (s), at most, a waiting request reads its machines again (`acquire`'s `reread`). -/
   rereadS : Int := 60
+  /-- How the named machines are reached. -/
+  via : Via := Via.hereOnly
 
 /-- Real idle cores of a machine: `ncpu - max busy claimed`, at least 0. -/
 def idleCores (l : Ls) : Float :=
@@ -103,7 +105,7 @@ def Loop.rejoin (s : Loop) (cands usable : List (Option String)) (stateOf : Opti
   if left.isEmpty && joined.isEmpty then ({ s with a }, [], none) else
   let order := s.order.filter usable.contains ++ joined
   let says := joined.map (fun c => s!"{nameOf c} joined") ++
-    left.map fun c => s!"{nameOf c} left ({if cands.contains c then stateOf c else "not in run.machines"})"
+    left.map fun c => s!"{nameOf c} left ({if cands.contains c then stateOf c else "no longer configured"})"
   ({ s with a, order, tried := s.tried ++ joined.filter (!s.tried.contains ·), told := none, shortSince := none }, left,
     some (s!"{a.prog}: " ++ "; ".intercalate says ++ ": waiting on " ++ ", ".intercalate (order.map nameOf)))
 
@@ -182,7 +184,7 @@ def Loop.report (s : Loop) (now : Int) (seen : List (Option String × Try)) (rea
       say s (s!"; {why}: {act} in {spanHM left}" ++ (if a.memFixed then " (--mem was given)" else ""))
     | .lower kb =>
       .retry { s with mem := kb, shortSince := none, told := none }
-        s!"{a.prog}: claiming {gi kb}G, not {gi s.mem}G: {why}, for {spanHM (now - since)}; the job may use more than it claims"
+        s!"{a.prog}: claiming {gi kb}G, not {gi s.mem}G: {why}, for {spanHM (now - since)}"
     | .refuse =>
       .refuse (s!"{a.prog}: nothing can run this job: it needs {gi s.mem}G, and {why}, for {spanHM (now - since)}" ++
         (if a.memFixed then ". Lower --mem." else s!", under the {gi MIN_LOWER}G it could be lowered to."))
@@ -201,7 +203,7 @@ def acquire {m : Type → Type} [Monad m] (h : Host m) (a : Ask)
   if a.usable.length > 1 then
     let mut reads : List (Option String × Option Float) := []
     for c in a.usable do
-      reads := reads ++ [(c, (parseLs ((← call h c ["ls"]).getD "")).map idleCores)]
+      reads := reads ++ [(c, (parseLs ((← call h a.via c ["ls"]).getD "")).map idleCores)]
     let (order, say) := placing a reads
     s := { s with order }
     h.err say
@@ -214,7 +216,7 @@ def acquire {m : Type → Type} [Monad m] (h : Host m) (a : Ask)
         if let some (cands, usable, stateOf) ← reread then
           let (s', left, say) := s.rejoin cands usable stateOf
           s := s'
-          for c in left do release h c s.a.id
+          for c in left do release h a.via c s.a.id
           if let some l := say then h.err l
     -- a listed machine not connected now is one that did not answer: no reason to give up
     let mut gone := !s.first && s.a.cands.any (!s.order.contains ·)
@@ -222,7 +224,7 @@ def acquire {m : Type → Type} [Monad m] (h : Host m) (a : Ask)
     for c in s.order do
       if won.isSome then break
       let holder := if c.isNone then toString s.a.pid else "t"
-      let r := parseTry ((← call h c ["try", s.a.id, s.cores, toString s.mem, (s.a.est.elim "-" toString), holder,
+      let r := parseTry ((← call h a.via c ["try", s.a.id, s.cores, toString s.mem, (s.a.est.elim "-" toString), holder,
         toString (ticketWait s.a.pollMs), s.a.who, s.a.cmd]).getD "")
       match r with
       | .ok n g => won := some (c, n, g)
@@ -232,7 +234,7 @@ def acquire {m : Type → Type} [Monad m] (h : Host m) (a : Ask)
     match s.judge seen gone with
     | .retry s' say => s := s'; h.err say; continue
     | .refuse say =>
-      for c in s.tried do release h c s.a.id
+      for c in s.tried do release h a.via c s.a.id
       h.err say
       return none
     | .wait s' => s := s'
@@ -241,23 +243,18 @@ def acquire {m : Type → Type} [Monad m] (h : Host m) (a : Ask)
       let mut reads : List (Option (Option Ls)) := []
       for (c, x) in seen do
         match x with
-        | .wait .. => reads := reads ++ [some (parseLs ((← call h c ["ls"]).getD ""))]
+        | .wait .. => reads := reads ++ [some (parseLs ((← call h a.via c ["ls"]).getD ""))]
         | _ => reads := reads ++ [none]
       match s.report now seen reads with
       | .retry s' say => s := s'; h.err say; continue
       | .refuse say =>
-        for c in s.tried do release h c s.a.id
+        for c in s.tried do release h a.via c s.a.id
         h.err say
         return none
       | .line s' say => s := s'; if let some l := say then h.err l
     h.sleep s.a.pollMs
   let some (chosen, got, gotMem) := won | return none
-  for c in s.tried do if c != chosen then release h c s.a.id
+  for c in s.tried do if c != chosen then release h a.via c s.a.id
   return some (chosen, got, gotMem)
-
-/-- The environment of a job that holds `cs` cores and `mem_kb`, on top of `nixConfig` (NIX_CONFIG as it is). -/
-def jobEnv (cs : String) (mem_kb : Int) (nixConfig : Option String) : List (String × String) :=
-  [("SWARM_CORES", cs), ("SWARM_MEM_KB", toString mem_kb), ("MAKEFLAGS", "-j" ++ cs), ("CARGO_BUILD_JOBS", cs),
-    ("NIX_BUILD_CORES", cs), ("NIX_CONFIG", (match nixConfig with | some x => x ++ "\n" | none => "") ++ s!"cores = {cs}\nmax-jobs = 1")]
 
 end Claims

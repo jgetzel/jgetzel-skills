@@ -88,8 +88,40 @@ def runArgv (argv : List String) : IO (Option (Int × String)) := do
     return some ((← child.wait).toNat, out)
   catch _ => return none
 
-/-- This machine, its ledger in `dir`. -/
-def host (dir : System.FilePath) : Host IO where
+/-- Whether an argv starts and exits 0, its streams closed. -/
+def succeeds (argv : List String) : IO Bool := do
+  let some cmd := argv.head? | return false
+  try
+    let c ← IO.Process.spawn { cmd, args := argv.tail.toArray, stdin := .null, stdout := .null, stderr := .null }
+    return (← c.wait) == 0
+  catch _ => return false
+
+/-- This machine's offer to a job: a systemd user scope where `systemd-run --user --scope` works (a user manager is
+reachable), `ionice` where `ionice -c3` works. -/
+def caps : IO Wrap.Caps := do
+  if System.Platform.isOSX then return { systemdRun := false, ionice := false, os := .darwin }
+  let scope ← IO.asTask (succeeds ["systemd-run", "--user", "--scope", "--quiet", "true"]) .dedicated
+  let ionice ← succeeds ["ionice", "-c3", "true"]
+  let scope := match ← IO.wait scope with | .ok b => b | .error _ => false
+  return { systemdRun := scope, ionice, os := if System.Platform.isWindows then .other else .linux }
+
+/-- The file a command word names, as execvp finds it on the search path `path`: the word itself when it has a `/`, else
+the first `dir/word` that is a file. -/
+def whichIn (path cmd : String) : IO (Option String) := do
+  let isFile (p : String) : IO Bool := do
+    try return (← System.FilePath.metadata p).type != .dir catch _ => return false
+  if cmd.contains '/' then return if ← isFile cmd then some cmd else none
+  for d in path.splitOn ":" do
+    let p := (if d.isEmpty then "." else d) ++ "/" ++ cmd
+    if ← isFile p then return some p
+  return none
+
+/-- `whichIn` on PATH, the search path the job is started with. -/
+def which (cmd : String) : IO (Option String) := do
+  whichIn ((← IO.getEnv "PATH").getD "/usr/bin:/bin") cmd
+
+/-- This machine, its ledger in `dir`, its default settings file `config`. -/
+def host (dir : System.FilePath) (config : Option String) : Host IO where
   run := runArgv
   sleep ms := IO.sleep ms.toUInt32
   err s := IO.eprintln s
@@ -98,10 +130,16 @@ def host (dir : System.FilePath) : Host IO where
   sample := if System.Platform.isOSX then sampleDarwin else sampleLinux
   procs := if System.Platform.isOSX then procsDarwin else procsLinux
   store := fileStore dir
-  spawn argv env := do
+  config := config
+  caps := caps
+  found cmd := return (← which cmd).isSome
+  spawn argv := do
     let some cmd := argv.head? | return 127
+    if (← which cmd).isNone then
+      IO.eprintln s!"claim: {cmd}: command not found"
+      return 127
     try
-      let child ← IO.Process.spawn { cmd, args := argv.tail.toArray, env := env.toArray }
+      let child ← IO.Process.spawn { cmd, args := argv.tail.toArray }
       child.wait
     catch e =>
       IO.eprintln s!"claim: {e}"

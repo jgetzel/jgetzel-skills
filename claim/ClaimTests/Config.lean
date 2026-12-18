@@ -39,6 +39,7 @@ def test_sizes_and_durations (_ : T) : IO Unit := do
   eq (← ok "poll = \"1h\"").pollMs (some 3600000)
   eq (← ok "steady = \"2m\"").steadyS (some 120)
   eq (← ok "steady = \"90s\"").steadyS (some 90)
+  eq (← ok "steady = \"0s\"").steadyS (some 0)
 
 def test_arrays_span_lines (_ : T) : IO Unit := do
   let f ← ok (lines ["machines = [", "  \"a\", # first", "  'b',", "", "  \"c\",", "]", "cores = 3"])
@@ -83,6 +84,11 @@ def test_error_bad_values (_ : T) : IO Unit := do
   bad "mem = \"lots\"" "c.toml:1: mem: not a size (a number with K, M or G): lots"
   bad "poll = \"5\"" "c.toml:1: poll: not a duration (a count with ms, s, m or h): 5"
   bad "steady = \"1500ms\"" "c.toml:1: steady: not a whole number of seconds: 1500ms"
+  bad "poll = \"0s\"" "c.toml:1: poll: not a duration (a count with ms, s, m or h): 0s"
+  bad "machines = [\"here\"]" "c.toml:1: machines: here names this machine"
+  bad "[machine.here]" "c.toml:1: [machine.here]: here names this machine"
+  bad "machines = [\"a\", \"v\"]" "c.toml:1: machines: v is the version in claim's JSON"
+  bad "[machine.v]" "c.toml:1: [machine.v]: v is the version in claim's JSON"
   bad "cores = x" "c.toml:1: expected a string, integer, boolean or array, got \"x\""
   bad "cores =" "c.toml:1: expected a value"
 

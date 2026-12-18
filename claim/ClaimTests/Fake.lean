@@ -1,9 +1,11 @@
 import Claims.System
 import ClaimTests.Harness
 
-/-! A world for in-process tests: the real ledger store in the test's dir, a clock, readings and a process table the test
-sets, and stdout and stderr kept as text. Commands and jobs run for real in the test's dir, with its `bin` first on PATH
-and its `.state` as XDG_STATE_HOME; a job's output joins the world's. -/
+/-! A world for in-process tests: the real ledger store in the test's dir, a clock, readings, a process table and the
+machine's offer to a job (no systemd scope, no ionice unless the test says) that the test sets, the jobs' argvs, and stdout
+and stderr kept as text. Commands and jobs run for real in the test's dir, with its `bin` first on PATH,
+its `.state` as XDG_STATE_HOME and its `.config` as XDG_CONFIG_HOME, where the settings file is; a job's output joins
+the world's. -/
 
 namespace Claims.Tests
 
@@ -21,6 +23,9 @@ structure World where
   fails : IO.Ref Nat
   /-- the running processes: pid and start time -/
   live : IO.Ref (List (Nat × String))
+  caps : IO.Ref Wrap.Caps
+  /-- the argv of every job spawned, in order -/
+  spawned : IO.Ref (List (List String))
   out : IO.Ref String
   err : IO.Ref String
 
@@ -30,13 +35,20 @@ def World.new (t : T) (name := "claim") (now : Int := 1000000) : IO World := do
   let pid := (← IO.Process.getPID).toNat
   let start := ((← (if System.Platform.isOSX then System.procsDarwin else System.procsLinux) [pid]).bind (·.lookup pid)).getD "self"
   return { dir := s!"{t.d}/.state/{name}", home := t.d, now := ← IO.mkRef now, sample := ← IO.mkRef IDLE,
-           fails := ← IO.mkRef 0, live := ← IO.mkRef [(pid, start)], out := ← IO.mkRef "", err := ← IO.mkRef "" }
+           fails := ← IO.mkRef 0, live := ← IO.mkRef [(pid, start)],
+           caps := ← IO.mkRef { systemdRun := false, ionice := false, os := if System.Platform.isOSX then .darwin else .linux },
+           spawned := ← IO.mkRef [], out := ← IO.mkRef "", err := ← IO.mkRef "" }
 
 /-- The same world with its own stdout and stderr. -/
 def World.fresh (w : World) : IO World := return { w with out := ← IO.mkRef "", err := ← IO.mkRef "" }
 
+/-- Variables a job must not get from claim; a world's processes start without them, so the test's own cannot leak in. -/
+def jobVars : List String :=
+  ["SWARM_CORES", "SWARM_MEM_KB", "MAKEFLAGS", "CARGO_BUILD_JOBS", "NIX_BUILD_CORES", "NIX_CONFIG"]
+
 def World.env (w : World) : IO (List (String × Option String)) := do
-  return [("PATH", some (w.home ++ "/bin:" ++ (← IO.getEnv "PATH").getD "")), ("XDG_STATE_HOME", some (w.home ++ "/.state"))]
+  return [("PATH", some (w.home ++ "/bin:" ++ (← IO.getEnv "PATH").getD "")), ("XDG_STATE_HOME", some (w.home ++ "/.state")),
+    ("XDG_CONFIG_HOME", some (w.home ++ "/.config"))] ++ jobVars.map (·, none)
 
 def World.host (w : World) : Host IO where
   run argv := do
@@ -59,10 +71,14 @@ def World.host (w : World) : Host IO where
     return .ok (← w.sample.get)
   procs pids := do return some ((← w.live.get).filter fun (p, _) => pids.contains p)
   store := System.fileStore w.dir
-  spawn argv env := do
+  config := some (w.home ++ "/.config/claim/config.toml")
+  caps := w.caps.get
+  found cmd := do return (← System.whichIn (w.home ++ "/bin:" ++ (← IO.getEnv "PATH").getD "") cmd).isSome
+  spawn argv := do
+    w.spawned.modify (· ++ [argv])
     let some cmd := argv.head? | return 127
     try
-      let child ← IO.Process.spawn { cmd, args := argv.tail.toArray, env := (env ++ (← w.env)).toArray, cwd := some w.home,
+      let child ← IO.Process.spawn { cmd, args := argv.tail.toArray, env := (← w.env).toArray, cwd := some w.home,
                                      stdin := .null, stdout := .piped, stderr := .piped }
       let errT ← IO.asTask child.stderr.readToEnd .dedicated
       let o ← child.stdout.readToEnd

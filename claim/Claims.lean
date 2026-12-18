@@ -7,9 +7,8 @@ import Claims.Host
 import Claims.Ledger
 import Claims.Store
 import Claims.System
-import Claims.Job
 import Claims.Json
-import Claims.Machines
+import Claims.Remote
 import Claims.Admit
 import Claims.Acquire
 import Claims.Cli
