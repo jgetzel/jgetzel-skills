@@ -40,15 +40,15 @@ def procsLinux (pids : List Nat) : IO (Option (List (Nat × String))) := do
       | _ => return none
   return some live
 
-/-- macOS (and any `ps` with `lstart`): one `ps` for all the pids, in the C locale so a start time reads the same from
-any caller. Each keyword gets its own `-o`, since BSD `ps` takes the rest of the argument as the header. It exits 1 when one
-of the pids has ended. -/
+/-- macOS (and any `ps` with `lstart`): one `ps` of every process, in the C locale so a start time reads the same from
+any caller, kept to the pids asked for. Every process rather than `-p`: BSD `ps` rejects a whole list for one pid past its
+`pid_max`. Each keyword gets its own `-o`, since BSD `ps` takes the rest of the argument as the header. -/
 def procsDarwin (pids : List Nat) : IO (Option (List (Nat × String))) := do
   if pids.isEmpty then return some []
   try
-    let r ← IO.Process.output { cmd := "ps", args := #["-o", "pid=", "-o", "lstart=", "-p", ",".intercalate (pids.map toString)],
-                                stdin := .null, env := #[("LC_ALL", some "C")] }
-    if r.exitCode > 1 then return none
+    let r ← IO.Process.output { cmd := "ps", args := #["-A", "-o", "pid=", "-o", "lstart="], stdin := .null,
+                                env := #[("LC_ALL", some "C")] }
+    if r.exitCode != 0 then return none
     return some ((Sample.psStarts r.stdout).filter fun (p, _) => pids.contains p)
   catch _ => return none
 
