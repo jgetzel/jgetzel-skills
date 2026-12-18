@@ -209,8 +209,9 @@ def test_drain_stops_a_foreground_and_a_detached_job (t : T) : IO Unit := do
     let r ← t.exec [b, "drain", "here", "--deadline", "1s", "--grace", "20s", "--poll", "200ms", "--json"]
     eq r.code 0
     has r.stdout "\"machine\":\"here\",\"state\":\"drained\""; has r.stdout "\"stopped\":2,\"killed\":0}"
-    until_ do return !(← running fg.pid.toNat)
-    eq (← fg.wait) 75
+    let code ← IO.mkRef (none : Option UInt32)
+    until_ do code.set (← fg.tryWait); return (← code.get).isSome
+    eq (← code.get) (some 75)
     has (← readF [t.d, "out"]) "this machine was drained"
     let w ← t.exec [b, "wait", "--json", jid]
     eq w.code 75; eq w.stdout "{\"v\":1,\"state\":\"drained\",\"rc\":75}\n"

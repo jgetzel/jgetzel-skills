@@ -54,11 +54,12 @@ def procsDarwin (pids : List Nat) : IO (Option (List (Nat × String))) := do
     return some ((Sample.psStarts r.stdout).filter fun (p, _) => pids.contains p)
   catch _ => return none
 
-/-- Whether the process group `pgid` has a process: `kill -0` of the group, run by `sh`, whose builtin reads it the same on every OS. -/
+/-- Whether the process group `pgid` has a process: signal 0 to the group, sent by `sh`'s builtin `kill` (written `-s 0 --`, the form
+dash, bash and macOS's sh all take). -/
 def groupAlive (pgid : Nat) : IO Bool := do
   if pgid ≤ 1 then return false
   try
-    let r ← IO.Process.output { cmd := "sh", args := #["-c", "kill -0 -- -\"$1\" 2>/dev/null", "sh", toString pgid], stdin := .null }
+    let r ← IO.Process.output { cmd := "sh", args := #["-c", "kill -s 0 -- -\"$1\" 2>/dev/null", "sh", toString pgid], stdin := .null }
     return r.exitCode == 0
   catch _ => return false
 
