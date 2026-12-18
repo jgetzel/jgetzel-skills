@@ -228,7 +228,8 @@ def forward (w : Std.Async.Signal.Waiter) (name : String) (pid : UInt32) (done :
           forward w name pid done n
 
 /-- Runs a job with the standard streams passed on, in this process group, so a terminal's Ctrl-C and Ctrl-Z reach it
-directly. While it runs, a TERM or HUP sent to this process is passed on to it and an INT is left to it. -/
+directly. While it runs, a TERM or HUP sent to this process is passed on to it and an INT is left to it; once it has ended,
+the three are ignored, so a signal sent to the whole group cannot end this process before its caller has left the claim. -/
 def spawnJob (j : Job IO) : IO UInt32 := do
   let some cmd := j.argv.head? | return 127
   if (← which cmd).isNone then
@@ -237,17 +238,14 @@ def spawnJob (j : Job IO) : IO UInt32 := do
   let child ← try IO.Process.spawn { cmd, args := j.argv.tail.toArray, cwd := j.cwd.map (·) }
     catch e => do IO.eprintln s!"claim: {e}"; return 127
   let done ← IO.mkRef false
-  let mut ws := #[]
   for (s, name) in [(Std.Async.Signal.sigterm, "TERM"), (.sighup, "HUP"), (.sigint, "")] do
     let w ← Std.Async.Signal.Waiter.mk s true
     if name.isEmpty then discard w.wait else forward w name child.pid done 1000
-    ws := ws.push w
   try
     j.started child.pid.toNat
     child.wait
   finally
     done.set true
-    for w in ws do w.stop
 
 /-- Starts an argv in its own session, its standard streams closed. -/
 def detachArgv (argv : List String) (cwd : String) : IO (Option Nat) := do
