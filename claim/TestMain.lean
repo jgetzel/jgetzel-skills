@@ -4,6 +4,7 @@ import ClaimTests.Ledger
 import ClaimTests.Spec
 import ClaimTests.Store
 import ClaimTests.Json
+import ClaimTests.Wrap
 
 /-! claim-tests: `claim-tests [pattern]` runs every test whose spec or name contains the pattern, one after another, each
 in a fresh scratch dir; `--list` prints `spec name` per test; `--hold-lock FILE` holds FILE's lock for an hour (the lock
@@ -13,7 +14,7 @@ open Claims Claims.Tests
 
 /-- Every test: the spec (a group), the name and the body. -/
 def all : List (String × String × (T → IO Unit)) :=
-  [("store_spec", Store.tests), ("cli_spec", Cli.tests), ("claims_spec", Spec.tests), ("config_spec", Config.tests), ("json_spec", Claims.Tests.Json.tests)].flatMap fun (s, cs) => cs.map fun (n, f) => (s, n, f)
+  [("store_spec", Store.tests), ("cli_spec", Cli.tests), ("claims_spec", Spec.tests), ("config_spec", Config.tests), ("json_spec", Claims.Tests.Json.tests), ("wrap_spec", Claims.Tests.Wrap.tests)].flatMap fun (s, cs) => cs.map fun (n, f) => (s, n, f)
 
 def main (args : List String) : IO UInt32 := do
   if let ["--hold-lock", f] := args then
