@@ -53,12 +53,6 @@ def kib (what x : String) : Except String Int :=
   | some g => .ok (Int.ofNat (g * 1048576).floor.toUInt64.toNat)
   | none => .error s!"{what}: not a size in G: {x}"
 
-/-- A size in G above 0, as KiB. -/
-def kibPositive (what x : String) : Except String Int :=
-  match parseFloat x with
-  | some g => if g > 0 then kib what x else .error s!"{what}: not a size in G: {x}"
-  | none => .error s!"{what}: not a size in G: {x}"
-
 /-- A size as KiB: a decimal with an optional `K`, `M` or `G` (powers of 1024; none means G), at least 1 KiB. -/
 def sizeKib (what x : String) : Except String Int :=
   let bad : Except String Int := .error s!"{what}: not a size (a number with K, M or G): {x}"

@@ -27,14 +27,14 @@ def sampleLedger : Ledger :=
 #guard ((sampleLedger.clean 900 fun _ => false).claims.map (·.id)) == []
 #guard ((sampleLedger.clean 98 fun _ => false).tickets.map (·.id)) == ["q"]
 #guard (Ledger.Op.parse ["try", "a", "all", "x", "-", "t", "60", "who me", "x\ty"]).toOption ==
-  some (.try_ { id := "a", cores := none, mem_kb := 0, holder := none, wait_s := 60, who := "who_me", cmd := "x y" })
+  some (.try_ { id := "a", cores := none, mem := 0, holder := none, wait_s := 60, who := "who_me", cmd := "x y" })
 #guard (Ledger.Op.parse ["try", "a", "0", "1", "-", "t", "60"]) matches .error { code := 2, .. }
 #guard (Ledger.Op.parse ["try", "../a", "1", "1", "-", "t", "60"]) matches .error { code := 2, .. }
 #guard (Ledger.Op.parse ["try", "a", "1", "1", "-", "t", "0"]) matches .error { code := 2, .. }
 #guard (Ledger.Op.parse ["cap", "=", "-"]).toOption == some (.cap none (some none))
 #guard (Ledger.Op.parse ["bogus"]) matches .error { code := 2, .. }
 -- a try held by a pid, with the process table unreadable, is no answer but an error; one by a pid not running is refused
-def heldTry : Ledger.Op := .try_ { id := "a", cores := some 1, mem_kb := 0, holder := some 7, wait_s := 60, who := "w", cmd := "" }
+def heldTry : Ledger.Op := .try_ { id := "a", cores := some 1, mem := 0, holder := some 7, wait_s := 60, who := "w", cmd := "" }
 #guard (heldTry.apply {} (some IDLE) 0 none).2 == { out := "error the process table could not be read\n" }
 #guard (heldTry.apply {} (some IDLE) 0 (some [])).2.code == 2
 

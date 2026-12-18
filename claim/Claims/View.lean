@@ -37,7 +37,7 @@ yield's time left once it runs), or memory. -/
 def Ls.waitsOn (l : Ls) (now : Int) (q : Ticket) : String :=
   let m := l.model now
   let t := q.model
-  let r : Admit.Req := ⟨q.id, q.cores, q.mem_kb, none⟩
+  let r : Admit.Req := { id := q.id, cores := q.cores, mem := q.mem_kb, est := none }
   let noEst := l.claims.filter (·.est.isNone)
   let yieldIn := match q.since with
     | some s => s!", yields in {spanHM (s + Admit.YIELD - now)}"
@@ -68,7 +68,7 @@ no such ticket. -/
 def Ls.waitLine (l : Ls) (now : Int) (id : String) : Option String := do
   let q ← l.queue.find? (·.id == id)
   let m := l.model now
-  let r : Admit.Req := ⟨q.id, q.cores, q.mem_kb, none⟩
+  let r : Admit.Req := { id := q.id, cores := q.cores, mem := q.mem_kb, est := none }
   let held := l.whyHeld now q
   if !held.isEmpty then return s!"{q.what} {", ".intercalate held}; younger jobs go first"
   match Admit.head m r with
@@ -80,10 +80,6 @@ def Ls.waitLine (l : Ls) (now : Int) (id : String) : Option String := do
 
 /-- A wait line with its numbers taken out: what `acquire` compares to say it again only when the reason changes. -/
 def waitKey (s : String) : String := String.ofList (s.toList.filter fun c => !c.isDigit && c != '.')
-
-/-- A claim's size in words: `the whole machine` for every core, else `4 cores 2.0G`. -/
-def Ls.claimWhat (l : Ls) (c : Claim) : String :=
-  if c.cores ≥ l.ncpu then "the whole machine" else s!"{c.cores} cores {gi c.mem_kb}G"
 
 /-- What a machine's drain comes to at `now`: none when it is not draining; drained once no claim is left. -/
 def Ls.drainWord (l : Ls) (now : Int) : Option String :=
@@ -107,9 +103,6 @@ def render (name : String) (l : Ls) (now : Int) : List String :=
   l.queue.map fun q =>
     s!"  waiting: {q.who} {q.what} {span (now - q.first)}" ++
       (match l.whyHeld now q with | [] => "" | w => ", " ++ ", ".intercalate w)
-
-/-- The version of claim's JSON output, its `v`. -/
-def JSON_VERSION : Int := 1
 
 /-- A machine's `ls` as JSON, keys in alphabetical order; `now` is for `held`. -/
 def Ls.json (l : Ls) (now : Int) : Json :=

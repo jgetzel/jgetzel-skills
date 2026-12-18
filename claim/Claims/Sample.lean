@@ -88,14 +88,11 @@ def statPpid (stat : String) : Option Nat :=
 def statPgrp (stat : String) : Option Nat :=
   (words ((stat.splitOn ")").getLast?.getD "")).getD 2 "" |>.toNat?
 
-/-- `ps -o pid=,ppid=`'s lines as pid and parent. -/
+/-- `ps -o pid=,ppid=`'s lines as pid and parent (and `ps -o pid=,pgid=`'s as pid and process group). -/
 def psParents (out : String) : List (Nat × Nat) :=
   (splitlines out).filterMap fun l => match words l with
     | [p, q] => do pure (← p.toNat?, ← q.toNat?)
     | _ => none
-
-/-- `ps -o pid=,pgid=`'s lines as pid and process group. -/
-def psGroups (out : String) : List (Nat × Nat) := psParents out
 
 /-- The ancestors of `pid` by `parent`, nearest first, up to init; at most `fuel` of them. -/
 def ancestry (parent : Nat → Option Nat) (pid : Nat) : Nat → List Nat

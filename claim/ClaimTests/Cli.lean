@@ -17,7 +17,7 @@ def quick (args : List String) (steady : Int) : List String :=
   | _ => args
 
 /-- `claim args…` in-process in `w` (a `run` as `quick`): its code, stdout and stderr. -/
-def claim (w : World) (args : List String) (steady : Int := STEADY) : IO R := do
+def claim (w : World) (args : List String) (steady : Int := Config.defaultSteadyS) : IO R := do
   let w ← w.fresh
   let code ← Claims.cli w.host (quick args steady)
   return { stdout := ← w.out.get, stderr := ← w.err.get, code := code.toNat }
@@ -30,7 +30,7 @@ def rows (w : World) (tag : String) : IO (List String) :=
   return (splitlines (← claim w ["op", "here", "ls"]).stdout).filter (·.startsWith (tag ++ " "))
 
 /-- `claim run …` in the background: its world, whose `out` and `err` are its own, and its exit code to come. -/
-def bgRun (w : World) (args : List String) (steady : Int := STEADY) : IO (World × Task (Except IO.Error UInt32)) := do
+def bgRun (w : World) (args : List String) (steady : Int := Config.defaultSteadyS) : IO (World × Task (Except IO.Error UInt32)) := do
   let w ← w.fresh
   let task ← IO.asTask (Claims.cli w.host (quick ("run" :: args) steady)) .dedicated
   return (w, task)
@@ -401,11 +401,15 @@ def test_claim_run_defaulted_cores_over_the_cap_are_lowered (t : T) : IO Unit :=
   has r.stderr "claiming 1 cores, 2.0G, not 2 cores, 2.0G: here's cap is 1 cores"
   eq (← claim w ["run", "--cores", "2", "--", "true"]).code 255
 
-/-- The job gets its size only through its words: no `jobVars` variable reaches it. -/
+/-- The job gets its size only through its words: its environment has the names a command started the same way has, and
+no `jobVars` variable. -/
 def test_claim_run_sets_no_variables (t : T) : IO Unit := do
   let w ← World.new t
+  let names (out : String) := ((splitlines out).filterMap fun l => (l.splitOn "=").head?).toArray.qsort (· < ·)
   let r ← claim w ["run", "--cores", "3", "--", "env"]
   eq r.code 0; has r.stdout "XDG_STATE_HOME="
+  let some (_, plain) ← w.host.run ["env"] | throw (IO.userError "env did not run")
+  eq (names r.stdout) (names plain)
   for v in jobVars do hasnt r.stdout (v ++ "=")
 
 /-- Fakes for systemd-run and ionice that write their words to a file and run the rest, and a systemctl that logs its words
@@ -435,7 +439,7 @@ def test_claim_run_wraps_the_job_as_the_machine_allows (t : T) : IO Unit := do
       (true, true, ["--no-nice"], scope ++ ran),
       (true, true, ["--no-limit"], prio ++ ran),
       (true, true, ["--no-nice", "--no-limit"], ran)] do
-    w.caps.set { systemdRun := sd, ionice := io, os := .linux }
+    w.caps.set { systemdRun := sd, ionice := io }
     w.spawned.set []
     let r ← claim w (["run", "--cores", "2", "--mem", "1"] ++ flags ++ ["--"] ++ job)
     eq r.code 0 s!"{sd} {io} {flags}"; eq r.stdout "2\n"
@@ -452,7 +456,7 @@ that exits 0 leaves systemctl alone. -/
 def test_claim_run_reports_an_oom_kill_and_resets_the_scope (t : T) : IO Unit := do
   let w ← World.new t
   fakeSystemd t
-  w.caps.set { systemdRun := true, ionice := false, os := .linux }
+  w.caps.set { systemdRun := true, ionice := false }
   let unit := s!"claim-sh-{← IO.Process.getPID}-1000000.scope"
   eq (← claim w ["run", "--mem", "1", "--", "sh", "-c", "exit 0"]).code 0
   eq (← exists_ (t.d ++ "/systemctl.log")) false
@@ -472,17 +476,17 @@ def test_claim_run_reports_an_oom_kill_and_resets_the_scope (t : T) : IO Unit :=
 def test_claim_show_says_whether_memory_is_enforced_here (t : T) : IO Unit := do
   let w ← World.new t
   oneDeadMachine t
-  w.caps.set { systemdRun := true, ionice := true, os := .linux }
+  w.caps.set { systemdRun := true, ionice := true }
   let r ← claim w []
   eq ((splitlines r.stdout).take 2).getLast? (some "  claimed memory is enforced here (a systemd scope per job)")
   hasnt ((splitlines r.stdout).drop 2 |> "\n".intercalate) "claimed memory"
   has (← claim w ["--json"]).stdout "\"limit_mem_kb\":16777216,\"mem_enforced\":true,\"ncpu\":8"
   hasnt (← claim w ["--json", "laptop"]).stdout "mem_enforced"
-  w.caps.set { systemdRun := false, ionice := true, os := .linux }
+  w.caps.set { systemdRun := false, ionice := true }
   has (← claim w ["here"]).stdout "  claimed memory is not enforced here (no systemd user scope): a reservation only"
   has (← claim w ["--json"]).stdout "\"mem_enforced\":false"
   configure t "limit = false\n"
-  w.caps.set { systemdRun := true, ionice := true, os := .linux }
+  w.caps.set { systemdRun := true, ionice := true }
   has (← claim w ["here"]).stdout "  claimed memory is not enforced (limit = false)"
   has (← claim w ["--json"]).stdout "\"mem_enforced\":false"
 

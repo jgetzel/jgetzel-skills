@@ -1,4 +1,5 @@
 import Claims.Text
+import Claims.Version
 import Claims.Args
 import Claims.Types
 import Claims.View

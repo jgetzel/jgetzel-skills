@@ -65,6 +65,12 @@ structure Ticket where
   who : String
   deriving BEq, Repr
 
+/-- The admission model's claim. -/
+def Claim.model (c : Claim) : Admit.Claim := ⟨c.cores, c.mem_kb, c.start, c.est⟩
+
+/-- The admission model's ticket. -/
+def Ticket.model (t : Ticket) : Admit.Ticket := ⟨t.id, t.first, t.cores, t.mem_kb, t.since⟩
+
 end Ledger
 
 structure Ledger where
@@ -172,8 +178,8 @@ def model (l : Ledger) (s : Sample) (now : Int) : Admit.Machine where
   res := l.res
   off := l.off
   now
-  claims := l.claims.map fun c => ⟨c.cores, c.mem_kb, c.start, c.est⟩
-  tickets := l.tickets.map fun t => ⟨t.id, t.first, t.cores, t.mem_kb, t.since⟩
+  claims := l.claims.map (·.model)
+  tickets := l.tickets.map (·.model)
 
 /-- A claim's holders as `ls` shows them in one word: `p<pid@start>` each, and `t<expires>`. -/
 def Claim.holderWord (c : Claim) : String :=
@@ -193,11 +199,8 @@ def toLs (l : Ledger) (s : Sample) : Ls :=
 
 /-- A request to `try`: `holder` the pid whose claim it is (none: a claim timed for `ttl` seconds), `wait_s` how long its
 ticket keeps its place without another try. -/
-structure Req where
-  id : String
-  cores : Option Int
-  mem_kb : Int
-  est : Option Int := none
+structure Req extends Admit.Req where
+  est := none
   holder : Option Nat := none
   ttl : Int := TIMED
   wait_s : Int
@@ -209,7 +212,7 @@ structure Req where
 `holder` or timed, and drops the ticket; a wait writes the ticket, expiring `wait_s` from now; never and off drop it. -/
 def admit (l : Ledger) (s : Sample) (now : Int) (holder : Option Holder) (r : Req) : Ledger × Admit.Answer :=
   let m := l.model s now
-  let ar : Admit.Req := ⟨r.id, r.cores, if r.cores.isSome then r.mem_kb else 0, r.est⟩
+  let ar : Admit.Req := { r.toReq with toSize := .of r.cores r.mem }
   let rest := l.tickets.filter (·.id != r.id)
   let d := Admit.decide m ar
   match d with
@@ -330,7 +333,7 @@ def Op.parse (args : List String) : Except Reply Op :=
       | some (h, ttl), some w =>
         if w < 1 then bad "bad wait" else
         let r : Req :=
-          { id, cores := c, mem_kb := m, est := e, holder := h, ttl, wait_s := w, who := cleanWho (rest.headD ""),
+          { id, cores := c, mem := m, est := e, holder := h, ttl, wait_s := w, who := cleanWho (rest.headD ""),
             cmd := cleanCmd (" ".intercalate (rest.drop 1)) }
         .ok (.try_ r)
   | op :: _ => bad s!"unknown op: {op}; {usage}"

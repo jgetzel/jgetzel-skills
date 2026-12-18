@@ -33,12 +33,24 @@ structure Machine where
   claims : List Claim
   tickets : List Ticket              -- every live ticket, the requester's own included
 
-/-- A request; `cores` none: exclusive (`all`), and then `mem` is ignored. -/
-structure Req where
-  id : String
+/-- What a request asks for: `cores` cores and `mem` KiB, or with `cores` none the whole machine alone (exclusive, `all`),
+which carries no memory of its own. -/
+structure Size where
   cores : Option Int
   mem : Int
+  deriving BEq, Repr
+
+/-- The whole machine, alone. -/
+def Size.whole : Size := ⟨none, 0⟩
+
+/-- `cores` (none: exclusive) and `mem`, the memory dropped from an exclusive size. -/
+def Size.of (cores : Option Int) (mem : Int) : Size := ⟨cores, if cores.isSome then mem else 0⟩
+
+/-- A request of a size. -/
+structure Req extends Size where
+  id : String
   est : Option Int
+  deriving BEq, Repr
 
 inductive Answer
   | ok (cores mem : Int) | wait (fc fm ahead : Int) | never (capc capm : Int) | off
@@ -148,7 +160,9 @@ def after (m : Machine) (r : Req) : Machine :=
   let rest := m.tickets.filter (·.id != r.id)
   match decide m r with
   | .ok .. => grant m r
-  | .wait .. => { m with tickets := rest ++ [⟨r.id, first m r, r.cores, if r.cores.isSome then r.mem else 0, sinceOf m r⟩] }
+  | .wait .. =>
+    let s := Size.of r.cores r.mem
+    { m with tickets := rest ++ [⟨r.id, first m r, s.cores, s.mem, sinceOf m r⟩] }
   | _ => { m with tickets := rest }
 
 end Claims.Admit

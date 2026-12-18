@@ -154,8 +154,8 @@ def showCmd (h : Host IO) (f : File) (names : List String) (json : Bool) : Excep
     | some t => do
       match ← IO.wait t with
       | .ok c => pure (enforcement true c)
-      | .error _ => pure (enforcement true { systemdRun := false, ionice := false, os := .other })
-    | none => pure (enforcement s.limit { systemdRun := false, ionice := false, os := .other })
+      | .error _ => pure (enforcement true { systemdRun := false, ionice := false })
+    | none => pure (enforcement s.limit { systemdRun := false, ionice := false })
   let now ← h.now
   let mut out := []
   let mut js := []
@@ -170,7 +170,7 @@ def showCmd (h : Host IO) (f : File) (names : List String) (json : Bool) : Excep
       out := out ++ [s!"{n}: {e}"]
       js := js ++ [(n, Json.mkObj [("state", .str (if e.startsWith "unreachable" then "unreachable" else "refused")), ("why", .str e)])]
     | .error e => out := out ++ [s!"{n}: unreachable ({e})"]; js := js ++ [(n, Json.mkObj [("state", .str "unreachable")])]
-  if json then h.out (Json.mkObj (("v", .int JSON_VERSION) :: js)).compress else for l in out do h.out l
+  if json then h.out (Json.doc js).compress else for l in out do h.out l
 
 /-- An op on a machine that must succeed: none, or the error naming the machine. -/
 def must (h : Host IO) (via : Via) (n : String) (c : Option String) (args : List String) : ExceptT UInt32 IO Unit := do
@@ -234,7 +234,7 @@ def runJob (h : Host IO) (s : Config.Settings) (caps : Wrap.Caps) (g : Wrap.Gran
   if let some u := w.unit then
     if rc != 0 then
       let result := (← h.run ["systemctl", "--user", "show", "-p", "Result", "--value", u]).map (strip ·.2)
-      let o := Wrap.finish w g rc.toNat result
+      let o := Wrap.finish w.unit g result
       if let some msg := o.message then h.err msg
       if let some ru := o.resetFailed then discard <| h.run ["systemctl", "--user", "reset-failed", ru]
   return rc
@@ -273,8 +273,7 @@ structure Request where
   f : File
   o : Config.Options
   s : Config.Settings
-  cores : String
-  mem_kb : Int
+  size : Admit.Size
   est : Option Int
   coresFixed : Bool
   memFixed : Bool
@@ -301,7 +300,7 @@ def request (h : Host IO) (fl : Args.Flags) : ExceptT UInt32 IO Request := do
     steadyS := ← opt "--steady" Config.secondsOf, noNice := fl.has "--no-nice", noLimit := fl.has "--no-limit" }
   let f ← readFile h (fl.get "--config")
   let s := Config.resolve f.parsed o none
-  return { f, o, s, cores := if whole then "all" else toString s.cores, mem_kb := if whole then 0 else s.memKib, est,
+  return { f, o, s, size := if whole then .whole else ⟨some s.cores, s.memKib⟩, est,
            coresFixed := fl.has "--cores", memFixed := fl.has "--mem" || whole, ttl := ttl.getD Ledger.TIMED }
 
 /-- The machines `--on` names: here when absent; `any`: here and every configured machine. -/
@@ -313,7 +312,7 @@ def File.candidates (f : File) (on : Option String) : Except String (List (Optio
 
 /-- The claim loop's request for `r` on `cands`; `ttl`: every claim timed, here too. -/
 def Request.ask (r : Request) (cands : List (Option String)) (id who cmd : String) (pid : Nat) (ttl : Option Int) : Ask :=
-  { cands, usable := cands, stateOf := fun _ => "connected", id, cores := r.cores, mem_kb := r.mem_kb, est := r.est, who, cmd,
+  { cands, id, size := r.size, est := r.est, who, cmd,
     pid, pollMs := r.s.pollMs.toNat, coresFixed := r.coresFixed, memFixed := r.memFixed, steadyS := r.s.steadyS,
     via := r.f.via r.o, ttl }
 
@@ -340,10 +339,17 @@ def leave (h : Host IO) (id : String) (pid : Nat) (keep : Bool) (ttl : Int) : IO
 /-- The exit code of a `claim run` or supervisor whose claim the drain stopped. -/
 def DRAINED : UInt32 := 75
 
+/-- The exit code of a job that never ran or was lost: nothing could fit it, its machine was off, its claim was gone, or its
+supervisor ended without its exit code. -/
+def NOT_RUN : UInt32 := 255
+
+/-- The exit code of a command that was not found. -/
+def NOT_FOUND : UInt32 := 127
+
 /-- What `run --detach` prints of the job it started under claim `claim`: its id (`JOB@M` on another machine), or its JSON. -/
 def detached (json : Bool) (mach : Option String) (claim job : String) : String :=
   if json then
-    (Json.mkObj [("v", .int JSON_VERSION), ("machine", .str (nameOf mach)), ("claim", .str claim), ("job", .str job)]).compress
+    (Json.doc [("machine", .str (nameOf mach)), ("claim", .str claim), ("job", .str job)]).compress
   else match mach with
     | some m => s!"{job}@{m}"
     | none => job
@@ -407,20 +413,16 @@ def remoteWait (h : Host IO) (there : List String → List String) (m id : Strin
     h.sleep pollMs
   return .lost
 
-/-- A job's end as `wait` says it: its exit code, 75 for one the drain stopped, 255 for a lost one, with a stderr line. -/
+/-- A job's end as `wait` says it: its exit code, `DRAINED` for one the drain stopped, `NOT_RUN` for a lost one, with a
+stderr line. -/
 def ended (h : Host IO) (id : String) (st : Jobs.State) (json : Bool) : IO UInt32 := do
-  match st with
-  | .exited rc =>
-    if json then h.out (Json.mkObj [("v", .int JSON_VERSION), ("state", .str "exited"), ("rc", .int rc)]).compress
-    return rc.toNat.toUInt32
-  | .drained =>
-    if json then h.out (Json.mkObj [("v", .int JSON_VERSION), ("state", .str "drained"), ("rc", .int DRAINED.toNat)]).compress
-    h.err s!"claim: job {id} was stopped: its machine was drained"
-    return DRAINED
-  | _ =>
-    if json then h.out (Json.mkObj [("v", .int JSON_VERSION), ("state", .str "lost"), ("rc", .null)]).compress
-    h.err s!"claim: job {id} was lost: its supervisor ended without its exit code"
-    return 255
+  let (state, rc, code, why) : String × Json × UInt32 × Option String := match st with
+    | .exited n => ("exited", .int n, n.toNat.toUInt32, none)
+    | .drained => ("drained", .int DRAINED.toNat, DRAINED, some "was stopped: its machine was drained")
+    | _ => ("lost", .null, NOT_RUN, some "was lost: its supervisor ended without its exit code")
+  if json then h.out (Json.doc [("state", .str state), ("rc", rc)]).compress
+  if let some w := why then h.err s!"claim: job {id} {w}"
+  return code
 
 /-- Runs `cmd` on `m` under its claim `id`: `claim run --claim id --dir dir --detach` there, which answers the job's id, then,
 unless `--detach`, its log followed and its exit code. A claim that this run `took` is dropped when the job does not start. -/
@@ -435,10 +437,7 @@ def remoteRun (h : Host IO) (r : Request) (fl : Args.Flags) (m id : String) (cmd
   let some jid := jid | do
     if took then (release h (r.f.via r.o) (some m) id : IO Unit)
     h.err s!"claim: {m}: the job did not start"
-    match started with
-    | some (127, _) => throw 127
-    | some (255, _) => throw 255
-    | _ => throw 1
+    throw ((started.bind fun (c, _) => [NOT_FOUND, NOT_RUN].find? (·.toNat == c)).getD 1)
   if fl.has "--detach" then
     h.out (detached (fl.has "--json") (some m) id jid)
     return 0
@@ -474,7 +473,7 @@ def runCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 := do
       else die h s!"{d}: no such directory here; name the job's directory with --dir"
     | none => h.cwd
   let notFound (w : String) : ExceptT UInt32 IO Unit := do
-    unless ← h.found w do h.err s!"claim: {w}: command not found"; throw 127
+    unless ← h.found w do h.err s!"claim: {w}: command not found"; throw NOT_FOUND
   let word := cmd.headD ""
   unless remote || word.contains '{' do notFound word
   let caps ← h.caps
@@ -504,7 +503,7 @@ def runCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 := do
     let j ← (callReply h Via.hereOnly none ["hold", id, toString pid] : IO _)
     if j.code == 3 then
       h.err s!"claim: no claim {id} here (it ended, or its time ran out)"
-      return 255
+      return NOT_RUN
     if j.code != 0 then die h (if j.err.isEmpty then s!"hold {id} failed" else j.err)
     let [some c, some m, some o] := (words j.out).map parseInt | die h s!"hold {id}: {j.out.quote}"
     return ← under id c m (o != 0) (fl.has "--keep")
@@ -513,7 +512,7 @@ def runCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 := do
   let who := fl.get "--who" |>.getD (((cmd.headD "job").splitOn "/").getLastD "job")
   let id := newId who pid (← h.now)
   let ask := r.ask cands id who (" ".intercalate cmd) pid none
-  let some (chosen, got, gotMem) ← (acquire h ask : IO _) | return 255
+  let some (chosen, got, gotMem) ← (acquire h ask : IO _) | return NOT_RUN
   if let some m := chosen then return ← remoteRun h r fl m id cmd dir true
   under id got gotMem false false
 
@@ -535,7 +534,7 @@ def superviseCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 :
   if let some u := fl.get "--unit" then
     if rc != 0 then
       let result := (← h.run ["systemctl", "--user", "show", "-p", "Result", "--value", u]).map (strip ·.2)
-      let o := Wrap.finish { argv, unit := some u, enforced := true } { cores := 0, memKib := mem, id } rc.toNat result
+      let o := Wrap.finish (some u) { cores := 0, memKib := mem, id } result
       if let some msg := o.message then note msg
       if let some ru := o.resetFailed then discard <| h.run ["systemctl", "--user", "reset-failed", ru]
   if ← (leave h id pid (fl.has "--keep") ttl : IO Bool) then
@@ -563,7 +562,7 @@ def waitCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 := do
     | .exited rc => return ← (ended h id (.exited rc) json : IO _)
     | .drained => return ← (ended h id .drained json : IO _)
     | .lost => return ← (ended h id .lost json : IO _)
-  return 255
+  return NOT_RUN
 
 /-- `claim log JOB[@M] [-f] [--from N]`: a detached job's output (from byte N), `-f`: followed until the job ends. -/
 def logCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 := do
@@ -583,7 +582,7 @@ def logCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 := do
 /-- What `take` prints of a grant: `<machine> <id>`, or its JSON. -/
 def granted (json : Bool) (state : Option String) (mach : Option String) (id : String) (c m expires : Int) : String :=
   if json then
-    (Json.mkObj ([("v", .int JSON_VERSION)] ++ (state.toList.map fun s => ("state", .str s)) ++
+    (Json.doc ((state.toList.map fun s => ("state", .str s)) ++
       [("machine", .str (nameOf mach)), ("id", .str id), ("cores", .int c), ("mem_kb", .int m), ("expires", .int expires)])).compress
   else s!"{nameOf mach} {id}"
 
@@ -604,16 +603,16 @@ def takeCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 := do
   let ask := r.ask cands id who "take" pid (some r.ttl)
   let json := fl.has "--json"
   let say (state : String) : IO Unit :=
-    h.out (if json then (Json.mkObj [("v", .int JSON_VERSION), ("state", .str state), ("id", .str id)]).compress
+    h.out (if json then (Json.doc [("state", .str state), ("id", .str id)]).compress
            else s!"{state} {id}")
   if fl.has "--no-wait" then
     match ← (once h ask : IO _) with
     | .granted c n g => h.out (granted json (some "granted") c id n g ((← h.now) + r.ttl)); return 0
     | .waiting _ => say "waiting"; return 0
-    | .never => say "never"; return 255
-    | .off => say "off"; return 255
+    | .never => say "never"; return NOT_RUN
+    | .off => say "off"; return NOT_RUN
     | .unreachable => die h "no machine answered"
-  let some (c, n, g) ← (acquire h ask : IO _) | return 255
+  let some (c, n, g) ← (acquire h ask : IO _) | return NOT_RUN
   h.out (granted json none c id n g ((← h.now) + r.ttl))
   return 0
 
@@ -753,7 +752,7 @@ def named (h : Host IO) (name : String) (args : List String) : ExceptT UInt32 IO
 def versionCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 := do
   let (pos, fl) ← orBad h (Args.parse [] ["--json"] args ([], []))
   if let p :: _ := pos then bad h s!"unexpected {p}"
-  h.out (if fl.has "--json" then (Json.mkObj [("v", .int JSON_VERSION), ("version", .str VERSION), ("wire", .nat PROTOCOL)]).compress
+  h.out (if fl.has "--json" then (Json.doc [("version", .str VERSION), ("wire", .nat PROTOCOL)]).compress
          else s!"claim {VERSION} (wire {PROTOCOL})")
   return 0
 

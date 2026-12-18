@@ -139,6 +139,12 @@ def parseTry (s : String) : Try :=
   | "error" :: why => .error (" ".intercalate why)
   | _ => .gone
 
+/-- The admission model's claim. -/
+def Claim.model (c : Claim) : Admit.Claim := ⟨c.cores, c.mem_kb, c.start, c.est⟩
+
+/-- The admission model's ticket. -/
+def Ticket.model (q : Ticket) : Admit.Ticket := ⟨q.id, q.first, q.cores, q.mem_kb, q.since⟩
+
 /-- The model's machine for an `ls` (tickets named by their place) at `now`. -/
 def Ls.model (l : Ls) (now : Int) : Admit.Machine where
   ncpu := l.ncpu
@@ -149,10 +155,8 @@ def Ls.model (l : Ls) (now : Int) : Admit.Machine where
   res := (l.res_cores, l.res_mem_kb)
   off := l.off
   now
-  claims := l.claims.map fun c => ⟨c.cores, c.mem_kb, c.start, c.est⟩
-  tickets := l.queue.map fun q => ⟨q.id, q.first, q.cores, q.mem_kb, q.since⟩
-
-def Ticket.model (q : Ticket) : Admit.Ticket := ⟨q.id, q.first, q.cores, q.mem_kb, q.since⟩
+  claims := l.claims.map (·.model)
+  tickets := l.queue.map (·.model)
 
 /-- The memory (KiB) the live claims hold. -/
 def Ls.claimedMem (l : Ls) : Int := (l.claims.map (·.mem_kb)).sum
@@ -163,26 +167,5 @@ def Ls.memShort (l : Ls) (mem : Int) : Bool := mem > l.avail_kb + l.claimedMem
 
 /-- The most memory (KiB) a sized request could hold with every live claim ended (`Admit.freeM + Admit.cm`). -/
 def Ls.memRoom (l : Ls) (now : Int) : Int := let m := l.model now; Admit.freeM m + Admit.cm m
-
-/-- What waiting ticket `q` lacks on the claims alone, as `Admit.fitsAt` reads it now (unclaimed cores aside): cores,
-memory. An exclusive ticket lacks both while any claim lives. -/
-def Ls.short (l : Ls) (now : Int) (q : Ticket) : Bool × Bool :=
-  let m := l.model now
-  match q.cores with
-  | some c => (c > Admit.limC m - Admit.cc m, q.mem_kb > Admit.freeM m)
-  | none => (!l.claims.isEmpty, !l.claims.isEmpty)
-
-/-- Claim `c` keeps ticket `q` waiting: `q` is not held, does not fit on the claims, and `c` holds
-some of what it lacks. -/
-def Ls.keepsWaiting (l : Ls) (now : Int) (c : Claim) (q : Ticket) : Bool :=
-  let (sc, sm) := l.short now q
-  !Admit.held (l.model now) q.model && ((sc && c.cores > 0) || (sm && c.mem_kb > 0))
-
-/-- The claims that have kept a ticket waiting more than `n` seconds at `now`, each with those tickets: `c` has kept `q`
-waiting since the later of its start and `q`'s first. -/
-def Ls.longWaits (l : Ls) (now n : Int) : List (Claim × List Ticket) :=
-  l.claims.filterMap fun c =>
-    let qs := l.queue.filter fun q => now - max c.start q.first > n && l.keepsWaiting now c q
-    if qs.isEmpty then none else some (c, qs)
 
 end Claims

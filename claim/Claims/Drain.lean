@@ -56,7 +56,7 @@ structure Result where
   deriving BEq, Repr
 
 def Result.json (r : Result) (machine : String) : Json :=
-  Json.mkObj [("v", .int 1), ("machine", .str machine), ("state", .str "drained"), ("deadline", .int r.deadline),
+  Json.doc [("machine", .str machine), ("state", .str "drained"), ("deadline", .int r.deadline),
     ("stopped", .nat r.stopped), ("killed", .nat r.killed)]
 
 def Result.text (r : Result) (machine : String) : String :=
