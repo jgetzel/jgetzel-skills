@@ -1,5 +1,6 @@
 import ClaimTests.Script
 import ClaimTests.Cli
+import ClaimTests.Config
 import ClaimTests.Ledger
 import ClaimTests.Spec
 
@@ -10,7 +11,7 @@ open Claims Claims.Tests
 
 /-- Every test: the spec (a group), the name and the body. -/
 def all : List (String × String × (T → IO Unit)) :=
-  [("script_spec", Script.tests), ("cli_spec", Cli.tests), ("claims_spec", Spec.tests)].flatMap fun (s, cs) => cs.map fun (n, f) => (s, n, f)
+  [("script_spec", Script.tests), ("cli_spec", Cli.tests), ("claims_spec", Spec.tests), ("config_spec", Config.tests)].flatMap fun (s, cs) => cs.map fun (n, f) => (s, n, f)
 
 def main (args : List String) : IO UInt32 := do
   if args == ["--list"] then
