@@ -1,6 +1,5 @@
 import ClaimTests.Fake
 import Claims.Store
-import Claims.Job
 
 /-! The ledger store: its file, its pure parts, and its ops on a fake world (the real lock and file, a clock and readings
 the test sets). The fixture's machine is an idle 8-core, 16G one. -/
@@ -371,13 +370,14 @@ def test_store_this_machines_readings (t : T) : IO Unit := do
     let some ps ← System.procsDarwin [me, 999999999] | fail "no process table from ps"
     eq (ps.map (·.1)) [me]
 
-/-- The real Host's job: its exit code, the environment it is given on top of this one, and 127 for a command that is not
-there, run as `claim run` runs one. -/
+/-- The real Host's job: its exit code, exactly this process's environment, and 127 for a command that is not there. -/
 def test_store_the_real_host_runs_a_job (t : T) : IO Unit := do
   let h := System.host (t.d ++ "/.state/claim") none
-  eq (← h.spawn ["sh", "-c", s!"echo \"$X $HOME\" > {shquote (t.d ++ "/o")}; exit 7"] [("X", some "seen")]) 7
-  eq (strip (← readF [t.d, "o"])) s!"seen {(← IO.getEnv "HOME").getD ""}"
-  eq (← h.spawn ["sh", "-c", LOWPRIO_ARGV, "sh", t.d ++ "/no-such-command"] []) 127
+  let envTo (f : String) : String := s!"env | LC_ALL=C sort > {shquote (t.d ++ "/" ++ f)}"
+  eq (← h.spawn ["sh", "-c", envTo "job" ++ "; exit 7"]) 7
+  discard <| IO.Process.output { cmd := "sh", args := #["-c", envTo "here"] }
+  eq (← readF [t.d, "job"]) (← readF [t.d, "here"])
+  eq (← h.spawn [t.d ++ "/no-such-command"]) 127
 
 def tests : List Case := [
   ("test_store_the_real_host_runs_a_job", test_store_the_real_host_runs_a_job),

@@ -125,7 +125,7 @@ def Ticket.model (q : Ticket) : Admit.Ticket := ⟨q.id, q.first, q.cores, q.mem
 def Ls.claimedMem (l : Ls) : Int := (l.claims.map (·.mem_kb)).sum
 
 /-- A sized request of `mem` KiB is short of memory by unclaimed use: more than is available plus what every live claim
-holds, so no claim ending lets it in (board #104). -/
+holds, so no claim ending lets it in. -/
 def Ls.memShort (l : Ls) (mem : Int) : Bool := mem > l.avail_kb + l.claimedMem
 
 /-- The most memory (KiB) a sized request could hold with every live claim ended (`Admit.freeM + Admit.cm`). -/

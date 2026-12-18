@@ -7,7 +7,7 @@ fit. -/
 namespace Claims
 
 /-- How long (s) every machine a sized request waits on must find it short of memory by unclaimed use (`Ls.memShort`)
-before `acquire` lowers a defaulted size or refuses a given one (board #104). -/
+before `acquire` lowers a defaulted size or refuses a given one. -/
 def STEADY : Int := 120
 
 /-- The least memory (KiB) `acquire` lowers a defaulted size to: 1 GiB. -/
@@ -105,7 +105,7 @@ def Loop.rejoin (s : Loop) (cands usable : List (Option String)) (stateOf : Opti
   if left.isEmpty && joined.isEmpty then ({ s with a }, [], none) else
   let order := s.order.filter usable.contains ++ joined
   let says := joined.map (fun c => s!"{nameOf c} joined") ++
-    left.map fun c => s!"{nameOf c} left ({if cands.contains c then stateOf c else "not in run.machines"})"
+    left.map fun c => s!"{nameOf c} left ({if cands.contains c then stateOf c else "no longer configured"})"
   ({ s with a, order, tried := s.tried ++ joined.filter (!s.tried.contains ·), told := none, shortSince := none }, left,
     some (s!"{a.prog}: " ++ "; ".intercalate says ++ ": waiting on " ++ ", ".intercalate (order.map nameOf)))
 
@@ -184,7 +184,7 @@ def Loop.report (s : Loop) (now : Int) (seen : List (Option String × Try)) (rea
       say s (s!"; {why}: {act} in {spanHM left}" ++ (if a.memFixed then " (--mem was given)" else ""))
     | .lower kb =>
       .retry { s with mem := kb, shortSince := none, told := none }
-        s!"{a.prog}: claiming {gi kb}G, not {gi s.mem}G: {why}, for {spanHM (now - since)}; the job may use more than it claims"
+        s!"{a.prog}: claiming {gi kb}G, not {gi s.mem}G: {why}, for {spanHM (now - since)}"
     | .refuse =>
       .refuse (s!"{a.prog}: nothing can run this job: it needs {gi s.mem}G, and {why}, for {spanHM (now - since)}" ++
         (if a.memFixed then ". Lower --mem." else s!", under the {gi MIN_LOWER}G it could be lowered to."))
@@ -256,10 +256,5 @@ def acquire {m : Type → Type} [Monad m] (h : Host m) (a : Ask)
   let some (chosen, got, gotMem) := won | return none
   for c in s.tried do if c != chosen then release h a.via c s.a.id
   return some (chosen, got, gotMem)
-
-/-- The environment of a job that holds `cs` cores and `mem_kb`, on top of `nixConfig` (NIX_CONFIG as it is). -/
-def jobEnv (cs : String) (mem_kb : Int) (nixConfig : Option String) : List (String × String) :=
-  [("SWARM_CORES", cs), ("SWARM_MEM_KB", toString mem_kb), ("MAKEFLAGS", "-j" ++ cs), ("CARGO_BUILD_JOBS", cs),
-    ("NIX_BUILD_CORES", cs), ("NIX_CONFIG", (match nixConfig with | some x => x ++ "\n" | none => "") ++ s!"cores = {cs}\nmax-jobs = 1")]
 
 end Claims

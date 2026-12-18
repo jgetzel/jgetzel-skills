@@ -2,7 +2,7 @@ import Claims.Args
 import Claims.Remote
 import Claims.View
 import Claims.Acquire
-import Claims.Job
+import Claims.Wrap
 
 /-! `claim`'s commands: the show, `cap`, `reserve`, `off` and `on` over the machines' ledgers, `run`, and `op`, the ledger
 ops `claim` runs on other machines. -/
@@ -21,9 +21,12 @@ def help : String := "claim: sized claims on a machine's cores and memory (ledge
   claim off|on <machine|here>                      refuses every claim / allows them again
   claim run [--cores N|all] [--mem SIZE] [--est S] [--who NAME] [--poll D] [--steady D] [--no-nice] [--no-limit] -- <cmd…>
                                                    claims here (the settings' cores and mem, by default 2 cores, 2G), waits,
-                                                   runs the command at the lowest priority, drops the claim; exits with the
-                                                   command's code, 255 when nothing can fit. A default over the cap is
-                                                   lowered to it; memory that unclaimed use keeps short for --steady (2m)
+                                                   runs the command at the lowest priority (--no-nice: not) and, where a
+                                                   systemd user scope works, held to the claimed memory (--no-limit: not),
+                                                   drops the claim; exits with the command's code, 255 when nothing can fit.
+                                                   In the command's words {cores}, {mem} (MiB) and {claim} are the granted
+                                                   claim's; {{ and }} are braces. A default over the cap is lowered to
+                                                   it; memory that unclaimed use keeps short for --steady (2m)
                                                    lowers a default and refuses a --mem. --est S (seconds the job takes) lets
                                                    it start before older waiters that cannot start sooner. --cores all: the
                                                    whole machine, alone (no --mem). --poll D: how often it asks (5s)
@@ -72,21 +75,45 @@ def lsOf (h : Host IO) (via : Via) (mach : Option String) : IO (Except String Ls
     | some l => return .ok l
     | none => return .error "unreachable (its ls does not read)"
 
-/-- The show of `names` (empty: here and every configured machine), every machine asked at once. -/
+/-- Whether claimed memory is enforced here, and the line that says so. -/
+def enforcement (limit : Bool) (caps : Wrap.Caps) : Bool × String :=
+  if !limit then (false, "  claimed memory is not enforced (limit = false)")
+  else if caps.systemdRun then (true, "  claimed memory is enforced here (a systemd scope per job)")
+  else (false, "  claimed memory is not enforced here (no systemd user scope): a reservation only")
+
+/-- The object `j` with the member `k` put in its alphabetical place. -/
+def withKey (j : Json) (k : String) (v : Json) : Json :=
+  match j with
+  | .obj kvs => .obj (kvs.filter (·.1 < k) ++ #[(k, v)] ++ kvs.filter (·.1 > k))
+  | j => j
+
+/-- The show of `names` (empty: here and every configured machine), every machine asked at once; here's says whether
+claimed memory is enforced. -/
 def showCmd (h : Host IO) (f : File) (names : List String) (json : Bool) : ExceptT UInt32 IO Unit := do
-  let all := "here" :: (Config.resolve f.parsed {} none).machines
-  let names := if names.isEmpty then all else names
+  let s := Config.resolve f.parsed {} none
+  let names := if names.isEmpty then "here" :: s.machines else names.eraseDups
   let targets ← names.mapM fun n => do pure (n, ← orDie h (f.target n))
   let via := f.via {}
+  let caps ← if s.limit && targets.any (·.2.isNone) then some <$> IO.asTask h.caps .dedicated else pure none
   let tasks ← targets.mapM fun (n, c) => do
     let t ← IO.asTask (lsOf h via c) .dedicated
-    pure (n, t)
+    pure (n, c, t)
+  let here : Bool × String ← match caps with
+    | some t => do
+      match ← IO.wait t with
+      | .ok c => pure (enforcement true c)
+      | .error _ => pure (enforcement true { systemdRun := false, ionice := false, os := .other })
+    | none => pure (enforcement s.limit { systemdRun := false, ionice := false, os := .other })
   let now ← h.now
   let mut out := []
   let mut js := []
-  for (n, t) in tasks do
+  for (n, c, t) in tasks do
     match ← IO.wait t with
-    | .ok (.ok l) => out := out ++ render n l now; js := js ++ [(n, l.json now)]
+    | .ok (.ok l) =>
+      let (lines, j) := if c.isNone then (render n l now ++ [here.2], withKey (l.json now) "mem_enforced" (.bool here.1))
+        else (render n l now, l.json now)
+      out := out ++ lines
+      js := js ++ [(n, j)]
     | .ok (.error e) =>
       out := out ++ [s!"{n}: {e}"]
       js := js ++ [(n, Json.mkObj [("state", .str (if e.startsWith "unreachable" then "unreachable" else "refused")), ("why", .str e)])]
@@ -169,10 +196,24 @@ def runCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 := do
     prog := "claim", capCmd := "claim", cands := [none], usable := [none], stateOf := fun _ => "connected",
     id := id, cores := cores, mem_kb := mem_kb, est := est, who := who, cmd := line, pid := pid, pollMs := s.pollMs.toNat,
     coresFixed := fl.has "--cores", memFixed := fl.has "--mem" || whole, steadyS := s.steadyS, via := f.via o }
+  let notFound (w : String) : ExceptT UInt32 IO Unit := do
+    unless ← h.found w do h.err s!"claim: {w}: command not found"; throw 127
+  let word := cmd.headD ""
+  unless word.contains '{' do notFound word
+  let caps ← h.caps
   let some (_, got, gotMem) ← (acquire h ask : IO _) | return 255
-  let cs := toString got
-  let env := (jobEnv cs gotMem (← IO.getEnv "NIX_CONFIG")).map fun (k, v) => (k, some v)
-  let rc ← h.spawn ((if s.nice then ["sh", "-c", LOWPRIO_ARGV, "sh"] else []) ++ cmd) env
+  let g : Wrap.Grant := { cores := got, memKib := gotMem, id }
+  let job := Wrap.substArgv g cmd
+  if word.contains '{' then
+    try notFound (job.headD "") catch e => do (release h ask.via none id : IO Unit); throw e
+  let w := Wrap.wrap caps s g job
+  let rc ← h.spawn w.argv
+  if let some u := w.unit then
+    if rc != 0 then
+      let result := (← h.run ["systemctl", "--user", "show", "-p", "Result", "--value", u]).map (strip ·.2)
+      let o := Wrap.finish w g rc.toNat result
+      if let some msg := o.message then h.err msg
+      if let some ru := o.resetFailed then discard <| h.run ["systemctl", "--user", "reset-failed", ru]
   (release h ask.via none id : IO Unit)
   return rc
 
