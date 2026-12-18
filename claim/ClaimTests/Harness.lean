@@ -1,4 +1,4 @@
-import Claims.Ledger
+import Claims.Script
 
 /-! claim-tests' own small harness: a scratch dir per test, `sh` and `claim` run against it, compare. The ledger reads a
 fixed idle 8-core, 16G machine (SWARM_COMPUTE_STAT/_MEM). -/

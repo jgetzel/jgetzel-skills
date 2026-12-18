@@ -1,5 +1,5 @@
-import Std.Time
 import Claims.Args
+import Claims.System
 import Claims.Cli
 import Claims.Acquire
 
@@ -7,27 +7,13 @@ import Claims.Acquire
 
 open Claims
 
-/-- The world: processes (stdin closed, stderr passed on), sleep, the standard streams, the clock. -/
-def host : Host IO where
-  run argv := do
-    let some cmd := argv.head? | return none
-    try
-      let child ← IO.Process.spawn { cmd, args := argv.tail.toArray, stdin := .null, stdout := .piped, stderr := .inherit }
-      let out ← child.stdout.readToEnd
-      return some ((← child.wait).toNat, out)
-    catch _ => return none
-  sleep ms := IO.sleep ms.toUInt32
-  err s := IO.eprintln s
-  out s := IO.println s
-  now := return (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.val
-
 /-- Dies with `claim: e`, exit 1. -/
 def die (e : String) : ExceptT UInt32 IO α := do IO.eprintln s!"claim: {e}"; throw 1
 
 def orDie (r : Except String α) : ExceptT UInt32 IO α := match r with | .ok v => pure v | .error e => die e
 
 /-- `claim run [--cores N|all] [--mem G] [--est S] [--who NAME] -- cmd…`. -/
-def runCmd' (args : List String) : ExceptT UInt32 IO UInt32 := do
+def runCmd' (host : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 := do
   let (opts, cmd) := (args.takeWhile (· != "--"), (args.dropWhile (· != "--")).drop 1)
   if cmd.isEmpty then die "usage: claim run [--cores N|all] [--mem G] [--est S] [--who NAME] -- <cmd…>"
   let (pos, fl) ← orDie (Args.parse ["--cores", "--mem", "--est", "--who"] opts ([], []))
@@ -63,20 +49,21 @@ def runCmd' (args : List String) : ExceptT UInt32 IO UInt32 := do
   (release host none id : IO Unit)
   return rc
 
-def runCmd (args : List String) : IO UInt32 := do
-  match ← (runCmd' args).run with | .ok c => pure c | .error c => pure c
+def runCmd (host : Host IO) (args : List String) : IO UInt32 := do
+  match ← (runCmd' host args).run with | .ok c => pure c | .error c => pure c
 
 /-- `claim op <machine|here> <op> args…`: the script's op, its output as is. -/
-def opCmd (mach : String) (args : List String) : IO UInt32 := do
+def opCmd (host : Host IO) (mach : String) (args : List String) : IO UInt32 := do
   match ← callRaw host (if mach == "here" then none else some mach) args with
   | none => return 1
   | some (c, o) => IO.print o; return (if c == 0 then 0 else if c == 2 then 2 else 1)
 
 def main (args : List String) : IO UInt32 := do
+  let host := System.host (← System.stateDir)
   match args with
   | ["-h"] | ["--help"] | ["help"] => IO.println help; return 0
-  | "op" :: mach :: op :: rest => opCmd mach (op :: rest)
-  | "run" :: rest => runCmd rest
+  | "op" :: mach :: op :: rest => opCmd host mach (op :: rest)
+  | "run" :: rest => runCmd host rest
   | "queue" :: rest =>
     let (opts, cmd) := (rest.takeWhile (· != "--"), (rest.dropWhile (· != "--")).drop 1)
     match Args.parse ["--id", "--who", "--est", "--ttl", "--pid", "--owner"] opts ([], []) with

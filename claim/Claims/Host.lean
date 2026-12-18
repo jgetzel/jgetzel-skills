@@ -1,6 +1,13 @@
-/-! What `claim` needs of the world, as a record: `Main.lean` fills it with `IO`, the tests with fakes. -/
+import Claims.Sample
+
+/-! What `claim` needs of the world, as a record: `Claims.System` fills it with `IO`, the tests with fakes. -/
 
 namespace Claims
+
+/-- The ledger's text under the machine's lock. `withLock f` holds the lock while `f` reads the text and returns the text
+to write back (none: unchanged) and its result. -/
+structure Store (m : Type → Type) where
+  withLock : {α : Type} → (String → m (Option String × α)) → m α
 
 /-- The world. `run`: an argv's exit code and stdout, none when it did not start. -/
 structure Host (m : Type → Type) where
@@ -13,5 +20,10 @@ structure Host (m : Type → Type) where
   out : String → m Unit
   /-- Epoch seconds. -/
   now : m Int
+  /-- This machine's reading, or why it failed. -/
+  sample : m (Except String Sample)
+  /-- Of these pids, the running ones with their start times; none when the process table could not be read. -/
+  procs : List Nat → m (Option (List (Nat × String)))
+  store : Store m
 
 end Claims

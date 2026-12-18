@@ -1,6 +1,6 @@
 import Claims.Machines
 import Claims.Args
-import Claims.Ledger
+import Claims.Script
 import Claims.View
 
 /-! `claim`'s commands over a ledger: the show, `cap`, `reserve`, `off`, `on` and `queue`; `prog` names the command in usage lines. -/

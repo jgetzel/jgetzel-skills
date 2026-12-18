@@ -1,6 +1,8 @@
 import ClaimTests.Harness
 import ClaimTests.Script
+import ClaimTests.Fake
 import Claims.Admit
+import Claims.Store
 
 /-! The `claims_spec` group: the shipped script against the model `Claims.Admit`. `admit_awk` runs `ADMIT_AWK` alone on 2000 generated cases,
 `script_try` runs `try` whole on 60 of them against a scratch ledger; both start with the desktop's case.
@@ -198,6 +200,9 @@ def test_admit_awk (t : T) : IO Unit := do
     let want := Admit.awkLine m r
     unless g == want do
       fail s!"ADMIT_AWK says {g.quote}, the model {want.quote}\n  case {showCase m r}\n  printf '{(input m).replace "\n" "\\n"}' | LC_ALL=C awk {" ".intercalate (vars m r)} \"$ADMIT_AWK\""
+
+/-- The cases reach every region of the rule, and the desktop's and the Slurm-style ones say what they did. -/
+def test_cases_cover_the_rule (_ : T) : IO Unit := do
   eq (Admit.decide desktop.1 desktop.2).line s!"ok 3 {12 * GiB}" "the desktop's case"
   eq (slurm.map fun (m, r) => (Admit.decide m r).line) ["wait 1 15728640 1", "ok 1 0", "wait 1 15728640 1", "ok 1 0", "wait 6 16777216 1"]
     "the Slurm-style cases"
@@ -256,7 +261,50 @@ def test_script_try (t : T) : IO Unit := do
     unless got == rows (Admit.after m r) do
       fail s!"try left {repr got}, the model {repr (rows (Admit.after m r))}\n  case {showCase m r}"
 
-def tests : List Case := [("admit_awk", test_admit_awk), ("script_try", test_script_try),
+/-- A case as a ledger: its claims timed far past now, its tickets expiring far past it. -/
+def toLedger (m : Machine) : Ledger :=
+  { cap := m.cap, res := m.res, off := m.off,
+    claims := (m.claims.zip (List.range m.claims.length)).map fun (c, j) =>
+      { id := s!"k{j}", cores := c.cores, mem_kb := c.mem, start := c.start, est := c.est, expires := some (m.now + 100000), who := "w", cmd := "cmd" },
+    tickets := m.tickets.map fun q =>
+      { id := q.id, first := q.first, cores := q.cores, mem_kb := q.mem, since := q.since, expires := m.now + 100000, who := "w" } }
+
+def toSample (m : Machine) : Sample := { ncpu := m.ncpu, busy := m.busy, total_kb := m.total, avail_kb := m.avail }
+
+def tryArgs (r : Req) : List String := ["try", r.id, optS r.cores "all", toString r.mem, optS r.est "-", "t", "60", "w", "cmd"]
+
+/-- The store's `try` on every case, through the ledger file's text: the ledger reads back as written, the answer is
+`Admit.decide`'s, and the ledger it leaves, read back, is `Admit.after`'s. -/
+def test_store_oracle (_ : T) : IO Unit := do
+  for (m, r) in cases do
+    let l := toLedger m
+    unless (Ledger.parse l.print).toOption == some l do fail s!"the ledger does not read back\n  case {showCase m r}"
+    let .ok op := Ledger.Op.parse (tryArgs r) | fail s!"try's arguments\n  case {showCase m r}"
+    let (after, reply) := op.apply l (some (toSample m)) m.now (some [])
+    let want := (Admit.decide m r).line
+    unless reply.out == want ++ "\n" do fail s!"the store says {reply.out.quote}, the model {want.quote}\n  case {showCase m r}"
+    let some back := (Ledger.parse after.print).toOption | fail s!"the ledger left does not read back\n  case {showCase m r}"
+    unless rows (back.model (toSample m) m.now) == rows (Admit.after m r) do
+      fail s!"the store left {repr (rows (back.model (toSample m) m.now))}, the model {repr (rows (Admit.after m r))}\n  case {showCase m r}"
+
+/-- The store's `try` whole (sampling, the lock, the file) on 60 cases in a fake world. -/
+def test_store_try (t : T) : IO Unit := do
+  -- the first 45 cases and the next 15 exclusive requests
+  let picked := cases.take 45 ++ ((cases.drop 45).filter (·.2.cores.isNone)).take 15
+  for ((m, r), i) in picked.zip (List.range picked.length) do
+    let w ← World.new t (name := s!"c{i}") (now := m.now)
+    w.sample.set (toSample m)
+    w.host.store.withLock fun _ => return (some (toLedger m).print, ())
+    let out ← runOp w.host (tryArgs r)
+    let want := (Admit.decide m r).line
+    unless strip out.out == want do
+      fail s!"try says {(strip out.out).quote} ({out.code}, {out.err.quote}), the model {want.quote}\n  case {showCase m r}"
+    let l ← IO.ofExcept (Ledger.parse (← readF [w.dir, "ledger"]))
+    unless rows (l.model (toSample m) m.now) == rows (Admit.after m r) do
+      fail s!"try left {repr (rows (l.model (toSample m) m.now))}, the model {repr (rows (Admit.after m r))}\n  case {showCase m r}"
+
+def tests : List Case := [("admit_awk", test_admit_awk), ("script_try", test_script_try), ("cases_cover_the_rule", test_cases_cover_the_rule),
+  ("store_oracle", test_store_oracle), ("store_try", test_store_try),
   ("lock_exclusive", Script.test_script_50_stale_lock_one_winner)]
 
 end Claims.Tests.Spec
