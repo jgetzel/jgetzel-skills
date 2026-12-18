@@ -65,6 +65,12 @@ structure Ticket where
   who : String
   deriving BEq, Repr
 
+/-- The admission model's claim. -/
+def Claim.model (c : Claim) : Admit.Claim := ⟨c.cores, c.mem_kb, c.start, c.est⟩
+
+/-- The admission model's ticket. -/
+def Ticket.model (t : Ticket) : Admit.Ticket := ⟨t.id, t.first, t.cores, t.mem_kb, t.since⟩
+
 end Ledger
 
 structure Ledger where
@@ -172,8 +178,8 @@ def model (l : Ledger) (s : Sample) (now : Int) : Admit.Machine where
   res := l.res
   off := l.off
   now
-  claims := l.claims.map fun c => ⟨c.cores, c.mem_kb, c.start, c.est⟩
-  tickets := l.tickets.map fun t => ⟨t.id, t.first, t.cores, t.mem_kb, t.since⟩
+  claims := l.claims.map (·.model)
+  tickets := l.tickets.map (·.model)
 
 /-- A claim's holders as `ls` shows them in one word: `p<pid@start>` each, and `t<expires>`. -/
 def Claim.holderWord (c : Claim) : String :=

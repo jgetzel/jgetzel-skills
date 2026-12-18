@@ -139,6 +139,12 @@ def parseTry (s : String) : Try :=
   | "error" :: why => .error (" ".intercalate why)
   | _ => .gone
 
+/-- The admission model's claim. -/
+def Claim.model (c : Claim) : Admit.Claim := ⟨c.cores, c.mem_kb, c.start, c.est⟩
+
+/-- The admission model's ticket. -/
+def Ticket.model (q : Ticket) : Admit.Ticket := ⟨q.id, q.first, q.cores, q.mem_kb, q.since⟩
+
 /-- The model's machine for an `ls` (tickets named by their place) at `now`. -/
 def Ls.model (l : Ls) (now : Int) : Admit.Machine where
   ncpu := l.ncpu
@@ -149,10 +155,8 @@ def Ls.model (l : Ls) (now : Int) : Admit.Machine where
   res := (l.res_cores, l.res_mem_kb)
   off := l.off
   now
-  claims := l.claims.map fun c => ⟨c.cores, c.mem_kb, c.start, c.est⟩
-  tickets := l.queue.map fun q => ⟨q.id, q.first, q.cores, q.mem_kb, q.since⟩
-
-def Ticket.model (q : Ticket) : Admit.Ticket := ⟨q.id, q.first, q.cores, q.mem_kb, q.since⟩
+  claims := l.claims.map (·.model)
+  tickets := l.queue.map (·.model)
 
 /-- The memory (KiB) the live claims hold. -/
 def Ls.claimedMem (l : Ls) : Int := (l.claims.map (·.mem_kb)).sum
