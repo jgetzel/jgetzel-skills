@@ -153,7 +153,16 @@ def op (w : World) (args : List String) : IO Said := do
 def rows (w : World) (tag : String) : IO (List String) :=
   return (splitlines (← op w ["ls"]).out).filter (·.startsWith (tag ++ " "))
 
-/-- The ledger file's text, "" before there is one. -/
-def ledgerText (w : World) : IO String := return (← slurp (w.dir ++ "/ledger")).getD ""
+/-- The ledger in the file at `path` in the tests' notation (`ledgerNotation`): "" without a file, its text as it is when it
+does not read. -/
+def ledgerFile (path : String) : IO String := do
+  let some s ← slurp path | return ""
+  return match Ledger.parse s with | .ok l => ledgerNotation l | .error _ => s
+
+/-- `ledgerFile` of the path of `parts`. -/
+def ledgerAt (parts : List String) : IO String := ledgerFile ("/".intercalate parts)
+
+/-- The world's ledger in the tests' notation, "" before there is one. -/
+def ledgerText (w : World) : IO String := ledgerFile (w.dir ++ "/ledger")
 
 end Claims.Tests

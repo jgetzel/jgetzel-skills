@@ -34,9 +34,12 @@ private def drained : Ledger :=
     claims := [{ id := "a", cores := 1, mem_kb := 2, start := 3, holders := [⟨4, "s"⟩], who := "w", cmd := "c", stopped := true },
                { id := "b", cores := 1, mem_kb := 2, start := 3, expires := some 9, who := "w", cmd := "c" }] }
 
-#guard drained.print == "claim-ledger 1\ncap - -\nreserve 0 0\noff 1\ndrain 77\nc a 1 2 3 - - 4@s w c\nc b 1 2 3 - 9 - w c\ns a\n"
+#guard drained.print == "{\"claim-ledger\":2,\"cap_cores\":null,\"cap_mem_kb\":null,\"reserve_cores\":0,\"reserve_mem_kb\":0,\"off\":true," ++
+  "\"drain\":77,\"claims\":[{\"id\":\"a\",\"cores\":1,\"mem_kb\":2,\"start\":3,\"est\":null,\"expires\":null," ++
+  "\"holders\":[{\"pid\":4,\"start\":\"s\"}],\"who\":\"w\",\"cmd\":\"c\",\"stopped\":true},{\"id\":\"b\",\"cores\":1,\"mem_kb\":2," ++
+  "\"start\":3,\"est\":null,\"expires\":9,\"holders\":[],\"who\":\"w\",\"cmd\":\"c\",\"stopped\":false}],\"tickets\":[]}\n"
 #guard (Ledger.parse drained.print).toOption == some drained
-#guard (Ledger.parse "claim-ledger 1\ncap - -\nreserve 0 0\noff 1\ns a\n").toOption == none
+#guard (Ledger.parse (drained.print.replace "\"stopped\":true" "\"stopped\":1")).toOption == none
 private def lsOfDrain : Ls := { sample := { ncpu := 2, busy := 0, total_kb := 3, avail_kb := 3 }, ledger := { off := true, drain := some 5 } }
 
 #guard ((Json.parse lsOfDrain.toJson.compress).toOption.bind Ls.ofJson?).bind (·.ledger.drain) == some 5
@@ -264,7 +267,7 @@ def test_drain_a_remote_machine (t : T) : IO Unit := do
   eq r.code 0
   eq (strip r.stdout) "laptop: drained (stopped 1 claims)"
   has r.stderr "claim: drain laptop: off, deadline in "
-  let led ← readF [t.d, "far", "laptop", "claim", "ledger"]
+  let led ← ledgerAt [t.d, "far", "laptop", "claim", "ledger"]
   has led "off 1\n"; has led "\ndrain "; hasnt led "\nc "
   let j ← claim w ["--json", "laptop"]
   has j.stdout "\"drain_deadline\":"; has j.stdout "\"off\":true"
@@ -274,7 +277,7 @@ def test_drain_a_remote_machine (t : T) : IO Unit := do
   let r ← claim w ["drain", "laptop", "--deadline", "1s", "--json"]
   eq r.code 0; has r.stdout "{\"v\":1,\"machine\":\"laptop\",\"state\":\"drained\",\"deadline\":"; has r.stdout ",\"stopped\":0,\"killed\":0}"
   eq (← claim w ["on", "laptop"]).code 0
-  hasnt (← readF [t.d, "far", "laptop", "claim", "ledger"]) "drain"
+  hasnt (← ledgerAt [t.d, "far", "laptop", "claim", "ledger"]) "drain"
   eq (← claim w ["run", "--on", "laptop", "--cores", "1", "--", "true"]).code 0
 
 def tests : List Case := tests%

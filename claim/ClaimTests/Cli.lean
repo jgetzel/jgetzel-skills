@@ -80,7 +80,7 @@ def test_claim_help_and_op_from_the_binary (t : T) : IO Unit := do
   eq (← t.exec [← bin, "op", "here", "off"]).code 0
   let r ← t.exec [← bin, "here"]
   eq ((splitlines r.stdout).headD "") "here: off"; has r.stdout "  claimed memory is "
-  has (← readF [t.d, ".state", "claim", "ledger"]) "off 1"
+  has (← ledgerAt [t.d, ".state", "claim", "ledger"]) "off 1"
   -- the default settings file is under XDG_CONFIG_HOME
   let r ← t.exec [← bin, "nowhere"]
   eq r.code 2; has r.stderr s!"no machine nowhere: {t.d}/.config/claim/config.toml does not exist"
@@ -265,7 +265,7 @@ def test_claim_ops_on_another_machine_run_claim_there (t : T) : IO Unit := do
   let w ← World.new t
   farConfig t ["laptop"]
   eq (← claim w ["cap", "laptop", "--cores", "3"]).code 0
-  has (← readF [t.d, "far", "laptop", "claim", "ledger"]) "cap 3 -"
+  has (← ledgerAt [t.d, "far", "laptop", "claim", "ledger"]) "cap 3 -"
   has (← claim w ["laptop"]).stdout "laptop: 0 of 3 cores claimed (cap 3 of "
   has (← claim w ["--json"]).stdout "\"laptop\":{"
   eq (← claim w ["op", "laptop", "bogus"]).code 2
@@ -273,7 +273,7 @@ def test_claim_ops_on_another_machine_run_claim_there (t : T) : IO Unit := do
   let odd := ["a b", "\"q\"", "$HOME", "it's", "*", "{cores}", ";", "\\", "`id`"]
   let r ← claim w (["op", "laptop", "try", "x", "1", "1024", "-", "t", "60", "who"] ++ odd)
   eq r.code 0; eq (splitlines r.stdout) ["claim-op 4", "{\"code\":0,\"err\":\"\",\"out\":{\"answer\":\"ok\",\"cores\":1,\"mem_kb\":1024}}"]
-  has (← readF [t.d, "far", "laptop", "claim", "ledger"]) (" who " ++ " ".intercalate odd ++ "\n")
+  has (← ledgerAt [t.d, "far", "laptop", "claim", "ledger"]) (" who " ++ " ".intercalate odd ++ "\n")
   -- this machine's ledger is untouched
   has (← claim w ["here"]).stdout "cap 8 of 8"
 
@@ -339,7 +339,7 @@ def test_claim_a_different_protocol_version_is_refused (t : T) : IO Unit := do
   eq (← t.exec [b, "op", "here", "--wire", "3", "off"]).code 2
   eq (← exists_ (t.d ++ "/.state/claim/ledger")) false
   eq (← t.exec [b, "op", "here", "--wire", "4", "off"]).code 0
-  has (← readF [t.d, ".state", "claim", "ledger"]) "off 1"
+  has (← ledgerAt [t.d, ".state", "claim", "ledger"]) "off 1"
   let r ← claim w ["old", "new", "other", "laptop"]
   eq r.code 0
   has r.stdout "laptop: 0 of "
@@ -388,7 +388,7 @@ def test_claim_settings_through_the_command_line (t : T) : IO Unit := do
   eq (← claim w ["run", "--no-such-flag", "--", "true"]).code 2
   farConfig t ["laptop"] "[machine.desk]\nhost = \"far-desk\"\n"
   eq (← claim w ["cap", "desk", "--cores", "2"]).code 0
-  has (← readF [t.d, "far", "far-desk", "claim", "ledger"]) "cap 2 -"
+  has (← ledgerAt [t.d, "far", "far-desk", "claim", "ledger"]) "cap 2 -"
   eq (← exists_ (t.d ++ "/far/desk")) false
 
 def test_claim_run_all_is_exclusive_and_refuses_mem (t : T) : IO Unit := do
@@ -586,7 +586,7 @@ def test_claim_global_flags_anywhere_before_the_tail (t : T) : IO Unit := do
     let tw := ["try", "x", "1", "1024", "-", "t", "60", "who", "tool", "--config", "y", "--wire", "9"]
     let r ← claim w (args ++ tw)
     eq r.code 0; eq (splitlines (opText tw r.stdout)) ["claim-op 4", "ok 1 1024"]
-    has (← readF [t.d, "far", "laptop", "claim", "ledger"]) " who tool --config y --wire 9\n"
+    has (← ledgerAt [t.d, "far", "laptop", "claim", "ledger"]) " who tool --config y --wire 9\n"
     eq (← claim w ["op", "laptop", "drop", "x"]).code 0
 
 /-- Every duration reads alike (a count with ms, s, m or h, a bare count being seconds, rounded up where seconds are meant),

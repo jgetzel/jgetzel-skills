@@ -4,19 +4,9 @@ import Claims.Sample
 import Claims.Json
 
 /-! The ledger of one machine and user: the cap, the reservation, the off switch, the claims and the waiting tickets, kept
-as one versioned text file. Here are its rows, the file's text, the cleaning and the ops, as pure functions; `Claims.Store`
-runs an op under the lock.
-
-```
-claim-ledger 1
-cap <cores|-> <mem_kb|->
-reserve <cores> <mem_kb>
-off <0|1>
-drain <deadline>                                  (only while the machine is draining)
-c <id> <cores> <mem_kb> <start> <est|-> <expires|-> <pid@start,…|-> <who> <cmd…>
-s <id>                                            (a claim stopped by the drain)
-q <id> <first> <cores|all> <mem_kb> <since|-> <expires> <who>
-``` -/
+as one JSON object in a file, with its version as the member `claim-ledger` (`print`, `parse`). Here are its records, their
+JSON (which the ops' replies carry too), the cleaning and the ops, as pure functions; `Claims.Store` runs an op under the
+lock. -/
 
 namespace Claims
 
@@ -25,15 +15,6 @@ structure Holder where
   pid : Nat
   start : String
   deriving BEq, Repr
-
-def Holder.text (h : Holder) : String := s!"{h.pid}@{h.start}"
-
-def Holder.parse (s : String) : Option Holder :=
-  match s.splitOn "@" with
-  | p :: st@(_ :: _) => do
-    let start := "@".intercalate st
-    if start.isEmpty then none else return ⟨← p.toNat?, start⟩
-  | _ => none
 
 namespace Ledger
 
@@ -87,12 +68,8 @@ structure Ledger where
 
 namespace Ledger
 
-def HEADER : String := "claim-ledger 1"
-
 /-- How long (s) a claim with no holder lives from its grant or renewal. -/
 def TIMED : Int := 900
-
-def optText (o : Option Int) : String := o.elim "-" toString
 
 def isNum (s : String) : Bool := !s.isEmpty && s.all Char.isDigit
 
@@ -109,54 +86,6 @@ def cleanWho (s : String) : String :=
 /-- A command on one line, at most 200 characters. -/
 def cleanCmd (s : String) : String :=
   String.ofList ((s.toList.map fun c => if c == '\n' || c == '\t' || c == '\r' then ' ' else c).take 200)
-
-def Claim.holdersText (c : Claim) : String := if c.holders.isEmpty then "-" else ",".intercalate (c.holders.map Holder.text)
-
-def print (l : Ledger) : String :=
-  s!"{HEADER}\ncap {optText l.cap.1} {optText l.cap.2}\nreserve {l.res.1} {l.res.2}\noff {if l.off then 1 else 0}\n" ++
-  l.drain.elim "" (s!"drain {·}\n") ++
-  String.join (l.claims.map fun c =>
-    s!"c {c.id} {c.cores} {c.mem_kb} {c.start} {optText c.est} {optText c.expires} {c.holdersText} {c.who} {c.cmd}\n") ++
-  String.join ((l.claims.filter (·.stopped)).map fun c => s!"s {c.id}\n") ++
-  String.join (l.tickets.map fun t =>
-    s!"q {t.id} {t.first} {t.cores.elim "all" toString} {t.mem_kb} {optText t.since} {t.expires} {t.who}\n")
-
-def int (s : String) : Except String Int := match parseInt s with | some n => .ok n | none => .error s!"ledger: not a number: {s.quote}"
-
-def optInt (s : String) : Except String (Option Int) := if s == "-" then .ok none else some <$> int s
-
-/-- The file's text; an empty file is an empty ledger, another version or a line that does not read is an error. -/
-def parse (s : String) : Except String Ledger := do
-  match splitlines s with
-  | [] => return {}
-  | h :: rest =>
-    unless h == HEADER do throw s!"ledger: not a {HEADER} file (its first line is {h.quote})"
-    let mut l : Ledger := {}
-    for line in rest do
-      match line.splitOn " " with
-      | ["cap", c, m] => l := { l with cap := (← optInt c, ← optInt m) }
-      | ["reserve", c, m] => l := { l with res := (← int c, ← int m) }
-      | ["off", v] => l := { l with off := v == "1" }
-      | ["drain", d] => l := { l with drain := some (← int d) }
-      | ["s", id] =>
-        unless l.claims.any (·.id == id) do throw s!"ledger: no claim {id.quote} to stop"
-        l := { l with claims := l.claims.map fun c => if c.id == id then { c with stopped := true } else c }
-      | ["q", id, first, cores, mem, since, exp, who] =>
-        let cores ← if cores == "all" then pure none else some <$> int cores
-        let t : Ticket :=
-          { id, first := ← int first, cores, mem_kb := ← int mem, since := ← optInt since, expires := ← int exp, who }
-        l := { l with tickets := l.tickets ++ [t] }
-      | "c" :: id :: cores :: mem :: start :: est :: exp :: hs :: who :: cmd =>
-        let holders ← if hs == "-" then pure [] else (hs.splitOn ",").mapM fun x => match Holder.parse x with
-          | some h => pure h
-          | none => throw s!"ledger: not a holder: {x.quote}"
-        let c : Claim :=
-          { id, cores := ← int cores, mem_kb := ← int mem, start := ← int start, est := ← optInt est,
-            expires := ← optInt exp, holders, who, cmd := " ".intercalate cmd }
-        l := { l with claims := l.claims ++ [c] }
-      | [""] => pure ()
-      | _ => throw s!"ledger: not a ledger line: {line.quote}"
-    return l
 
 /-- Without the holders that do not run (`alive`), the claims left with none whose expiry has passed, and the lapsed
 tickets. -/
@@ -262,6 +191,30 @@ def ofJson? (j : Json) : Option Ledger := do
            res := (← j.field "reserve_cores" Json.int?, ← j.field "reserve_mem_kb" Json.int?),
            off := ← j.field "off" Json.bool?, drain := ← j.field "drain" Json.intOrNull?,
            claims := ← j.field "claims" (Json.list? Claim.ofJson?), tickets := ← j.field "tickets" (Json.list? Ticket.ofJson?) }
+
+/-- The version of the ledger's file: its member `claim-ledger`. -/
+def FILE_VERSION : Nat := 2
+
+/-- The file's text: the ledger's members after its version. -/
+def print (l : Ledger) : String := (Json.mkObj (("claim-ledger", .nat FILE_VERSION) :: l.fields)).compress ++ "\n"
+
+/-- The file's text; an empty file is an empty ledger. Another version, an older claim's text file or a member that does not
+read is an error. -/
+def parse (s : String) : Except String Ledger := do
+  if (strip s).isEmpty then return {}
+  let this := s!"this claim reads claim-ledger {FILE_VERSION}"
+  match (Json.parse s).toOption with
+  | none =>
+    let first := (splitlines s).headD ""
+    throw (if first.startsWith "claim-ledger " then s!"ledger: an older claim's file ({first.quote}); {this}"
+           else s!"ledger: not a claim-ledger {FILE_VERSION} file (it is not JSON)")
+  | some j =>
+    match j.field "claim-ledger" Json.nat? with
+    | none => throw s!"ledger: not a claim-ledger {FILE_VERSION} file (it has no version)"
+    | some v => unless v == FILE_VERSION do throw s!"ledger: a claim-ledger {v} file; {this}"
+    match ofJson? j with
+    | some l => return l
+    | none => throw s!"ledger: a claim-ledger {FILE_VERSION} file with a member that does not read"
 
 end Ledger
 

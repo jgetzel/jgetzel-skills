@@ -23,7 +23,7 @@ def Ls.busy (l : Ls) : Float := Float.ofInt l.sample.busy / 100
 
 /-- A claim's holders in one word: `p<pid@start>` each, and `t<expires>`. -/
 def Ledger.Claim.holderWord (c : Claim) : String :=
-  let ws := c.holders.map (s!"p{·.text}") ++ c.expires.toList.map (s!"t{·}")
+  let ws := c.holders.map (fun x => s!"p{x.pid}@{x.start}") ++ c.expires.toList.map (s!"t{·}")
   if ws.isEmpty then "-" else ",".intercalate ws
 
 /-- The busy cores no claim explains, one decimal (`outside` before the noise floor). -/

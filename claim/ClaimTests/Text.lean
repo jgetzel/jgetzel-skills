@@ -1,9 +1,10 @@
 import Claims.View
 import Claims.Remote
 
-/-! The text `claim op` printed before wire 4, kept as the tests' notation: an answer as one line, an `ls` as its machine
-line, its `drain` and `enforced` lines, a `c` row per claim and a `q` row per waiting ticket; `lsOf`, which reads that
-notation back as an `ls`; the replies a test reads off `claim op`'s stdout; and far sides that answer with a reply. -/
+/-! The text `claim op` printed before wire 4 and the ledger's file before claim-ledger 2, kept as the tests' notation: an
+answer as one line; an `ls` as its machine line, its `drain` and `enforced` lines, a `c` row per claim and a `q` row per
+waiting ticket, and `lsOf`, which reads that back; a ledger as its lines. Then the replies a test reads off `claim op`'s
+stdout, and far sides that answer with a reply. -/
 
 namespace Claims.Tests
 open Claims Ledger
@@ -82,6 +83,20 @@ def outText : Out → String
   | .draining n d => s!"{n} {d.elim "-" toString}\n"
   | .stop pids ids => s!"{" ".intercalate (pids.map toString)}\n{" ".intercalate ids}\n"
   | .ls l => lsText l
+
+/-- A ledger as lines: `cap`, `reserve`, `off`, `drain` while it drains, a `c` line per claim
+(`c <id> <cores> <mem_kb> <start> <est|-> <expires|-> <pid@start,…|-> <who> <cmd…>`), an `s` line per stopped claim and a `q`
+line per ticket (`q <id> <first> <cores|all> <mem_kb> <since|-> <expires> <who>`). -/
+def ledgerNotation (l : Ledger) : String :=
+  let opt (x : Option Int) : String := x.elim "-" toString
+  s!"cap {opt l.cap.1} {opt l.cap.2}\nreserve {l.res.1} {l.res.2}\noff {if l.off then 1 else 0}\n" ++
+  l.drain.elim "" (s!"drain {·}\n") ++
+  String.join (l.claims.map fun c =>
+    let hs := if c.holders.isEmpty then "-" else ",".intercalate (c.holders.map fun h => s!"{h.pid}@{h.start}")
+    s!"c {c.id} {c.cores} {c.mem_kb} {c.start} {opt c.est} {opt c.expires} {hs} {c.who} {c.cmd}\n") ++
+  String.join ((l.claims.filter (·.stopped)).map fun c => s!"s {c.id}\n") ++
+  String.join (l.tickets.map fun t =>
+    s!"q {t.id} {t.first} {t.cores.elim "all" toString} {t.mem_kb} {opt t.since} {t.expires} {t.who}\n")
 
 /-- The reply to the op `args` on the line after the first `claim-op` line of `stdout` (a job's other lines around it). -/
 def replyIn (args : List String) (stdout : String) : Option Reply := do

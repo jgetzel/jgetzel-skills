@@ -244,7 +244,7 @@ def seedFar (t : T) (host id : String) : IO Unit := do
   let n ← realNow
   mkdir s!"{t.d}/far/{host}/claim"
   put s!"{t.d}/far/{host}/claim/ledger"
-    s!"claim-ledger 1\ncap - -\nreserve 0 0\noff 0\nc {id} 1 1048576 {n} - {n + 900} - test cmd\n"
+    ({ claims := [{ id, cores := 1, mem_kb := 1048576, start := n, expires := some (n + 900), who := "test", cmd := "cmd" }] } : Ledger).print
 
 /-- A job on another machine: its output here as it comes, its exit code claim's; its claim there is gone after, its record stays. -/
 def test_remote_run_shows_the_jobs_output_and_code (t : T) : IO Unit := do
@@ -253,7 +253,7 @@ def test_remote_run_shows_the_jobs_output_and_code (t : T) : IO Unit := do
   let r ← claim w ["run", "--on", "laptop", "--cores", "1", "--", "sh", "-c", "echo out-{cores} $XDG_STATE_HOME; exit 6"]
   eq r.code 6
   eq r.stdout s!"out-1 {t.d}/far/laptop\n"
-  hasnt (← readF [t.d, "far", "laptop", "claim", "ledger"]) "\nc "
+  hasnt (← ledgerAt [t.d, "far", "laptop", "claim", "ledger"]) "\nc "
   eq (← System.FilePath.readDir (t.d ++ "/far/laptop/claim/jobs")).size 1
   eq (← rows w "c").length 0
 
@@ -281,7 +281,7 @@ def test_remote_claim_kept_or_gone (t : T) : IO Unit := do
   farConfig t ["laptop"]
   seedFar t "laptop" "k1"
   eq (← claim w ["run", "--claim", "k1@laptop", "--keep", "--ttl", "20m", "--", "true"]).code 0
-  let row := ((← readF [t.d, "far", "laptop", "claim", "ledger"]).splitOn "\n").find? (·.startsWith "c k1 ")
+  let row := ((← ledgerAt [t.d, "far", "laptop", "claim", "ledger"]).splitOn "\n").find? (·.startsWith "c k1 ")
   let some exp := (row.map words).bind (·[6]?) |>.bind String.toInt? | fail s!"no k1 row: {row}"
   if exp < (← realNow) + 1100 then fail s!"k1 timed for less than 20m: {row}"
   let r ← claim w ["run", "--claim", "gone@laptop", "--", "true"]
@@ -349,14 +349,14 @@ def test_remote_a_missing_directory_is_refused (t : T) : IO Unit := do
   let r ← claim w ["run", "--on", "laptop", "--dir", "/nonexistent-claim-dir", "--", "true"]
   eq r.code 1
   has r.stderr "/nonexistent-claim-dir: no such directory here; name the job's directory with --dir"
-  hasnt (← readF [t.d, "far", "laptop", "claim", "ledger"]) "\nc "
+  hasnt (← ledgerAt [t.d, "far", "laptop", "claim", "ledger"]) "\nc "
   seedFar t "laptop" "f4"
   let r ← claim w ["run", "--claim", "f4@laptop", "--dir", "/", "--", "pwd"]
   eq r.code 0; eq r.stdout "/\n"
   -- a claim given with --claim is the caller's: a job that does not start leaves it
   seedFar t "laptop" "f5"
   eq (← claim w ["run", "--claim", "f5@laptop", "--dir", "/nonexistent-claim-dir", "--", "true"]).code 1
-  has (← readF [t.d, "far", "laptop", "claim", "ledger"]) "\nc f5 "
+  has (← ledgerAt [t.d, "far", "laptop", "claim", "ledger"]) "\nc f5 "
   let r ← claim w ["run", "--dir", "/nonexistent-claim-dir", "--", "true"]
   eq r.code 1; has r.stderr "name the job's directory with --dir"
 
