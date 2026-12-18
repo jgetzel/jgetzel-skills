@@ -1,4 +1,4 @@
-/-! The few string helpers `claim` needs. -/
+/-! The text helpers `claim` needs: reading numbers, printing them, quoting for `sh`, spans of seconds. -/
 
 namespace Claims
 
@@ -51,5 +51,17 @@ def splitlines (s : String) : List String :=
 def shquote (s : String) : String :=
   if s != "" && s.toList.all (fun c => c.isAlphanum || "@%+=:,./_-".contains c) then s
   else "'" ++ s.replace "'" "'\"'\"'" ++ "'"
+
+
+/-- KiB as GiB, one decimal, no unit. -/
+def gi (kb : Int) : String := fixed (Float.ofInt kb / 1048576) 1
+
+/-- A span of seconds as `45s`, `4m` or `2h`. -/
+def span (s : Int) : String := let s := max 0 s; if s < 60 then s!"{s}s" else if s < 3600 then s!"{s / 60}m" else s!"{s / 3600}h"
+
+/-- A span of seconds as `45s`, `4m` or `2h10m`. -/
+def spanHM (s : Int) : String :=
+  let s := max 0 s
+  if s < 3600 then span s else s!"{s / 3600}h{if s % 3600 / 60 = 0 then "" else s!"{s % 3600 / 60}m"}"
 
 end Claims

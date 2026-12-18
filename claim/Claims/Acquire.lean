@@ -1,4 +1,5 @@
 import Claims.Ledger
+import Claims.View
 
 /-! The claim loop of `claim run`: try each usable machine, wait for room, give up when nothing can ever
 fit. -/
@@ -65,6 +66,122 @@ def rankByIdle (xs : List (Option String × Option Float)) : List (Option String
     | none, some _ => false
     | none, none => true
 
+/-- What the loop knows between rounds: the request (its candidates as they stand now), the machines it asks in order and
+those it has asked (to release), the size it asks for, and what it has said and when. -/
+structure Loop where
+  a : Ask
+  order : List (Option String)
+  tried : List (Option String)
+  cores : String
+  mem : Int
+  first : Bool := true
+  told : Option String := none
+  lastWhy : Int := 0
+  shortSince : Option Int := none
+  lastRead : Int := 0
+
+def nameOf (c : Option String) : String := c.getD "here"
+
+/-- The machines by idle cores, and the line that says so; `reads` is each usable machine's `ls`. -/
+def placing (a : Ask) (reads : List (Option String × Option Float)) : List (Option String) × String :=
+  let ranked := rankByIdle reads
+  let order := ranked.map (·.1)
+  (order, s!"{a.prog}: placing: " ++ ", ".intercalate (a.usable.map fun c =>
+    s!"{nameOf c} " ++ match ranked.lookup c with | some (some x) => s!"{fixed x 1} idle" | _ => "unreachable") ++
+    s!" → {nameOf (order.headD none)}")
+
+/-- A reread of the candidates: the machines that left (to release), the line that says who joined and left, and the loop
+with the new candidates, waiting on the usable ones from now. -/
+def Loop.rejoin (s : Loop) (cands usable : List (Option String)) (stateOf : Option String → String) :
+    Loop × List (Option String) × Option String :=
+  let left := s.order.filter (!usable.contains ·)
+  let joined := usable.filter (!s.order.contains ·)
+  let a := { s.a with cands, usable, stateOf }
+  if left.isEmpty && joined.isEmpty then ({ s with a }, [], none) else
+  let order := s.order.filter usable.contains ++ joined
+  let says := joined.map (fun c => s!"{nameOf c} joined") ++
+    left.map fun c => s!"{nameOf c} left ({if cands.contains c then stateOf c else "not in run.machines"})"
+  ({ s with a, order, tried := s.tried ++ joined.filter (!s.tried.contains ·), told := none, shortSince := none }, left,
+    some (s!"{a.prog}: " ++ "; ".intercalate says ++ ": waiting on " ++ ", ".intercalate (order.map nameOf)))
+
+/-- What a round of answers comes to: `retry` asks again at once with a smaller size (and says so), `refuse` gives up
+(and says why), `wait` goes on. -/
+inductive Verdict
+  | retry (s : Loop) (say : String)
+  | refuse (say : String)
+  | wait (s : Loop)
+
+/-- A round in which no machine granted: `seen` the answers, `gone` a machine did not answer. Nothing that waits and nothing
+that was missing: a defaulted size over a cap is lowered to it, else nothing can run the job. -/
+def Loop.judge (s : Loop) (seen : List (Option String × Try)) (gone : Bool) : Verdict :=
+  let a := s.a
+  let anyWait := seen.any fun (_, x) => match x with | .wait .. => true | _ => false
+  let s' := { s with first := false }
+  if !anyWait && (s.first || !gone) then
+    let capped := seen.findSome? fun (c, x) => match x, s.cores.toInt? with
+      | .never capc capm, some n =>
+        let n' := if a.coresFixed then n else min n capc
+        let g' := if a.memFixed then s.mem else min s.mem capm
+        if 1 ≤ n' && n' ≤ capc && g' ≤ capm && (n' != n || g' != s.mem) then some (c, capc, capm, n', g') else none
+      | _, _ => none
+    match capped with
+    | some (c, x, y, n', g') =>
+      .retry { s' with cores := toString n', mem := g', first := true }
+        s!"{a.prog}: claiming {n'} cores, {gi g'}G, not {s.cores} cores, {gi s.mem}G: {nameOf c}'s cap is {x} cores, {gi y}G"
+    | none =>
+      .refuse (s!"{a.prog}: nothing can run this job: " ++ "; ".intercalate (a.cands.map fun c =>
+        s!"{nameOf c}: " ++ match a.stateOf c, (seen.lookup c) with
+          | "connected", some (.never x y) =>
+            if a.cores == "all" then s!"the cap ({x} cores, {gi y}G) is below the whole machine"
+            else s!"needs more than the cap ({x} cores, {gi y}G)"
+          | "connected", some .off => "off"
+          | "connected", _ => "unreachable"
+          | s, _ => s) ++
+        (if a.cores == "all" then s!". Ask for a count of cores, or lift the cap: `{a.capCmd} cap <machine> --cores all --mem all`."
+         else s!". Lower --cores/--mem, or `{a.capCmd} cap`/`on`."))
+  else .wait s'
+
+/-- Whether the wait line is due: none said yet, or the last one a minute ago. -/
+def Loop.due (s : Loop) (now : Int) : Bool := s.told.isNone || now - s.lastWhy ≥ 60
+
+/-- What a waiting round reports at `now`, given the `ls` of each machine that answered `wait` (none for one that did not):
+the wait line (none when it is the one already said, up to its numbers), or a size lowered or refused for want of memory
+that unclaimed use keeps (`short`). -/
+inductive Report
+  | retry (s : Loop) (say : String)
+  | refuse (say : String)
+  | line (s : Loop) (say : Option String)
+
+def Loop.report (s : Loop) (now : Int) (seen : List (Option String × Try)) (reads : List (Option (Option Ls))) : Report :=
+  let a := s.a
+  let s := { s with lastWhy := now }
+  let rows := seen.zip reads
+  let parts := rows.map fun ((c, x), l) => match x, l with
+    | .wait fc fm ah, some l => s!"{nameOf c}: " ++ ((l.bind (·.waitLine now a.id)).getD s!"{fc} cores, {gi fm}G free, {ah} ahead")
+    | _, _ => s!"{nameOf c}: no room"
+  let rooms : List (Option Int) := rows.filterMap fun ((_, x), l) => match x, l with
+    | .wait .., some l => some (if s.cores == "all" then none else l.bind fun l => if l.memShort s.mem then some (l.memRoom now) else none)
+    | _, _ => none
+  let room := if !rooms.isEmpty && rooms.all (·.isSome) then (rooms.filterMap id).max? else none
+  let say (s : Loop) (tail : String) : Report :=
+    let line := s!"{a.prog}: waiting for room: " ++ "; ".intercalate parts ++ tail
+    if s.told.map waitKey != some (waitKey line) then .line { s with told := some line } (some line) else .line s none
+  match room with
+  | none => say { s with shortSince := none } ""
+  | some room =>
+    let since := s.shortSince.getD now
+    let s := { s with shortSince := some since }
+    let why := s!"unclaimed use leaves at most {gi room}G with every claim ended"
+    match short a.memFixed room (now - since) a.steadyS with
+    | .wait left =>
+      let act := (match short a.memFixed room a.steadyS a.steadyS with | .lower kb => s!"lowered to {gi kb}G" | _ => "refused")
+      say s (s!"; {why}: {act} in {spanHM left}" ++ (if a.memFixed then " (--mem was given)" else ""))
+    | .lower kb =>
+      .retry { s with mem := kb, shortSince := none, told := none }
+        s!"{a.prog}: claiming {gi kb}G, not {gi s.mem}G: {why}, for {spanHM (now - since)}; the job may use more than it claims"
+    | .refuse =>
+      .refuse (s!"{a.prog}: nothing can run this job: it needs {gi s.mem}G, and {why}, for {spanHM (now - since)}" ++
+        (if a.memFixed then ". Lower --mem." else s!", under the {gi MIN_LOWER}G it could be lowered to."))
 /-- Claims on one of `a.usable` and waits for room: the machine, the cores and the memory granted, or none (after saying why)
 when nothing can ever run it. The claims on the machines not chosen are released. A request no machine can ever fit does
 not wait: a defaulted size over the cap is lowered to it, and a sized request short of memory by unclaimed use on every
@@ -75,131 +192,62 @@ every machine tried is released at the end. -/
 def acquire {m : Type → Type} [Monad m] (h : Host m) (a : Ask)
     (reread : m (Option (List (Option String) × List (Option String) × (Option String → String))) := pure none) :
     m (Option (Option String × Int × Int)) := do
-  let nameOf (c : Option String) := c.getD "here"
-  let mut a := a
+  let mut s : Loop := { a, order := a.usable, tried := a.usable, cores := a.cores, mem := a.mem_kb }
   let mut won : Option (Option String × Int × Int) := none
-  let mut first := true
-  let mut told : Option String := none
-  let mut lastWhy : Int := 0
-  let mut order := a.usable
-  let mut cores := a.cores
-  let mut mem := a.mem_kb
-  let mut shortSince : Option Int := none
   if a.usable.length > 1 then
     let mut reads : List (Option String × Option Float) := []
     for c in a.usable do
       reads := reads ++ [(c, (parseLs ((← call h c ["ls"]).getD "")).map idleCores)]
-    let ranked := rankByIdle reads
-    order := ranked.map (·.1)
-    h.err (s!"{a.prog}: placing: " ++ ", ".intercalate (a.usable.map fun c =>
-      s!"{nameOf c} " ++ match ranked.lookup c with | some (some x) => s!"{fixed x 1} idle" | _ => "unreachable") ++
-      s!" → {nameOf (order.headD none)}")
-  let mut tried := a.usable
-  let mut lastRead ← h.now
+    let (order, say) := placing a reads
+    s := { s with order }
+    h.err say
+  s := { s with lastRead := ← h.now }
   repeat
-    let mut gone := false
-    if !first then
+    if !s.first then
       let now ← h.now
-      if now - lastRead ≥ a.rereadS then
-        lastRead := now
+      if now - s.lastRead ≥ s.a.rereadS then
+        s := { s with lastRead := now }
         if let some (cands, usable, stateOf) ← reread then
-          let left := order.filter (!usable.contains ·)
-          let joined := usable.filter (!order.contains ·)
-          a := { a with cands, usable, stateOf }
-          if !left.isEmpty || !joined.isEmpty then
-            for c in left do release h c a.id
-            order := order.filter usable.contains ++ joined
-            tried := tried ++ joined.filter (!tried.contains ·)
-            let says := joined.map (fun c => s!"{nameOf c} joined") ++
-              left.map fun c => s!"{nameOf c} left ({if cands.contains c then stateOf c else "not in run.machines"})"
-            h.err (s!"{a.prog}: " ++ "; ".intercalate says ++ ": waiting on " ++ ", ".intercalate (order.map nameOf))
-            told := none
-            shortSince := none
-      -- a listed machine not connected now is one that did not answer: no reason to give up
-      gone := a.cands.any (!order.contains ·)
+          let (s', left, say) := s.rejoin cands usable stateOf
+          s := s'
+          for c in left do release h c s.a.id
+          if let some l := say then h.err l
+    -- a listed machine not connected now is one that did not answer: no reason to give up
+    let mut gone := !s.first && s.a.cands.any (!s.order.contains ·)
     let mut seen : List (Option String × Try) := []
-    for c in order do
+    for c in s.order do
       if won.isSome then break
-      let holder := if c.isNone then s!"p{a.pid}" else "t"
-      let r := parseTry ((← call h c ["try", a.id, cores, toString mem, (a.est.elim "-" toString), holder, a.who, a.cmd]).getD "")
+      let holder := if c.isNone then s!"p{s.a.pid}" else "t"
+      let r := parseTry ((← call h c ["try", s.a.id, s.cores, toString s.mem, (s.a.est.elim "-" toString), holder, s.a.who, s.a.cmd]).getD "")
       match r with
       | .ok n g => won := some (c, n, g)
       | .gone => gone := true
       | x => seen := seen ++ [(c, x)]
     if won.isSome then break
-    let anyWait := seen.any fun (_, x) => match x with | .wait .. => true | _ => false
-    let isFirst := first
-    first := false
-    if !anyWait && (isFirst || !gone) then
-      -- a defaulted size over a machine's cap: lowered to the cap
-      let capped := seen.findSome? fun (c, x) => match x, cores.toInt? with
-        | .never capc capm, some n =>
-          let n' := if a.coresFixed then n else min n capc
-          let g' := if a.memFixed then mem else min mem capm
-          if 1 ≤ n' && n' ≤ capc && g' ≤ capm && (n' != n || g' != mem) then some (c, capc, capm, n', g') else none
-        | _, _ => none
-      if let some (c, x, y, n', g') := capped then
-        h.err s!"{a.prog}: claiming {n'} cores, {gi g'}G, not {cores} cores, {gi mem}G: {nameOf c}'s cap is {x} cores, {gi y}G"
-        cores := toString n'
-        mem := g'
-        first := true
-        continue
-      for c in tried do release h c a.id
-      h.err (s!"{a.prog}: nothing can run this job: " ++ "; ".intercalate (a.cands.map fun c =>
-        s!"{nameOf c}: " ++ match a.stateOf c, (seen.lookup c) with
-          | "connected", some (.never x y) =>
-            if a.cores == "all" then s!"the cap ({x} cores, {gi y}G) is below the whole machine"
-            else s!"needs more than the cap ({x} cores, {gi y}G)"
-          | "connected", some .off => "off"
-          | "connected", _ => "unreachable"
-          | s, _ => s) ++
-        (if a.cores == "all" then s!". Ask for a count of cores, or lift the cap: `{a.capCmd} cap <machine> --cores all --mem all`."
-         else s!". Lower --cores/--mem, or `{a.capCmd} cap`/`on`."))
+    match s.judge seen gone with
+    | .retry s' say => s := s'; h.err say; continue
+    | .refuse say =>
+      for c in s.tried do release h c s.a.id
+      h.err say
       return none
-    -- what it waits on, read from the ledger at most once a minute, said again when the reason changes
+    | .wait s' => s := s'
     let now ← h.now
-    if told.isNone || now - lastWhy ≥ 60 then
-      lastWhy := now
-      let mut parts : List String := []
-      -- per machine waited on: the room it could give when it finds the request short of memory by unclaimed use
-      let mut rooms : List (Option Int) := []
+    if s.due now then
+      let mut reads : List (Option (Option Ls)) := []
       for (c, x) in seen do
         match x with
-        | .wait fc fm ah =>
-          let l := parseLs ((← call h c ["ls"]).getD "")
-          rooms := rooms ++ [if cores == "all" then none else l.bind fun l => if l.memShort mem then some (l.memRoom now) else none]
-          parts := parts ++ [s!"{nameOf c}: " ++ ((l.bind (·.waitLine now a.id)).getD s!"{fc} cores, {gi fm}G free, {ah} ahead")]
-        | _ => parts := parts ++ [s!"{nameOf c}: no room"]
-      let room := if !rooms.isEmpty && rooms.all (·.isSome) then (rooms.filterMap id).max? else none
-      let mut tail := ""
-      match room with
-      | none => shortSince := none
-      | some room =>
-        let since := shortSince.getD now
-        shortSince := some since
-        let why := s!"unclaimed use leaves at most {gi room}G with every claim ended"
-        match short a.memFixed room (now - since) a.steadyS with
-        | .wait left =>
-          let act := (match short a.memFixed room a.steadyS a.steadyS with | .lower kb => s!"lowered to {gi kb}G" | _ => "refused")
-          tail := s!"; {why}: {act} in {spanHM left}" ++ (if a.memFixed then " (--mem was given)" else "")
-        | .lower kb =>
-          h.err s!"{a.prog}: claiming {gi kb}G, not {gi mem}G: {why}, for {spanHM (now - since)}; the job may use more than it claims"
-          mem := kb
-          shortSince := none
-          told := none
-          continue
-        | .refuse =>
-          for c in tried do release h c a.id
-          h.err (s!"{a.prog}: nothing can run this job: it needs {gi mem}G, and {why}, for {spanHM (now - since)}" ++
-            (if a.memFixed then ". Lower --mem." else s!", under the {gi MIN_LOWER}G it could be lowered to."))
-          return none
-      let line := s!"{a.prog}: waiting for room: " ++ "; ".intercalate parts ++ tail
-      if told.map waitKey != some (waitKey line) then
-        h.err line
-        told := some line
-    h.sleep a.pollMs
+        | .wait .. => reads := reads ++ [some (parseLs ((← call h c ["ls"]).getD ""))]
+        | _ => reads := reads ++ [none]
+      match s.report now seen reads with
+      | .retry s' say => s := s'; h.err say; continue
+      | .refuse say =>
+        for c in s.tried do release h c s.a.id
+        h.err say
+        return none
+      | .line s' say => s := s'; if let some l := say then h.err l
+    h.sleep s.a.pollMs
   let some (chosen, got, gotMem) := won | return none
-  for c in tried do if c != chosen then release h c a.id
+  for c in s.tried do if c != chosen then release h c s.a.id
   return some (chosen, got, gotMem)
 
 /-- The environment of a job that holds `cs` cores and `mem_kb`, on top of `nixConfig` (NIX_CONFIG as it is). -/

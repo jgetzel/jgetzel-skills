@@ -1,5 +1,7 @@
 import Claims.Machines
+import Claims.Args
 import Claims.Ledger
+import Claims.View
 
 /-! `claim`'s commands over a ledger: the show, `cap`, `reserve`, `off`, `on` and `queue`; `prog` names the command in usage lines. -/
 
@@ -50,9 +52,7 @@ def compute {m : Type → Type} [Monad m] (h : Host m) (prog : String) (words : 
   let target (n : String) : Except String (Option String) :=
     if n == "here" then .ok none
     else if (ms.lookup n).isNone then .error s!"no machine {n} in `hc machine ls`" else .ok (some n)
-  let gib (what x : String) : Except String String := match parseFloat x with
-    | some g => .ok (toString (Int.ofNat (g * 1048576).floor.toUInt64.toNat))
-    | none => .error s!"{what}: not a size in G: {x}"
+  let gib (what x : String) : Except String String := (Args.kib what x).map toString
   match words with
   | [] | [_] =>
     let now ← h.now
@@ -80,7 +80,7 @@ def compute {m : Type → Type} [Monad m] (h : Host m) (prog : String) (words : 
     let cs ← match cores with
       | none => pure "="
       | some "all" => pure "-"
-      | some x => if (parseInt x).any (· ≥ 1) then pure x else return .error s!"--cores: not a count: {x}"
+      | some x => match Args.count "--cores" x with | .ok _ => pure x | .error e => return .error e
     let mm ← match mem with
       | none => pure "="
       | some "all" => pure "-"
@@ -89,9 +89,7 @@ def compute {m : Type → Type} [Monad m] (h : Host m) (prog : String) (words : 
     return .ok ()
   | ["reserve", n, c] =>
     let t ← match target n with | .ok t => pure t | .error e => return .error e
-    let cs ← match parseInt c with
-      | some x => if x ≥ 0 then pure (toString x) else return .error s!"reserve: not a count: {c}"
-      | none => return .error s!"reserve: not a count: {c}"
+    let cs ← match Args.count0 "reserve" c with | .ok x => pure (toString x) | .error e => return .error e
     let mm ← match mem with
       | none => pure "0"
       | some x => match gib "--mem" x with | .ok v => pure v | .error e => return .error e
@@ -104,9 +102,7 @@ def compute {m : Type → Type} [Monad m] (h : Host m) (prog : String) (words : 
     if cmd.isEmpty then return .error "queue add: the command is required after --"
     let pos (what : String) (x : Option String) : Except String String := match x with
       | none => .ok "-"
-      | some s => match parseInt s with
-        | some v => if v ≥ 1 then .ok (toString v) else .error s!"{what}: not a positive number: {s}"
-        | none => .error s!"{what}: not a positive number: {s}"
+      | some s => (Args.positive what s).map toString
     let est ← match pos "--est" q.est with | .ok v => pure v | .error e => return .error e
     let ttl ← match pos "--ttl" (q.ttl.orElse fun _ => some "900") with | .ok v => pure v | .error e => return .error e
     let pid ← match pos "--pid" q.pid with | .ok v => pure v | .error e => return .error e
