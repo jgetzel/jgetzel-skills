@@ -19,7 +19,8 @@ def help : String := "claim: sized claims on a machine's cores and memory (ledge
   claim reserve <machine|here> <cores> [--mem G]   the part of the machine kept for you, now: claims wait for the rest;
                                                    states the whole reservation, so `reserve here 0` lifts it
   claim off|on <machine|here>                      refuses every claim / allows them again
-  claim run [--cores N|all] [--mem SIZE] [--est S] [--who NAME] [--poll D] [--steady D] [--no-nice] [--no-limit] -- <cmd…>
+  claim run [--claim ID [--keep] [--ttl D]] [--cores N|all] [--mem SIZE] [--est S] [--who NAME] [--poll D] [--steady D]
+            [--no-nice] [--no-limit] -- <cmd…>
                                                    claims here (the settings' cores and mem, by default 2 cores, 2G), waits,
                                                    runs the command at the lowest priority (--no-nice: not) and, where a
                                                    systemd user scope works, held to the claimed memory (--no-limit: not),
@@ -32,8 +33,18 @@ def help : String := "claim: sized claims on a machine's cores and memory (ledge
                                                    whole machine, alone (no --mem). --poll D: how often it asks (5s).
                                                    The command and claim run both hold the claim; a TERM or HUP sent to
                                                    claim run is passed on to the command. Under a claim a parent process
-                                                   holds here, it runs in that claim at once, with its size
-  claim op <machine|here> <try|drop|hold|ls|cap|reserve|off|on> <args…>
+                                                   holds here, it runs in that claim at once, with its size.
+                                                   --claim ID: runs under that claim (255 when it is gone) and drops it at
+                                                   the end, unless another process holds it too; --keep: times it for --ttl
+                                                   (15m) instead
+  claim take [--cores N|all] [--mem SIZE] [--est S] [--ttl D] [--who NAME] [--id ID] [--no-wait] [--json]
+                                                   claims as run does and holds the claim for --ttl (15m) with no process:
+                                                   prints `here <id>`. --no-wait: one try, which leaves a ticket where it
+                                                   waits (the same --id keeps its place): prints `<state> <id>`, the state
+                                                   waiting, never or off (255), or `here <id>` when granted
+  claim renew ID [--ttl D]                         times the claim for --ttl (15m) from now
+  claim drop ID                                    ends the claim (1: there is none)
+  claim op <machine|here> <try|drop|hold|unhold|held|renew|ls|cap|reserve|off|on> <args…>
                                                    a ledger op, its output as is after a first line `claim-op 2` (exit 1:
                                                    failed or no answer, 2: bad args, 3: no such claim)
 
@@ -194,14 +205,23 @@ def runJob (h : Host IO) (s : Config.Settings) (caps : Wrap.Caps) (g : Wrap.Gran
       if let some ru := o.resetFailed then discard <| h.run ["systemctl", "--user", "reset-failed", ru]
   return rc
 
-/-- `claim run [--cores N|all] [--mem SIZE] [--est S] [--who NAME] [--poll D] [--steady D] [--no-nice] [--no-limit]
-[--config FILE] -- cmd…`. Inside a claim an ancestor holds here, the command runs in it, neither claiming nor waiting. -/
-def runCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 := do
-  let (opts, cmd) := (args.takeWhile (· != "--"), (args.dropWhile (· != "--")).drop 1)
-  if cmd.isEmpty then bad h "usage: claim run [--cores N|all] [--mem SIZE] [--est S] [--who NAME] [--poll D] [--steady D] [--no-nice] [--no-limit] [--config FILE] -- <cmd…>"
-  let (pos, fl) ← orBad h (Args.parse ["--cores", "--mem", "--est", "--who", "--poll", "--steady", "--config"]
-    ["--no-nice", "--no-limit"] opts ([], []))
-  if let p :: _ := pos then bad h s!"unexpected {p} before --"
+/-- The flags of a sized request, as `run` and `take` take them. -/
+def sizeFlags : List String := ["--cores", "--mem", "--est", "--who", "--poll", "--steady", "--config", "--on", "--ttl"]
+
+/-- A sized request as its flags give it: the settings file, the flags' settings and what they come to here, the size. -/
+structure Request where
+  f : File
+  o : Config.Options
+  s : Config.Settings
+  cores : String
+  mem_kb : Int
+  est : Option Int
+  coresFixed : Bool
+  memFixed : Bool
+  /-- `--ttl`, in seconds -/
+  ttl : Int
+
+def request (h : Host IO) (fl : Args.Flags) : ExceptT UInt32 IO Request := do
   let cores? ← match fl.get "--cores" with
     | some c => do pure (some (← orBad h (Args.cores "--cores" c)))
     | none => pure none
@@ -214,38 +234,154 @@ def runCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 := do
     match fl.get k with
     | some x => do pure (some (← orBad h (p k x)))
     | none => pure none
+  let ttl ← opt "--ttl" Config.secondsOf
+  if ttl.any (· < 1) then bad h "--ttl: at least a second"
   let o : Config.Options := {
     cores := cores?.bind id, memKib := ← opt "--mem" Args.sizeKib, pollMs := ← opt "--poll" (Args.durationMs · ·),
     steadyS := ← opt "--steady" Config.secondsOf, noNice := fl.has "--no-nice", noLimit := fl.has "--no-limit" }
   let f ← readFile h (fl.get "--config")
   let s := Config.resolve f.parsed o none
+  return { f, o, s, cores := if whole then "all" else toString s.cores, mem_kb := if whole then 0 else s.memKib, est,
+           coresFixed := fl.has "--cores", memFixed := fl.has "--mem" || whole, ttl := ttl.getD Ledger.TIMED }
+
+/-- The machines `--on` names: here when absent; `any`: here and every configured machine. -/
+def File.candidates (f : File) (on : Option String) : Except String (List (Option String)) :=
+  match on with
+  | none => .ok [none]
+  | some "any" => .ok (none :: (Config.resolve f.parsed {} none).machines.map some)
+  | some n => (f.target n).map ([·])
+
+/-- The claim loop's request for `r` on `cands`; `ttl`: every claim timed, here too. -/
+def Request.ask (r : Request) (cands : List (Option String)) (id who cmd : String) (pid : Nat) (ttl : Option Int) : Ask :=
+  { cands, usable := cands, stateOf := fun _ => "connected", id, cores := r.cores, mem_kb := r.mem_kb, est := r.est, who, cmd,
+    pid, pollMs := r.s.pollMs.toNat, coresFixed := r.coresFixed, memFixed := r.memFixed, steadyS := r.s.steadyS,
+    via := r.f.via r.o, ttl }
+
+/-- A fresh claim id: the name, this process and the time. -/
+def newId (who : String) (pid : Nat) (now : Int) : String :=
+  s!"{String.map (fun c => if c.isAlphanum || c == '.' || c == '_' || c == '-' then c else '_') who}-{pid}-{now}"
+
+/-- A claim named as `id` (here) or `id@machine`. -/
+def File.ref (f : File) (x : String) : Except String (String × Option String) :=
+  match x.splitOn "@" with
+  | [id] => if Ledger.okId id then .ok (id, none) else .error s!"not a claim id: {x}"
+  | [id, m] => if Ledger.okId id then (f.target m).map (id, ·) else .error s!"not a claim id: {x}"
+  | _ => .error s!"not a claim id: {x}"
+
+/-- Ends this process's part in claim `id` here, which it holds: when no other process holds it, it is dropped, or with
+`keep` timed for `ttl` seconds from now. -/
+def leave (h : Host IO) (id : String) (pid : Nat) (keep : Bool) (ttl : Int) : IO Unit := do
+  let r ← callReply h Via.hereOnly none ["unhold", id, toString pid]
+  if r.code != 0 || strip r.out != "0" then return
+  if keep then discard <| callReply h Via.hereOnly none ["renew", id, toString ttl]
+  else release h Via.hereOnly none id
+
+/-- `claim run [--on M|any] [--claim ID[@M]] [--keep] [--ttl D] [--cores N|all] [--mem SIZE] [--est S] [--who NAME]
+[--poll D] [--steady D] [--no-nice] [--no-limit] [--config FILE] -- cmd…`. With `--claim`, the command runs under that claim,
+which this process and the job then hold; inside a claim an ancestor holds here, it runs in that one. Either way it neither
+claims nor waits, and drops the claim at the end only when no other process holds it (`--keep`: times it for `--ttl`). -/
+def runCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 := do
+  let (opts, cmd) := (args.takeWhile (· != "--"), (args.dropWhile (· != "--")).drop 1)
+  let usage := "usage: claim run [--on M|any] [--claim ID[@M]] [--keep] [--ttl D] [--cores N|all] [--mem SIZE] [--est S] [--who NAME] [--poll D] [--steady D] [--no-nice] [--no-limit] [--config FILE] -- <cmd…>"
+  if cmd.isEmpty then bad h usage
+  let (pos, fl) ← orBad h (Args.parse (sizeFlags ++ ["--claim"]) ["--no-nice", "--no-limit", "--keep"] opts ([], []))
+  if let p :: _ := pos then bad h s!"unexpected {p} before --"
+  if fl.has "--keep" && !fl.has "--claim" then bad h "--keep: only with --claim"
+  if fl.has "--claim" && (fl.has "--on" || fl.has "--cores" || fl.has "--mem" || fl.has "--est") then
+    bad h "--claim: the claim's own size and machine; no --on, --cores, --mem or --est"
+  let r ← request h fl
+  let cands ← orDie h (r.f.candidates (fl.get "--on"))
   let notFound (w : String) : ExceptT UInt32 IO Unit := do
     unless ← h.found w do h.err s!"claim: {w}: command not found"; throw 127
   let word := cmd.headD ""
   unless word.contains '{' do notFound word
   let caps ← h.caps
   let pid := (← IO.Process.getPID).toNat
-  if let some (id, c, m) ← (nestedIn h pid : IO _) then
-    let job := Wrap.substArgv { cores := c, memKib := m, id } cmd
-    if word.contains '{' then notFound (job.headD "")
-    return ← (runJob h s caps { cores := c, memKib := m, id } job false : IO _)
-  let cores := if whole then "all" else toString s.cores
-  let mem_kb := if whole then 0 else s.memKib
+  let under (id : String) (c m : Int) (others : Bool) (keep : Bool) : ExceptT UInt32 IO UInt32 := do
+    let g : Wrap.Grant := { cores := c, memKib := m, id }
+    let job := Wrap.substArgv g cmd
+    if word.contains '{' then
+      try notFound (job.headD "") catch e => do (leave h id pid keep r.ttl : IO Unit); throw e
+    let rc ← (runJob h r.s caps g job !others : IO _)
+    (leave h id pid keep r.ttl : IO Unit)
+    return rc
+  if let some x := fl.get "--claim" then
+    let (id, mach) ← orBad h (r.f.ref x)
+    if mach.isSome then die h "--claim: a claim on another machine runs there in a later claim"
+    let j ← (callReply h Via.hereOnly none ["hold", id, toString pid] : IO _)
+    if j.code == 3 then
+      h.err s!"claim: no claim {id} here (it ended, or its time ran out)"
+      return 255
+    if j.code != 0 then die h (if j.err.isEmpty then s!"hold {id} failed" else j.err)
+    let [some c, some m, some o] := (words j.out).map parseInt | die h s!"hold {id}: {j.out.quote}"
+    return ← under id c m (o != 0) (fl.has "--keep")
+  if cands == [none] then
+    if let some (id, c, m) ← (nestedIn h pid : IO _) then return ← under id c m true false
   let who := fl.get "--who" |>.getD (((cmd.headD "job").splitOn "/").getLastD "job")
-  let id := s!"{String.map (fun c => if c.isAlphanum || c == '.' || c == '_' || c == '-' then c else '_') who}-{pid}-{← h.now}"
-  let line := " ".intercalate cmd
-  let ask : Ask := {
-    cands := [none], usable := [none], stateOf := fun _ => "connected",
-    id := id, cores := cores, mem_kb := mem_kb, est := est, who := who, cmd := line, pid := pid, pollMs := s.pollMs.toNat,
-    coresFixed := fl.has "--cores", memFixed := fl.has "--mem" || whole, steadyS := s.steadyS, via := f.via o }
+  let id := newId who pid (← h.now)
+  let ask := r.ask cands id who (" ".intercalate cmd) pid none
   let some (_, got, gotMem) ← (acquire h ask : IO _) | return 255
   let g : Wrap.Grant := { cores := got, memKib := gotMem, id }
   let job := Wrap.substArgv g cmd
   if word.contains '{' then
     try notFound (job.headD "") catch e => do (release h ask.via none id : IO Unit); throw e
-  let rc ← (runJob h s caps g job true : IO _)
+  let rc ← (runJob h r.s caps g job true : IO _)
   (release h ask.via none id : IO Unit)
   return rc
+
+/-- What `take` prints of a grant: `<machine> <id>`, or its JSON. -/
+def granted (json : Bool) (state : Option String) (mach : Option String) (id : String) (c m expires : Int) : String :=
+  if json then
+    (Json.mkObj ([("v", .int JSON_VERSION)] ++ (state.toList.map fun s => ("state", .str s)) ++
+      [("machine", .str (nameOf mach)), ("id", .str id), ("cores", .int c), ("mem_kb", .int m), ("expires", .int expires)])).compress
+  else s!"{nameOf mach} {id}"
+
+/-- `claim take [--on M|any] [--cores N|all] [--mem G] [--est S] [--ttl D] [--who W] [--id ID] [--no-wait] [--json]`: a
+claim held by no process, alive for `--ttl` (15m) from its grant. `--no-wait`: one try on each machine, leaving a ticket
+where it waits. -/
+def takeCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 := do
+  let (pos, fl) ← orBad h (Args.parse (sizeFlags ++ ["--id"]) ["--no-wait", "--json"] args ([], []))
+  if let p :: _ := pos then bad h s!"unexpected {p}"
+  let r ← request h fl
+  let cands ← orDie h (r.f.candidates (fl.get "--on"))
+  let pid := (← IO.Process.getPID).toNat
+  let who := fl.get "--who" |>.getD "take"
+  let id ← match fl.get "--id" with
+    | some i => if Ledger.okId i then pure i else bad h s!"--id: not a claim id: {i}"
+    | none => pure (newId who pid (← h.now))
+  let ask := r.ask cands id who "take" pid (some r.ttl)
+  let json := fl.has "--json"
+  let say (state : String) : IO Unit :=
+    h.out (if json then (Json.mkObj [("v", .int JSON_VERSION), ("state", .str state), ("id", .str id)]).compress
+           else s!"{state} {id}")
+  if fl.has "--no-wait" then
+    match ← (once h ask : IO _) with
+    | .granted c n g => h.out (granted json (some "granted") c id n g ((← h.now) + r.ttl)); return 0
+    | .waiting _ => say "waiting"; return 0
+    | .never => say "never"; return 255
+    | .off => say "off"; return 255
+    | .unreachable => die h "no machine answered"
+  let some (c, n, g) ← (acquire h ask : IO _) | return 255
+  h.out (granted json none c id n g ((← h.now) + r.ttl))
+  return 0
+
+/-- `claim renew ID[@M] [--ttl D]` and `claim drop ID[@M]`. -/
+def claimOp (h : Host IO) (verb : String) (args : List String) : ExceptT UInt32 IO UInt32 := do
+  let (pos, fl) ← orBad h (Args.parse ["--ttl", "--config"] [] args ([], []))
+  let [x] := pos | bad h s!"usage: claim {verb} ID[@M]{if verb == "renew" then " [--ttl D]" else ""}"
+  if verb == "drop" && fl.has "--ttl" then bad h "drop: no --ttl"
+  let ttl ← match fl.get "--ttl" with
+    | some d => do
+      let s ← orBad h (Config.secondsOf "--ttl" d)
+      if s < 1 then bad h "--ttl: at least a second"
+      pure s
+    | none => pure Ledger.TIMED
+  let f ← readFile h (fl.get "--config")
+  let (id, mach) ← orBad h (f.ref x)
+  let r ← (callReply h (f.via {}) mach (if verb == "drop" then ["drop", id] else ["renew", id, toString ttl]) : IO _)
+  if r.code == 3 then die h s!"no claim {id} on {nameOf mach}"
+  if r.code != 0 then die h r.err
+  return 0
 
 /-- `claim op [--config FILE] <machine|here> [--wire VERSION] <op> args…`: the ledger op, its output as is after this claim's
 `claim-op` line; a `--wire` other than this claim's is refused before the ledger is read. -/
@@ -279,6 +415,9 @@ def cli (h : Host IO) (args : List String) : IO UInt32 := do
     | ["-h"] | ["--help"] | ["help"] => do h.out help; pure (.ok 0)
     | "op" :: rest => (opCmd h rest).run
     | "run" :: rest => (runCmd h rest).run
+    | "take" :: rest => (takeCmd h rest).run
+    | "renew" :: rest => (claimOp h "renew" rest).run
+    | "drop" :: rest => (claimOp h "drop" rest).run
     | _ => (compute h args *> pure 0).run
   match r with | .ok c => pure c | .error c => pure c
 

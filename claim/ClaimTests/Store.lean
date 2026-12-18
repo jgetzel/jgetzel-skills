@@ -281,7 +281,8 @@ def test_store_an_exclusive_head_keeps_its_place_through_unclaimed_use_then_yiel
   eq (← try2 5601 "tiny" "1") "wait 5 16776192 2"
   has (← op w ["ls"]).out " 5600 ~50 w cmd"
 
-/-- `hold`: the claim gains a holder, which keeps it alive in place of its 15 minutes. A timed claim the job takes over
+/-- `hold`: the claim gains a holder, which keeps it alive past its 15 minutes, and the minutes keep it alive past the
+holder. A timed claim the job takes over
 late has lapsed, and `hold` fails, as for a claim whose holder died or one never made. -/
 def test_store_hold_adds_a_holder_and_fails_on_a_lapsed_claim (t : T) : IO Unit := do
   let w ← World.new t (now := 1000)
@@ -290,11 +291,11 @@ def test_store_hold_adds_a_holder_and_fails_on_a_lapsed_claim (t : T) : IO Unit 
   eq (← claimLine w "r") "c r 1 1024 1000 60 1900 - w a b  c"
   -- the job starts within the 15 minutes: its pid holds the claim, past them too
   w.now.set 1899
-  eq (← op w ["hold", "r", "4242"]).code 0
-  eq (← claimLine w "r") "c r 1 1024 1000 60 - 4242@s42 w a b  c"
+  eq (← op w ["hold", "r", "4242"]).out "1 1024 0\n"
+  eq (← claimLine w "r") "c r 1 1024 1000 60 1900 4242@s42 w a b  c"
   w.now.set 5000
   discard <| op w ["ls"]
-  eq (← claimLine w "r") "c r 1 1024 1000 60 - 4242@s42 w a b  c"
+  eq (← claimLine w "r") "c r 1 1024 1000 60 1900 4242@s42 w a b  c"
   -- the job starts after them: the claim lapsed, the job is told
   w.now.set 1000
   eq (← try_ w "s" "1") "ok 1 1024"
@@ -311,12 +312,22 @@ def test_store_hold_adds_a_holder_and_fails_on_a_lapsed_claim (t : T) : IO Unit 
   eq (← op w ["hold", "r", "x"]).code 2
   -- a pid that does not run
   eq (← op w ["hold", "r", "4343"]).code 2
-  eq (← claimLine w "r") "c r 1 1024 1000 60 - 4242@s42 w a b  c"
+  eq (← claimLine w "r") "c r 1 1024 1000 60 1900 4242@s42 w a b  c"
   -- a try held by a pid records its start time
   w.now.set 2000
   eq (strip (← op w ["try", "p", "1", "1024", "-", "4242", "60", "w", "c"]).out) "ok 1 1024"
   eq (← claimLine w "p") "c p 1 1024 2000 - - 4242@s42 w c"
   eq (← op w ["try", "q", "1", "1024", "-", "4343", "60", "w", "c"]).code 2
+  -- a holder that ends before the claim's time leaves it to its time, and is no longer listed
+  eq (strip (← op w ["try", "e", "1", "1024", "-", "t", "60", "w", "c"]).out) "ok 1 1024"
+  eq (← op w ["hold", "e", "4242"]).out "1 1024 0\n"
+  w.live.modify (·.filter (·.1 != 4242))
+  w.now.set 2899
+  discard <| op w ["ls"]
+  eq (← claimLine w "e") "c e 1 1024 2000 - 2900 - w c"
+  w.now.set 2901
+  discard <| op w ["ls"]
+  eq (← claimLine w "e") ""
 
 /-- `hold <id> t`: a timed claim's 15 minutes start again, so a long sync keeps a remote claim; a lapsed claim is not
 renewed, and a claim held by a pid is kept as it is. -/
@@ -331,12 +342,12 @@ def test_store_hold_t_renews_a_timed_claim_and_fails_on_a_lapsed_one (t : T) : I
   w.now.set 2000
   discard <| op w ["ls"]
   eq (← claimLine w "r") "c r 1 1024 1000 60 2700 - w a b  c"
-  -- the job's pid then holds it, and a late renewal leaves the pid
+  -- the job's pid then holds it too, and a late renewal leaves it as it is, its time and its pid
   w.now.set 2600
   eq (← op w ["hold", "r", "4242"]).code 0
   w.now.set 2650
   eq (← op w ["hold", "r", "t"]).code 0
-  eq (← claimLine w "r") "c r 1 1024 1000 60 - 4242@s42 w a b  c"
+  eq (← claimLine w "r") "c r 1 1024 1000 60 2700 4242@s42 w a b  c"
   -- a lapsed claim is not renewed
   w.now.set 1000
   eq (← try_ w "s" "1") "ok 1 1024"

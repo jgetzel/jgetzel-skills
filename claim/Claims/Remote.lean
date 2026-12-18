@@ -67,7 +67,8 @@ def call {m : Type → Type} [Monad m] (h : Host m) (via : Via) (mach : Option S
   return none
 
 /-- Removes a claim and ticket (their absence is no error). -/
-def release {m : Type → Type} [Monad m] (h : Host m) (via : Via) (mach : Option String) (id : String) : m Unit :=
-  discard <| call h via mach ["drop", id]
+def release {m : Type → Type} [Monad m] (h : Host m) (via : Via) (mach : Option String) (id : String) : m Unit := do
+  let r ← callReply h via mach ["drop", id]
+  if r.code != 0 && r.code != 3 && !r.err.isEmpty then h.err s!"claim: {r.err}"
 
 end Claims
