@@ -166,12 +166,12 @@ def desk : Machine :=
 open Claims.Admit in
 #guard held desk ⟨"old", 989140, some 8, 31457280, none⟩ && (freeC desk, freeM desk) == (12, 24117248)
 open Claims.Admit in
-#guard (decide desk ⟨"young", some 3, 12582912, none⟩).line == "ok 3 12582912"
+#guard (decide desk { id := "young", cores := some 3, mem := 12582912, est := none }).line == "ok 3 12582912"
 -- once 26 GiB are available it would fit with every claim ended: an ordinary head again, whose start the claim without an
 -- estimate leaves unknown, so nothing passes it
 open Claims.Admit in
 #guard !held { desk with avail := 27262976 } ⟨"old", 989140, some 8, 31457280, none⟩ &&
-  (decide { desk with avail := 27262976 } ⟨"young", some 3, 12582912, some 60⟩).line == "wait 12 27262976 1"
+  (decide { desk with avail := 27262976 } { id := "young", cores := some 3, mem := 12582912, est := some 60 }).line == "wait 12 27262976 1"
 -- the rendering says why: unclaimed use, not the reservation
 #guard ((parseLs "24 15.00 67108864 24117248 24 67108864 0 0 0\nc k1 4 2097152 t9999999 999400 ~1200 a x\nc k2 4 2097152 t9999999 999940 b y\nq old 989140 8 31457280 old\n").map
   (render "desktop" · 1000000 |>.getLast!)) == some "  waiting: old 8 cores 30.0G 3h, held by unclaimed memory use"

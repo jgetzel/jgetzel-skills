@@ -273,8 +273,7 @@ structure Request where
   f : File
   o : Config.Options
   s : Config.Settings
-  cores : String
-  mem_kb : Int
+  size : Admit.Size
   est : Option Int
   coresFixed : Bool
   memFixed : Bool
@@ -301,7 +300,7 @@ def request (h : Host IO) (fl : Args.Flags) : ExceptT UInt32 IO Request := do
     steadyS := ← opt "--steady" Config.secondsOf, noNice := fl.has "--no-nice", noLimit := fl.has "--no-limit" }
   let f ← readFile h (fl.get "--config")
   let s := Config.resolve f.parsed o none
-  return { f, o, s, cores := if whole then "all" else toString s.cores, mem_kb := if whole then 0 else s.memKib, est,
+  return { f, o, s, size := if whole then .whole else ⟨some s.cores, s.memKib⟩, est,
            coresFixed := fl.has "--cores", memFixed := fl.has "--mem" || whole, ttl := ttl.getD Ledger.TIMED }
 
 /-- The machines `--on` names: here when absent; `any`: here and every configured machine. -/
@@ -313,7 +312,7 @@ def File.candidates (f : File) (on : Option String) : Except String (List (Optio
 
 /-- The claim loop's request for `r` on `cands`; `ttl`: every claim timed, here too. -/
 def Request.ask (r : Request) (cands : List (Option String)) (id who cmd : String) (pid : Nat) (ttl : Option Int) : Ask :=
-  { cands, id, cores := r.cores, mem_kb := r.mem_kb, est := r.est, who, cmd,
+  { cands, id, size := r.size, est := r.est, who, cmd,
     pid, pollMs := r.s.pollMs.toNat, coresFixed := r.coresFixed, memFixed := r.memFixed, steadyS := r.s.steadyS,
     via := r.f.via r.o, ttl }
 

@@ -37,7 +37,7 @@ yield's time left once it runs), or memory. -/
 def Ls.waitsOn (l : Ls) (now : Int) (q : Ticket) : String :=
   let m := l.model now
   let t := q.model
-  let r : Admit.Req := ⟨q.id, q.cores, q.mem_kb, none⟩
+  let r : Admit.Req := { id := q.id, cores := q.cores, mem := q.mem_kb, est := none }
   let noEst := l.claims.filter (·.est.isNone)
   let yieldIn := match q.since with
     | some s => s!", yields in {spanHM (s + Admit.YIELD - now)}"
@@ -68,7 +68,7 @@ no such ticket. -/
 def Ls.waitLine (l : Ls) (now : Int) (id : String) : Option String := do
   let q ← l.queue.find? (·.id == id)
   let m := l.model now
-  let r : Admit.Req := ⟨q.id, q.cores, q.mem_kb, none⟩
+  let r : Admit.Req := { id := q.id, cores := q.cores, mem := q.mem_kb, est := none }
   let held := l.whyHeld now q
   if !held.isEmpty then return s!"{q.what} {", ".intercalate held}; younger jobs go first"
   match Admit.head m r with
