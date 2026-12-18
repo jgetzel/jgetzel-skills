@@ -104,9 +104,6 @@ def render (name : String) (l : Ls) (now : Int) : List String :=
     s!"  waiting: {q.who} {q.what} {span (now - q.first)}" ++
       (match l.whyHeld now q with | [] => "" | w => ", " ++ ", ".intercalate w)
 
-/-- The version of claim's JSON output, its `v`. -/
-def JSON_VERSION : Int := 1
-
 /-- A machine's `ls` as JSON, keys in alphabetical order; `now` is for `held`. -/
 def Ls.json (l : Ls) (now : Int) : Json :=
   let m := l.model now

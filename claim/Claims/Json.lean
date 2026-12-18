@@ -1,4 +1,5 @@
 import Std.Data.HashSet
+import Claims.Version
 
 /-! JSON for claim: values, an RFC 8259 parser and a compact emitter, with no dependency on Lean's own JSON. -/
 
@@ -103,6 +104,9 @@ def float (f : Float) : Json := match Num.ofFloat? f with | some n => .num n | n
 
 /-- An object from its members, in order. -/
 def mkObj (kvs : List (String × Json)) : Json := .obj kvs.toArray
+
+/-- A document of claim's JSON output: its version `v`, then `kvs`. -/
+def doc (kvs : List (String × Json)) : Json := mkObj (("v", .int JSON_VERSION) :: kvs)
 
 /-- An integer or null. -/
 def intOrNull (i : Option Int) : Json := match i with | some i => .int i | none => .null
