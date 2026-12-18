@@ -31,11 +31,12 @@ def help : String := "claim: sized claims on a machine's cores and memory (ledge
                                                    it start before older waiters that cannot start sooner. --cores all: the
                                                    whole machine, alone (no --mem). --poll D: how often it asks (5s)
   claim op <machine|here> <try|drop|hold|ls|cap|reserve|off|on> <args…>
-                                                   a ledger op, its output as is after a first line `claim-op 1` (exit 1:
+                                                   a ledger op, its output as is after a first line `claim-op 2` (exit 1:
                                                    failed or no answer, 2: bad args, 3: no such claim)
 
 Every command takes --config FILE. A machine is `here` or one the settings name (`machines`, [machine.NAME] tables); an op
-on one runs `<transport> <remote> op here …`, by default `ssh -o BatchMode=yes -o ConnectTimeout=5 NAME claim op here …`."
+on one runs `<transport> <remote> op here --wire 2 …`, by default
+`ssh -o BatchMode=yes -o ConnectTimeout=5 NAME claim op here --wire 2 …`."
 
 /-- Dies with `claim: e`, exit 1. -/
 def die (h : Host IO) (e : String) : ExceptT UInt32 IO α := do h.err s!"claim: {e}"; throw 1
@@ -193,7 +194,7 @@ def runCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 := do
   let id := s!"{String.map (fun c => if c.isAlphanum || c == '.' || c == '_' || c == '-' then c else '_') who}-{pid}-{← h.now}"
   let line := " ".intercalate cmd
   let ask : Ask := {
-    prog := "claim", capCmd := "claim", cands := [none], usable := [none], stateOf := fun _ => "connected",
+    cands := [none], usable := [none], stateOf := fun _ => "connected",
     id := id, cores := cores, mem_kb := mem_kb, est := est, who := who, cmd := line, pid := pid, pollMs := s.pollMs.toNat,
     coresFixed := fl.has "--cores", memFixed := fl.has "--mem" || whole, steadyS := s.steadyS, via := f.via o }
   let notFound (w : String) : ExceptT UInt32 IO Unit := do
@@ -217,15 +218,23 @@ def runCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 := do
   (release h ask.via none id : IO Unit)
   return rc
 
-/-- `claim op [--config FILE] <machine|here> <op> args…`: the ledger op, its output as is after this claim's `claim-op`
-line. -/
+/-- `claim op [--config FILE] <machine|here> [--wire VERSION] <op> args…`: the ledger op, its output as is after this claim's
+`claim-op` line; a `--wire` other than this claim's is refused before the ledger is read. -/
 def opCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 := do
   let (flag, rest) := match args with
     | "--config" :: p :: rest => (some p, rest)
     | rest => (none, rest)
   let (mach, op) ← match rest with
     | m :: op@(_ :: _) => pure (m, op)
-    | _ => die h "usage: claim op [--config FILE] <machine|here> <op> <args…>"
+    | _ => die h "usage: claim op [--config FILE] <machine|here> [--wire VERSION] <op> <args…>"
+  let op ← match op with
+    | "--wire" :: v :: op =>
+      if v != toString PROTOCOL then
+        h.out opHeader
+        h.err s!"claim: the caller speaks wire {v}, this claim speaks wire {PROTOCOL}"
+        throw 2
+      pure op
+    | op => pure op
   let (c, via) ← if mach == "here" then pure (none, Via.hereOnly) else do
     let f ← readFile h flag
     pure (← orDie h (f.target mach), f.via {})
