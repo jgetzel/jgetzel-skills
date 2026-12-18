@@ -210,6 +210,35 @@ def test_take_term_to_run_claim_drops_it (t : T) : IO Unit := do
   finally
     discard <| t.exec ["kill", "-9", toString job]
 
+/-- A TERM that reaches `claim run` after its job has ended, while it is leaving the claim (another process holds the ledger's
+lock), does not end it: it leaves the claim and exits with the job's code. -/
+def test_job_term_after_the_job_ended_does_not_end_claim_run (t : T) : IO Unit := do
+  let w ← World.new t (now := ← realNow)
+  let k := s!"k-{← IO.Process.getPID}-{← realNow}"
+  discard <| claim w ["take", "--id", k]
+  let p ← t.start [← bin, "run", "--claim", k, "--", "sh", "-c",
+    "echo $$ $PPID > pids; while [ ! -e go ]; do sleep 0.05; done; exit 7"]
+  let (job, cr) ← pids t
+  try
+    eq cr p.pid.toNat
+    until_ do return subIn (← row t k) s!"p{job}@"
+    let lock ← IO.Process.spawn { cmd := (← IO.appPath).toString, args := #["--hold-lock", w.dir ++ "/lock"], stdin := .null,
+                                  stdout := .piped, stderr := .null }
+    try
+      eq (strip (← lock.stdout.getLine)) "held"
+      put (t.d ++ "/go") ""
+      until_ do return !(← alive job)
+      IO.sleep 300
+      discard <| t.exec ["kill", "-TERM", toString cr]
+      IO.sleep 300
+    finally
+      lock.kill
+      discard <| lock.wait
+    eq (← p.wait) 7
+    eq (← row t k) ""
+  finally
+    discard <| t.exec ["kill", "-9", toString job]
+
 /-- A claim `id` on the far machine `host` of `farConfig`, timed for 15 minutes from now, written to its ledger as it is. -/
 def seedFar (t : T) (host id : String) : IO Unit := do
   let n ← realNow
@@ -406,6 +435,7 @@ def tests : List Case := [
   ("test_take_renew_and_drop", test_take_renew_and_drop),
   ("test_take_no_wait_states", test_take_no_wait_states),
   ("test_take_term_to_run_claim_drops_it", test_take_term_to_run_claim_drops_it),
+  ("test_job_term_after_the_job_ended_does_not_end_claim_run", test_job_term_after_the_job_ended_does_not_end_claim_run),
   ("test_job_kill9_of_claim_run_keeps_the_claim_while_the_job_lives", test_job_kill9_of_claim_run_keeps_the_claim_while_the_job_lives),
   ("test_job_term_to_claim_run_reaches_the_job", test_job_term_to_claim_run_reaches_the_job),
   ("test_job_a_nested_run_neither_waits_nor_claims", test_job_a_nested_run_neither_waits_nor_claims),
