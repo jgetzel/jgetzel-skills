@@ -1,8 +1,8 @@
-import Claims.Ledger
+import Claims.Types
 import Claims.View
 import Claims.Acquire
 
-/-! The script's answers and the `ls` rendering, as pure functions. -/
+/-! The answers of `claim op` and the `ls` rendering, as pure functions. -/
 
 open Claims
 
@@ -13,6 +13,7 @@ open Claims
 #guard parseTry "off" == .off
 #guard parseTry "" == .gone
 #guard parseTry "wait 2" == .gone
+#guard parseTry "error reading the machine failed" == .error "reading the machine failed"
 
 def lsSample : String := "24 9.30 25165824 15000000 24 25165824 0 4 8388608
 c a1 6 8388608 p31 700 ~600 sr-3 nix build .#x
@@ -28,7 +29,8 @@ q t2 890 all 0 bench
 -- a ticket with `all` is exclusive
 #guard ((parseLs lsSample).map (·.queue.map (·.cores))) == some [some 22, none]
 #guard (parseLs "1 2").isNone
--- only a binary's own script's header: 7 fields are no longer one
+#guard ((parseLs lsSample).map (·.text)) == some lsSample
+-- only this version's machine line: 7 fields are no longer one
 #guard (parseLs "8 0.00 100 100 8 100 0\n").isNone
 #guard ((parseLs lsSample).map (render "here" · 1000)) == some [
   "here: 8 of 20 cores claimed (cap 24 of 24, 4 reserved, 9.3 busy), 10.0 of 16.0G claimed (8.0G reserved, 14.3G available)",
@@ -155,9 +157,6 @@ open Claims.Admit in
 
 -- the desktop (2026-11-15): 12 free cores, 23 GiB available. The oldest ticket asks 8 cores and 30 GiB, more than it could
 -- have with every claim ended (23 + 4 GiB), so it is held, and the 3-core 12 GiB request behind it runs
--- a queued note is shown after the tickets, and moves nothing
-#guard ((parseLs "8 0.00 16777216 16777216 8 16777216 0 0 0\nq w 989140 2 1024 w\nn t9999999 1200 999280 hpl-1414 timing-queue timing run\n").map
-  (render "desktop" · 1000000 |>.drop 1)) == some ["  waiting: w 2 cores 0.0G 3h", "  queued: hpl-1414 timing run (owner timing-queue) ~20m, since 12m"]
 
 open Claims.Admit in
 def desk : Machine :=

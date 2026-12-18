@@ -1,0 +1,76 @@
+import Claims.System
+import ClaimTests.Harness
+
+/-! A world for in-process tests: the real ledger store in the test's dir, a clock, readings and a process table the test
+sets, and stdout and stderr kept as text. Commands and jobs run for real in the test's dir, with its `bin` first on PATH
+and its `.state` as XDG_STATE_HOME; a job's output joins the world's. -/
+
+namespace Claims.Tests
+
+/-- An idle 8-core, 16G machine. -/
+def IDLE : Sample := { ncpu := 8, busy := 0, total_kb := 16777216, avail_kb := 16777216 }
+
+structure World where
+  /-- the ledger's directory -/
+  dir : String
+  /-- the test's dir -/
+  home : String
+  now : IO.Ref Int
+  sample : IO.Ref Sample
+  /-- how many readings fail before the next one succeeds -/
+  fails : IO.Ref Nat
+  /-- the running processes: pid and start time -/
+  live : IO.Ref (List (Nat × String))
+  out : IO.Ref String
+  err : IO.Ref String
+
+/-- A world in `t`'s dir (its ledger under `.state/<name>`) at `now`, on `IDLE`, where this process runs with its real
+start time, so a `claim` the test runs finds this process's claims alive too. -/
+def World.new (t : T) (name := "claim") (now : Int := 1000000) : IO World := do
+  let pid := (← IO.Process.getPID).toNat
+  let start := ((← (if System.Platform.isOSX then System.procsDarwin else System.procsLinux) [pid]).bind (·.lookup pid)).getD "self"
+  return { dir := s!"{t.d}/.state/{name}", home := t.d, now := ← IO.mkRef now, sample := ← IO.mkRef IDLE,
+           fails := ← IO.mkRef 0, live := ← IO.mkRef [(pid, start)], out := ← IO.mkRef "", err := ← IO.mkRef "" }
+
+/-- The same world with its own stdout and stderr. -/
+def World.fresh (w : World) : IO World := return { w with out := ← IO.mkRef "", err := ← IO.mkRef "" }
+
+def World.env (w : World) : IO (List (String × Option String)) := do
+  return [("PATH", some (w.home ++ "/bin:" ++ (← IO.getEnv "PATH").getD "")), ("XDG_STATE_HOME", some (w.home ++ "/.state"))]
+
+def World.host (w : World) : Host IO where
+  run argv := do
+    let some cmd := argv.head? | return none
+    try
+      let child ← IO.Process.spawn { cmd, args := argv.tail.toArray, env := (← w.env).toArray, cwd := some w.home,
+                                     stdin := .null, stdout := .piped, stderr := .null }
+      let out ← child.stdout.readToEnd
+      return some ((← child.wait).toNat, out)
+    catch _ => return none
+  sleep ms := IO.sleep ms.toUInt32
+  err s := w.err.modify (· ++ s ++ "\n")
+  out s := w.out.modify (· ++ s ++ "\n")
+  now := w.now.get
+  sample := do
+    let n ← w.fails.get
+    if n > 0 then
+      w.fails.set (n - 1)
+      return .error "the fake reading failed"
+    return .ok (← w.sample.get)
+  procs pids := do return some ((← w.live.get).filter fun (p, _) => pids.contains p)
+  store := System.fileStore w.dir
+  spawn argv env := do
+    let some cmd := argv.head? | return 127
+    try
+      let child ← IO.Process.spawn { cmd, args := argv.tail.toArray, env := (env ++ (← w.env)).toArray, cwd := some w.home,
+                                     stdin := .null, stdout := .piped, stderr := .piped }
+      let errT ← IO.asTask child.stderr.readToEnd .dedicated
+      let o ← child.stdout.readToEnd
+      w.out.modify (· ++ o)
+      w.err.modify (· ++ (← IO.ofExcept (← IO.wait errT)))
+      child.wait
+    catch e =>
+      w.err.modify (· ++ s!"claim: {e}\n")
+      return 127
+
+end Claims.Tests

@@ -1,5 +1,5 @@
-# claim (claim/): on Linux, check.sh builds claim and claim-tests, refuses partial def and panicking access, and runs
-# claim-tests; on macOS, claim and claim-tests build (the tests read /proc and ps as on Linux).
+# claim (claim/): check.sh builds claim and claim-tests, refuses partial def and panicking access, and runs claim-tests,
+# on Linux and macOS.
 name: claim
 on:
   push:
@@ -39,8 +39,4 @@ jobs:
           key: claim-lake-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('claim/lean-toolchain') }}-${{ hashFiles('claim/**/*.lean') }}
           restore-keys: claim-lake-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('claim/lean-toolchain') }}-
       - name: check.sh
-        if: runner.os == 'Linux'
         run: claim/check.sh
-      - name: build
-        if: runner.os == 'macOS'
-        run: cd claim && lake build claim claim-tests

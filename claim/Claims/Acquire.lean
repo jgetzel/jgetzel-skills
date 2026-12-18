@@ -1,4 +1,4 @@
-import Claims.Ledger
+import Claims.Store
 import Claims.View
 
 /-! The claim loop of `claim run`: try each usable machine, wait for room, give up when nothing can ever
@@ -23,6 +23,9 @@ def short (fixed : Bool) (room held steady : Int) : Short :=
   if held < steady then .wait (steady - held)
   else if fixed || room * 9 / 10 < MIN_LOWER then .refuse
   else .lower (room * 9 / 10)
+
+/-- How long (s) a waiting request's ticket keeps its place without another try: three polls, at least a minute. -/
+def ticketWait (pollMs : Nat) : Int := max 60 (3 * ((pollMs + 999) / 1000 : Nat))
 
 /-- What the loop needs of its caller. `cands` are the machines asked for (none: here), `usable` those of them that are
 connected; `stateOf` says why one is not. `prog` prefixes the messages and `capCmd` is the command whose `cap` and `on` change a machine's limits. -/
@@ -115,7 +118,7 @@ inductive Verdict
 that was missing: a defaulted size over a cap is lowered to it, else nothing can run the job. -/
 def Loop.judge (s : Loop) (seen : List (Option String × Try)) (gone : Bool) : Verdict :=
   let a := s.a
-  let anyWait := seen.any fun (_, x) => match x with | .wait .. => true | _ => false
+  let anyWait := seen.any fun (_, x) => match x with | .wait .. | .error _ => true | _ => false
   let s' := { s with first := false }
   if !anyWait && (s.first || !gone) then
     let capped := seen.findSome? fun (c, x) => match x, s.cores.toInt? with
@@ -158,6 +161,7 @@ def Loop.report (s : Loop) (now : Int) (seen : List (Option String × Try)) (rea
   let rows := seen.zip reads
   let parts := rows.map fun ((c, x), l) => match x, l with
     | .wait fc fm ah, some l => s!"{nameOf c}: " ++ ((l.bind (·.waitLine now a.id)).getD s!"{fc} cores, {gi fm}G free, {ah} ahead")
+    | .error e, _ => s!"{nameOf c}: {e}; asking again"
     | _, _ => s!"{nameOf c}: no room"
   let rooms : List (Option Int) := rows.filterMap fun ((_, x), l) => match x, l with
     | .wait .., some l => some (if s.cores == "all" then none else l.bind fun l => if l.memShort s.mem then some (l.memRoom now) else none)
@@ -182,7 +186,7 @@ def Loop.report (s : Loop) (now : Int) (seen : List (Option String × Try)) (rea
     | .refuse =>
       .refuse (s!"{a.prog}: nothing can run this job: it needs {gi s.mem}G, and {why}, for {spanHM (now - since)}" ++
         (if a.memFixed then ". Lower --mem." else s!", under the {gi MIN_LOWER}G it could be lowered to."))
-/-- Claims on one of `a.usable` and waits for room: the machine, the cores and the memory granted, or none (after saying why)
+/-- Claims on one of `a.usable` and waits for room (a machine whose reading failed is asked again, as one that waits): the machine, the cores and the memory granted, or none (after saying why)
 when nothing can ever run it. The claims on the machines not chosen are released. A request no machine can ever fit does
 not wait: a defaulted size over the cap is lowered to it, and a sized request short of memory by unclaimed use on every
 machine it waits on for `steadyS` is lowered or refused (`short`), each with a stderr line; the wait line says which.
@@ -217,8 +221,9 @@ def acquire {m : Type → Type} [Monad m] (h : Host m) (a : Ask)
     let mut seen : List (Option String × Try) := []
     for c in s.order do
       if won.isSome then break
-      let holder := if c.isNone then s!"p{s.a.pid}" else "t"
-      let r := parseTry ((← call h c ["try", s.a.id, s.cores, toString s.mem, (s.a.est.elim "-" toString), holder, s.a.who, s.a.cmd]).getD "")
+      let holder := if c.isNone then toString s.a.pid else "t"
+      let r := parseTry ((← call h c ["try", s.a.id, s.cores, toString s.mem, (s.a.est.elim "-" toString), holder,
+        toString (ticketWait s.a.pollMs), s.a.who, s.a.cmd]).getD "")
       match r with
       | .ok n g => won := some (c, n, g)
       | .gone => gone := true

@@ -1,7 +1,6 @@
-import Claims.Ledger
+import Claims.Text
 
-/-! claim-tests' own small harness: a scratch dir per test, `sh` and `claim` run against it, compare. The ledger reads a
-fixed idle 8-core, 16G machine (SWARM_COMPUTE_STAT/_MEM). -/
+/-! claim-tests' own small harness: a scratch dir per test, commands run in it, compare. -/
 
 namespace Claims.Tests
 
@@ -39,7 +38,7 @@ def readF (parts : List String) : IO String := IO.FS.readFile ("/".intercalate p
 
 namespace T
 
-/-- Runs `argv` in the test's dir (or `cwd`) with the fixed machine readings and `env` on top. -/
+/-- Runs `argv` in the test's dir (or `cwd`), its `bin` first on PATH, its `.state` as XDG_STATE_HOME and `env` on top. -/
 def exec (t : T) (argv : List String) (env : List (String × Option String) := []) (cwd : Option String := none)
     (input : Option String := none) : IO R := do
   -- an input is a file the command reads on stdin
@@ -48,17 +47,12 @@ def exec (t : T) (argv : List String) (env : List (String × Option String) := [
     | none => pure argv
   let some cmd := argv.head? | fail "no command"
   let path := (← IO.getEnv "PATH").getD ""
-  let env := [("PATH", some (t.d ++ "/bin:" ++ path)), ("SWARM_COMPUTE_STAT", some (t.d ++ "/stat")), ("SWARM_COMPUTE_MEM", some (t.d ++ "/meminfo")),
-    ("SWARM_COMPUTE_POLL_MS", some "200"), ("XDG_STATE_HOME", some (t.d ++ "/.state"))] ++ env
+  let env := [("PATH", some (t.d ++ "/bin:" ++ path)), ("XDG_STATE_HOME", some (t.d ++ "/.state"))] ++ env
   let child ← IO.Process.spawn { cmd := cmd, args := argv.tail.toArray, env := env.toArray, cwd := (cwd.map System.FilePath.mk), stdin := .null, stdout := .piped, stderr := .piped }
   let errT ← IO.asTask child.stderr.readToEnd
   let out ← child.stdout.readToEnd
   let err ← IO.ofExcept (← IO.wait errT)
   return { stdout := out, stderr := err, code := (← child.wait).toNat }
-
-/-- The script's op against the ledger under `st` (XDG_STATE_HOME). -/
-def scr (t : T) (st : String) (args : List String) (env : List (String × Option String) := []) : IO R :=
-  t.exec (["sh", "-c", SCRIPT, "sh"] ++ args) ([("XDG_STATE_HOME", some st)] ++ env)
 
 /-- A fresh test dir. -/
 def new : IO T := do
@@ -70,8 +64,6 @@ def new : IO T := do
   mkdir (d ++ "/bin")
   put (d ++ "/bin/hc") "#!/bin/sh\necho '{}'\n"
   discard <| IO.Process.output { cmd := "chmod", args := #["+x", d ++ "/bin/hc"] }
-  put (d ++ "/stat") ("cpu  0 0 0 800 0 0 0 0 0 0\n" ++ "".intercalate ((List.range 8).map fun i => s!"cpu{i} 0 0 0 100 0 0 0 0 0 0\n"))
-  put (d ++ "/meminfo") "MemTotal:       16777216 kB\nMemAvailable:   16777216 kB\n"
   return { d }
 
 /-- Removes the dir when the test passed. -/

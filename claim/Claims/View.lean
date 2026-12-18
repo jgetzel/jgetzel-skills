@@ -93,15 +93,13 @@ def render (name : String) (l : Ls) (now : Int) : List String :=
   let m := l.model now
   let resC := if l.res_cores > 0 then s!"{l.res_cores} reserved, " else ""
   let resM := if l.res_mem_kb > 0 then s!"{gi l.res_mem_kb}G reserved, " else ""
-  if l.off && l.claims.isEmpty && l.queue.isEmpty && l.notes.isEmpty then [s!"{name}: off"] else
+  if l.off && l.claims.isEmpty && l.queue.isEmpty then [s!"{name}: off"] else
   [s!"{name}: {if l.off then "off, " else ""}{cc} of {Admit.limC m} cores claimed (cap {l.cap_cores} of {l.ncpu}, {resC}{fixed l.busy 1} busy), " ++
     s!"{gi cm} of {gi (Admit.limM m)}G claimed ({resM}{gi l.avail_kb}G available)"] ++
   l.claims.map (fun c => s!"  {c.who}   {c.cores} cores  {gi c.mem_kb}G  {span (now - c.start)}{c.est.elim "" fun e => s!" of ~{span e}"}  {c.cmd}") ++
-  (l.queue.map fun q =>
+  l.queue.map fun q =>
     s!"  waiting: {q.who} {q.what} {span (now - q.first)}" ++
-      (match l.whyHeld now q with | [] => "" | w => ", " ++ ", ".intercalate w)) ++
-  l.notes.map fun n =>
-    s!"  queued: {n.who} {n.cmd} (owner {n.owner}){n.est.elim "" fun e => s!" ~{span e}"}, since {span (now - n.since)}"
+      (match l.whyHeld now q with | [] => "" | w => ", " ++ ", ".intercalate w)
 
 /-- An integer as JSON. -/
 def jint (i : Int) : Json := .num (Lean.JsonNumber.fromInt i)
@@ -121,8 +119,6 @@ def Ls.json (l : Ls) (now : Int) : Json :=
       ("holder", .str c.holder), ("start", jint c.start), ("est_s", c.est.elim .null jint), ("who", .str c.who), ("cmd", .str c.cmd)])),
     ("queue", .arr (l.queue.toArray.map fun q => Json.mkObj [("id", .str q.id), ("first", jint q.first), ("cores", jint (q.cores.getD l.ncpu)),
       ("mem_kb", jint q.mem_kb), ("who", .str q.who), ("exclusive", .bool q.cores.isNone),
-      ("held", .bool !(l.whyHeld now q).isEmpty), ("since", q.since.elim .null jint)])),
-    ("queued", .arr (l.notes.toArray.map fun n => Json.mkObj [("since", jint n.since), ("est_s", n.est.elim .null jint),
-      ("who", .str n.who), ("owner", .str n.owner), ("cmd", .str n.cmd)]))]
+      ("held", .bool !(l.whyHeld now q).isEmpty), ("since", q.since.elim .null jint)]))]
 
 end Claims

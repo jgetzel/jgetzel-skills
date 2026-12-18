@@ -1,8 +1,8 @@
 import Claims.Text
 import Claims.Admit
 
-/-! What a machine's `ls` says, as data (`Ls` and its rows), read from the script's text, and the questions the claim loop
-asks of it. -/
+/-! What a machine's `ls` and `try` say, as data (`Ls` and its rows, `Try`) and as the text `claim op` prints, and the
+questions the claim loop asks of an `ls`. -/
 
 namespace Claims
 
@@ -16,15 +16,6 @@ structure Claim where
   /-- the estimate (s) the request carried, none for a claim without one -/
   est : Option Int := none
   who : String
-  cmd : String
-  deriving BEq, Repr
-
-/-- A queued note row of `ls`: display only, it holds no cores and no place in line. `est` is seconds. -/
-structure Note where
-  since : Int
-  est : Option Int
-  who : String
-  owner : String
   cmd : String
   deriving BEq, Repr
 
@@ -53,9 +44,8 @@ structure Ls where
   res_mem_kb : Int := 0
   claims : List Claim := []
   queue : List Ticket := []
-  notes : List Note := []
 
-/-- The script's `ls` output. -/
+/-- The text of `claim op <machine> ls`. -/
 def parseLs (s : String) : Option Ls := do
   let ls := splitlines s
   let [a, b, c, d, e, f, g, h, i] := words (← ls.head?) | none
@@ -78,11 +68,43 @@ def parseLs (s : String) : Option Ls := do
         | [] => pure (none, [])
       let [w] := rest | none
       r := { r with queue := r.queue ++ [{ id := i, first := ← parseInt x, cores, mem_kb := ← parseInt z, since, who := w }] }
-    | "n" :: _ :: e :: s :: w :: o :: cmd =>
-      let est ← if e == "-" then pure none else (parseInt e).map some
-      r := { r with notes := r.notes ++ [{ since := ← parseInt s, est, who := w, owner := o, cmd := " ".intercalate cmd }] }
     | _ => pure ()
   return r
+
+/-- The text `parseLs` reads: the machine's line, then a `c` line per claim and a `q` line per ticket. -/
+def Ls.text (l : Ls) : String :=
+  s!"{l.ncpu} {fixed l.busy 2} {l.total_kb} {l.avail_kb} {l.cap_cores} {l.cap_mem_kb} {if l.off then 1 else 0} {l.res_cores} {l.res_mem_kb}\n" ++
+  String.join (l.claims.map fun c => s!"c {c.id} {c.cores} {c.mem_kb} {c.holder} {c.start} {c.est.elim "" (s!"~{·} ")}{c.who} {c.cmd}\n") ++
+  String.join (l.queue.map fun q => s!"q {q.id} {q.first} {q.cores.elim "all" toString} {q.mem_kb} {q.since.elim "" (s!"@{·} ")}{q.who}\n")
+
+/-- What `try` answered. -/
+inductive Try
+  /-- granted: the cores and memory the claim holds (an exclusive claim's are the machine's) -/
+  | ok (cores mem_kb : Int)
+  | wait (cores mem_kb : Int) (ahead : Int)
+  | never (cap_cores cap_mem_kb : Int)
+  | off
+  /-- the machine could not decide now (its reading failed); asking again may -/
+  | error (why : String)
+  /-- the machine did not answer, or not in words -/
+  | gone
+  deriving BEq, Repr
+
+/-- The text of `claim op <machine> try`. -/
+def parseTry (s : String) : Try :=
+  match words s with
+  | ["ok", c, g] => match parseInt c, parseInt g with
+    | some c, some g => .ok c g
+    | _, _ => .gone
+  | ["wait", a, b, c] => match parseInt a, parseInt b, parseInt c with
+    | some a, some b, some c => .wait a b c
+    | _, _, _ => .gone
+  | ["never", a, b] => match parseInt a, parseInt b with
+    | some a, some b => .never a b
+    | _, _ => .gone
+  | ["off"] => .off
+  | "error" :: why => .error (" ".intercalate why)
+  | _ => .gone
 
 /-- The model's machine for an `ls` (tickets named by their place) at `now`. -/
 def Ls.model (l : Ls) (now : Int) : Admit.Machine where

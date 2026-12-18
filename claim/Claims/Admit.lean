@@ -1,6 +1,6 @@
-/-! The admission model: what `try` decides, as pure definitions over the machine and ledger
-as the script reads them under its lock. `ADMIT_AWK` (Claims/Ledger.lean) is this function in awk; Ledger's `limit_*` and
-`held` are these definitions'. The names and shapes are the contract of the differential test (ClaimTests/Spec.lean). -/
+/-! The admission rule: what `try` decides, as pure definitions over the machine and ledger as the store reads them under
+its lock. `Ledger.admit` answers with `decide` and leaves the ledger `after` describes; ClaimTests/Spec.lean checks the
+store against these definitions on generated cases. -/
 
 namespace Claims.Admit
 
@@ -24,7 +24,7 @@ structure Ticket where
 structure Machine where
   ncpu : Int
   total : Int
-  busy : Int                         -- hundredths of a core (the script's %.2f)
+  busy : Int                         -- hundredths of a core
   avail : Int                        -- KiB
   cap : Option Int × Option Int      -- the cap file; none: `-`, or no file
   res : Int × Int                    -- the reserve file; (0, 0): none
@@ -137,11 +137,6 @@ def decide (m : Machine) (r : Req) : Answer :=
 /-- The line `try` prints. -/
 def Answer.line : Answer → String
   | .ok c g => s!"ok {c} {g}" | .wait a b n => s!"wait {a} {b} {n}" | .never a b => s!"never {a} {b}" | .off => "off"
-
-/-- The line `ADMIT_AWK` prints: `try`'s, and after a wait the `since` it writes (`-`: none). -/
-def awkLine (m : Machine) (r : Req) : String := match decide m r with
-  | .wait .. => (decide m r).line ++ " " ++ ((sinceOf m r).elim "-" toString)
-  | d => d.line
 
 def grant (m : Machine) (r : Req) : Machine :=
   { m with claims := m.claims ++ [⟨(take m r).1, (take m r).2, m.now, r.est⟩],
