@@ -220,11 +220,14 @@ structure Reply where
   deriving BEq, Repr
 
 /-- The ledger's ops, as `claim op` takes them. `hold id pid` adds a holder, which then keeps the claim alive in place of
-its expiry; `hold id t` starts a timed claim's time again. `cap`: none keeps a field, `some none` lifts it. -/
+its expiry; `hold id t` starts a timed claim's time again; both answer the claim's cores, memory and how many other
+running processes hold it. `held pid…` names the claim the first of these processes holds, with its cores and memory.
+`cap`: none keeps a field, `some none` lifts it. -/
 inductive Op
   | try_ (r : Req)
   | drop (id : String)
   | hold (id : String) (pid : Option Nat)
+  | held (pids : List Nat)
   | ls
   | cap (cores mem : Option (Option Int))
   | reserve (cores mem : Int)
@@ -233,7 +236,7 @@ inductive Op
   deriving BEq, Repr
 
 def usage : String :=
-  "ops: try <id> <cores|all> <mem_kb> <est|-> <pid|t> <wait_s> <who> <cmd…> | drop <id> | hold <id> <pid|t> | ls | " ++
+  "ops: try <id> <cores|all> <mem_kb> <est|-> <pid|t> <wait_s> <who> <cmd…> | drop <id> | hold <id> <pid|t> | held <pid…> | ls | " ++
   "cap <cores|-|=> <mem_kb|-|=> | reserve <cores> <mem_kb> | off | on"
 
 def Op.parse (args : List String) : Except Reply Op :=
@@ -249,6 +252,10 @@ def Op.parse (args : List String) : Except Reply Op :=
     else match num? p with
       | some n => .ok (.hold id (some n.toNat))
       | none => bad "bad pid"
+  | "held" :: ps =>
+    match ps.mapM num? with
+    | some ns => .ok (.held (ns.map Int.toNat))
+    | none => bad "bad pid"
   | ["cap", c, m] =>
     let f (x : String) : Option (Option (Option Int)) :=
       if x == "=" then some none else if x == "-" then some (some none) else (num? x).map fun n => some (some n)
@@ -293,6 +300,7 @@ def Op.reads : Op → Bool
 def Op.pids : Op → List Nat
   | .try_ r => r.holder.toList
   | .hold _ p => p.toList
+  | .held ps => ps
   | _ => []
 
 /-- The op on a cleaned ledger, the machine read as `s` (for `try` and `ls`) at `now`, with `procs` the running
@@ -328,7 +336,16 @@ def Op.apply (op : Op) (l : Ledger) (s : Option Sample) (now : Int) (procs : Opt
         | some p => (holderOf p).map fun h => { c with holders := c.holders.filter (· != h) ++ [h], expires := none }
       match c' with
       | .error (unknown, e) => (l, { code := if unknown then 1 else 2, err := e })
-      | .ok c' => ({ l with claims := l.claims.map fun x => if x.id == id then c' else x }, {})
+      | .ok c' =>
+        let others := c.holders.filter fun x => p != some x.pid && (procs.getD []).contains (x.pid, x.start)
+        ({ l with claims := l.claims.map fun x => if x.id == id then c' else x },
+         { out := s!"{c'.cores} {c'.mem_kb} {others.length}\n" })
+  | .held ps =>
+    match procs with
+    | none => (l, { code := 1, err := "the process table could not be read" })
+    | some live =>
+      let hit := ps.findSome? fun p => (live.lookup p).bind fun st => l.claims.find? (·.holders.contains ⟨p, st⟩)
+      (l, { out := hit.elim "" fun c => s!"{c.id} {c.cores} {c.mem_kb}\n" })
   | .cap c m => ({ l with cap := (c.getD l.cap.1, m.getD l.cap.2) }, {})
   | .reserve c m => ({ l with res := (c, m) }, {})
   | .off => ({ l with off := true }, {})

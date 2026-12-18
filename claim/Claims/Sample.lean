@@ -80,6 +80,23 @@ def statStart (stat : String) : Option String :=
   let w := words ((stat.splitOn ")").getLast?.getD "")
   if w.head? == some "Z" then none else (w.drop 19).head?
 
+/-- A process's parent from its /proc/<pid>/stat (field 4, counted after the command name). -/
+def statPpid (stat : String) : Option Nat :=
+  (words ((stat.splitOn ")").getLast?.getD "")).getD 1 "" |>.toNat?
+
+/-- `ps -o pid=,ppid=`'s lines as pid and parent. -/
+def psParents (out : String) : List (Nat × Nat) :=
+  (splitlines out).filterMap fun l => match words l with
+    | [p, q] => do pure (← p.toNat?, ← q.toNat?)
+    | _ => none
+
+/-- The ancestors of `pid` by `parent`, nearest first, up to init; at most `fuel` of them. -/
+def ancestry (parent : Nat → Option Nat) (pid : Nat) : Nat → List Nat
+  | 0 => []
+  | fuel + 1 => match parent pid with
+    | some q => if q ≤ 1 || q == pid then [] else q :: ancestry parent q fuel
+    | none => []
+
 /-- `ps -o pid=,lstart=`'s lines as pid and start time, the time's words joined by `_`. -/
 def psStarts (out : String) : List (Nat × String) :=
   (splitlines out).filterMap fun l => match words l with

@@ -374,10 +374,10 @@ def test_store_this_machines_readings (t : T) : IO Unit := do
 def test_store_the_real_host_runs_a_job (t : T) : IO Unit := do
   let h := System.host (t.d ++ "/.state/claim") none
   let envTo (f : String) : String := s!"env | LC_ALL=C sort > {shquote (t.d ++ "/" ++ f)}"
-  eq (← h.spawn ["sh", "-c", envTo "job" ++ "; exit 7"]) 7
+  eq (← h.spawn { argv := ["sh", "-c", envTo "job" ++ "; exit 7"], started := fun _ => pure () }) 7
   discard <| IO.Process.output { cmd := "sh", args := #["-c", envTo "here"] }
   eq (← readF [t.d, "job"]) (← readF [t.d, "here"])
-  eq (← h.spawn [t.d ++ "/no-such-command"]) 127
+  eq (← h.spawn { argv := [t.d ++ "/no-such-command"], started := fun _ => pure () }) 127
 
 def tests : List Case := [
   ("test_store_the_real_host_runs_a_job", test_store_the_real_host_runs_a_job),

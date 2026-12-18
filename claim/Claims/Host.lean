@@ -10,6 +10,12 @@ to write back (none: unchanged) and its result. -/
 structure Store (m : Type → Type) where
   withLock : {α : Type} → (String → m (Option String × α)) → m α
 
+/-- A job to start: its argv, its working directory (none: this process's) and what to do with its pid once it runs. -/
+structure Job (m : Type → Type) where
+  argv : List String
+  cwd : Option String := none
+  started : Nat → m Unit
+
 /-- The world. `run`: an argv's exit code and stdout, none when it did not start. -/
 structure Host (m : Type → Type) where
   run : List String → m (Option (Int × String))
@@ -28,8 +34,11 @@ structure Host (m : Type → Type) where
   store : Store m
   /-- The default settings file (none: neither XDG_CONFIG_HOME nor HOME is set). -/
   config : Option String
-  /-- Runs a job with this environment and the standard streams passed on: its exit code, 127 when it did not start. -/
-  spawn : List String → m UInt32
+  /-- Runs a job with this environment and the standard streams passed on, in this process group, a TERM or HUP sent to
+  this process passed on to it: its exit code, 127 when it did not start. -/
+  spawn : Job m → m UInt32
+  /-- This process's ancestors, its parent first. -/
+  ancestors : m (List Nat)
   /-- What this machine offers a job: a systemd user scope, `ionice`. -/
   caps : m Wrap.Caps
   /-- Whether a command word names a file to run, as execvp finds it. -/

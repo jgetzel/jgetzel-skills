@@ -60,6 +60,11 @@ def test_wrap_everything (_ : T) : IO Unit := do
   eq (wrap full (settings true true) g job)
     { argv := scope ++ ["ionice", "-c3", "nice", "-n", "19"] ++ job, unit := some "claim-c-7.scope", enforced := true }
 
+/-- Where systemd-run reads `$` in the job's words unless told not to, it is told not to. -/
+def test_wrap_keeps_dollars_from_systemd (_ : T) : IO Unit := do
+  eq (wrap { full with noExpand := true } (settings true true) g job).argv
+    (["systemd-run", "--user", "--scope", "--quiet", "--expand-environment=no"] ++ scope.drop 4 ++ ["ionice", "-c3", "nice", "-n", "19"] ++ job)
+
 def test_wrap_without_ionice (_ : T) : IO Unit := do
   eq (wrap { full with ionice := false } (settings true true) g job)
     { argv := scope ++ ["nice", "-n", "19"] ++ job, unit := some "claim-c-7.scope", enforced := true }
@@ -136,6 +141,7 @@ def tests : List Case := [
   ("test_unknown_names_are_left_alone", test_unknown_names_are_left_alone),
   ("test_mem_rounds_down", test_mem_rounds_down),
   ("test_wrap_everything", test_wrap_everything),
+  ("test_wrap_keeps_dollars_from_systemd", test_wrap_keeps_dollars_from_systemd),
   ("test_wrap_without_ionice", test_wrap_without_ionice),
   ("test_wrap_limit_only", test_wrap_limit_only),
   ("test_wrap_nice_only", test_wrap_nice_only),

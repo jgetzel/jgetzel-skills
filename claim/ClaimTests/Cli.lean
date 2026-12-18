@@ -86,12 +86,14 @@ def test_claim_cap_off_on (t : T) : IO Unit := do
 def test_claim_run_holds_the_claim_while_it_runs (t : T) : IO Unit := do
   let w ← World.new t
   let b ← bin
-  let r ← claim w ["run", "--cores", "3", "--mem", "1.5", "--", "sh", "-c", s!"echo {"{"}cores} {"{"}mem} {"{"}claim}; {shquote b} op here ls"]
+  let r ← claim w ["run", "--cores", "3", "--mem", "1.5", "--", "sh", "-c", s!"echo {"{"}cores} {"{"}mem} {"{"}claim} $$; {shquote b} op here ls"]
   eq r.code 0
   let id := s!"sh-{← IO.Process.getPID}-1000000"
-  has r.stdout s!"3 1536 {id}\n"
-  -- held by this process, by its pid and start time
+  has r.stdout s!"3 1536 {id} "
+  let job := (words ((splitlines r.stdout).headD "")).getD 3 ""
+  -- held by this process and the job, each by its pid and start time
   has r.stdout s!"c {id} 3 1572864 p{(← IO.Process.getPID)}@"
+  has r.stdout s!",p{job}@"
   -- and drops it
   eq (← rows w "c").length 0
 
@@ -136,7 +138,7 @@ def test_claim_run_est_is_in_the_claim_line (t : T) : IO Unit := do
   let w ← World.new t
   let b ← bin
   has (← claim w ["run", "--est", "90", "--", "sh", "-c", s!"{shquote b} op here ls"]).stdout " ~90 "
-  eq (← claim w ["run", "--est", "x", "--", "true"]).code 1
+  eq (← claim w ["run", "--est", "x", "--", "true"]).code 2
 
 def test_claim_run_waits_while_the_ledger_is_full (t : T) : IO Unit := do
   let w ← World.new t
@@ -223,9 +225,9 @@ def test_claim_reserve_and_the_one_machine_view (t : T) : IO Unit := do
   let j ← claim w ["--json", "here"]
   has j.stdout "\"reserve_cores\":0"; has j.stdout "\"limit_cores\":8"
   hasnt (← claim w ["here"]).stdout "reserved"
-  eq (← claim w ["reserve", "here", "-1"]).code 1
-  eq (← claim w ["reserve", "here", "x"]).code 1
-  eq (← claim w ["reserve", "here", "2", "--mem", "x"]).code 1
+  eq (← claim w ["reserve", "here", "-1"]).code 2
+  eq (← claim w ["reserve", "here", "x"]).code 2
+  eq (← claim w ["reserve", "here", "2", "--mem", "x"]).code 2
   eq (← claim w ["reserve", "nowhere", "2"]).code 1
   eq (← claim w ["nowhere"]).code 1
 
@@ -335,8 +337,8 @@ def test_claim_settings_through_the_command_line (t : T) : IO Unit := do
   eq r.code 1; has r.stderr s!"{t.d}/bad.toml:2: unknown key bogus"
   let r ← claim w ["--config", t.d ++ "/missing.toml"]
   eq r.code 1; has r.stderr s!"{t.d}/missing.toml: no such file"
-  eq (← claim w ["run", "--poll", "0s", "--", "true"]).code 1
-  eq (← claim w ["run", "--no-such-flag", "--", "true"]).code 1
+  eq (← claim w ["run", "--poll", "0s", "--", "true"]).code 2
+  eq (← claim w ["run", "--no-such-flag", "--", "true"]).code 2
   farConfig t ["laptop"] "[machine.desk]\nhost = \"far-desk\"\n"
   eq (← claim w ["cap", "desk", "--cores", "2"]).code 0
   has (← readF [t.d, "far", "far-desk", "claim", "ledger"]) "cap 2 -"
@@ -344,7 +346,7 @@ def test_claim_settings_through_the_command_line (t : T) : IO Unit := do
 
 def test_claim_run_all_is_exclusive_and_refuses_mem (t : T) : IO Unit := do
   let w ← World.new t
-  eq (← claim w ["run", "--cores", "all", "--mem", "1", "--", "true"]).code 1
+  eq (← claim w ["run", "--cores", "all", "--mem", "1", "--", "true"]).code 2
   let r ← claim w ["run", "--cores", "all", "--", "sh", "-c", "echo {cores} {mem}"]
   eq r.stdout "8 16384\n"
   -- held by a reservation: it waits, and runs when that is lifted

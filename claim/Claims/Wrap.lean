@@ -49,11 +49,13 @@ inductive Os where
   | linux | darwin | other
   deriving BEq, Repr
 
-/-- What the machine offers: systemd-run on a reachable user manager, `ionice`, the OS. -/
+/-- What the machine offers: systemd-run on a reachable user manager, `ionice`, the OS; `noExpand`: systemd-run takes
+`--expand-environment=no`, without which it reads `$` in the job's words. -/
 structure Caps where
   systemdRun : Bool
   ionice : Bool
   os : Os
+  noExpand : Bool := false
   deriving BEq, Repr
 
 /-- The argv to spawn. `unit` is the scope's name when there is one; `enforced` is false when the limit is on but cannot be
@@ -74,8 +76,8 @@ def wrap (caps : Caps) (s : Config.Settings) (g : Grant) (job : List String) : W
   let prio := if !s.nice then [] else (if caps.ionice then ["ionice", "-c3"] else []) ++ ["nice", "-n", "19"]
   if s.limit && caps.systemdRun then
     let u := unitName g.id
-    { argv := ["systemd-run", "--user", "--scope", "--quiet", "-p", s!"MemoryMax={g.memKib * 1024}", "-p", "MemorySwapMax=0",
-        s!"--unit={u}", "--"] ++ prio ++ job
+    { argv := ["systemd-run", "--user", "--scope", "--quiet"] ++ (if caps.noExpand then ["--expand-environment=no"] else []) ++
+        ["-p", s!"MemoryMax={g.memKib * 1024}", "-p", "MemorySwapMax=0", s!"--unit={u}", "--"] ++ prio ++ job
       unit := some u, enforced := true }
   else { argv := prio ++ job, unit := none, enforced := !s.limit }
 
