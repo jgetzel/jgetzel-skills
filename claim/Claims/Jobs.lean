@@ -1,7 +1,8 @@
 import Claims.Text
 
-/-! The records of detached jobs: `<state>/jobs/<id>/` holds `cmd` (the command), `log` (its output), `pid` (its
-supervisor's `pid start`) and `rc` (its exit code, once it has ended). -/
+/-! The records of detached jobs: `<state>/jobs/<job>/` holds `claim` (the claim it runs under), `cmd` (the command),
+`log` (its output), `pid` (its supervisor's `pid start`), `rc` (its exit code, once it has ended) and `lost` (once it
+was found lost). A job's id is its claim's id and a number: `<claim>.<n>`. -/
 
 namespace Claims.Jobs
 
@@ -9,6 +10,19 @@ namespace Claims.Jobs
 def KEEP : Int := 7 * 86400
 
 def dir (state id : String) : String := s!"{state}/jobs/{id}"
+
+/-- A new job's record under `claim`: the first free `<claim>.<n>`, its directory made (creating it is what takes the name). -/
+def create (state claim : String) : IO String := do
+  IO.FS.createDirAll (state ++ "/jobs")
+  let mut n := 1
+  repeat
+    let id := s!"{claim}.{n}"
+    try
+      IO.FS.createDir (dir state id)
+      return id
+    catch _ =>
+      if ← System.FilePath.pathExists (dir state id) then n := n + 1 else throw (IO.userError s!"cannot create {dir state id}")
+  return claim
 
 /-- An integer file's number, none when it is missing or not one. -/
 def readInt (p : String) : IO (Option Int) := do
@@ -19,7 +33,7 @@ def writeWhole (p text : String) : IO Unit := do
   IO.FS.writeFile (p ++ ".tmp") text
   IO.FS.rename (p ++ ".tmp") p
 
-/-- Where a job stands. `lost`: its supervisor runs no more and left no exit code. -/
+/-- Where a job stands. `lost`: its supervisor and its process group run no more, and it left no exit code. -/
 inductive State
   | none
   | running
@@ -27,36 +41,47 @@ inductive State
   | lost
   deriving BEq, Repr
 
-/-- Where job `id` stands, `procs` reading the process table (as `Host.procs`). A record whose supervisor is not yet
-written down is running. -/
-def state (procs : List Nat → IO (Option (List (Nat × String)))) (st id : String) : IO State := do
+/-- How the world is asked about a job's processes: the process table (as `Host.procs`) and whether a process group
+has any process (as `Host.group`). -/
+structure Procs where
+  table : List Nat → IO (Option (List (Nat × String)))
+  group : Nat → IO Bool
+
+/-- Where job `id` stands. A record whose supervisor is not yet written down is running. A supervisor that is gone leaves
+the job running while its process group (the supervisor's pid, as it leads its own session) has a process; a job found lost
+stays lost. -/
+def state (ps : Procs) (st id : String) : IO State := do
   let d := dir st id
   unless ← System.FilePath.pathExists d do return .none
   if let some rc ← readInt (d ++ "/rc") then return .exited rc
+  if ← System.FilePath.pathExists (d ++ "/lost") then return .lost
   let sup ← try some <$> IO.FS.readFile (d ++ "/pid") catch _ => pure none
   let some sup := sup | return .running
-  let alive ← match words sup with
+  let (pid, alive) ← match words sup with
     | [p, s] => match p.toNat? with
       | some n => do
-        match ← procs [n] with
-        | some ps => pure (ps.contains (n, s))
-        | none => pure true
-      | none => pure false
-    | _ => pure false
+        match ← ps.table [n] with
+        | some live => pure (some n, live.contains (n, s))
+        | none => pure (some n, true)
+      | none => pure (none, false)
+    | _ => pure (none, false)
   if alive then return .running
   if let some rc ← readInt (d ++ "/rc") then return .exited rc
+  if let some n := pid then
+    if ← ps.group n then return .running
+  try IO.FS.writeFile (d ++ "/lost") "" catch _ => pure ()
   return .lost
 
 /-- Removes the records of jobs that ended more than `KEEP` seconds before `now`: by their exit code's time, or for a lost
 job its log's. -/
-def prune (procs : List Nat → IO (Option (List (Nat × String)))) (st : String) (now : Int) : IO Unit := do
+def prune (ps : Procs) (st : String) (now : Int) : IO Unit := do
   let root : System.FilePath := st ++ "/jobs"
   unless ← root.pathExists do return
   let old (p : String) : IO Bool := do
     try return (← System.FilePath.metadata p).modified.sec < now - KEEP catch _ => return false
   for e in ← root.readDir do
     let d := e.path.toString
-    let gone ← match ← state procs st e.fileName with
+    let gone ← match ← state ps st e.fileName with
       | .exited _ => old (d ++ "/rc")
       | .lost => old (d ++ "/log")
       | _ => pure false

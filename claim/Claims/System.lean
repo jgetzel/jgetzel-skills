@@ -54,6 +54,14 @@ def procsDarwin (pids : List Nat) : IO (Option (List (Nat × String))) := do
     return some ((Sample.psStarts r.stdout).filter fun (p, _) => pids.contains p)
   catch _ => return none
 
+/-- Whether the process group `pgid` has a process: `kill -0` of the group, run by `sh`, whose builtin reads it the same on every OS. -/
+def groupAlive (pgid : Nat) : IO Bool := do
+  if pgid ≤ 1 then return false
+  try
+    let r ← IO.Process.output { cmd := "sh", args := #["-c", "kill -0 -- -\"$1\" 2>/dev/null", "sh", toString pgid], stdin := .null }
+    return r.exitCode == 0
+  catch _ => return false
+
 /-- Of these pids, the running ones with their start times, as this OS reads them. -/
 def procs (pids : List Nat) : IO (Option (List (Nat × String))) :=
   if System.Platform.isOSX then procsDarwin pids else procsLinux pids
@@ -67,7 +75,7 @@ def fileStore (dir : System.FilePath) : Store IO where
     let lk ← IO.FS.Handle.mk (dir / "lock") .append
     lk.lock
     try
-      Jobs.prune procs dir.toString (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.val
+      Jobs.prune ⟨procs, groupAlive⟩ dir.toString (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.val
       let p := dir / "ledger"
       let txt ← if ← p.pathExists then IO.FS.readFile p else pure ""
       let (new, a) ← f txt
@@ -213,6 +221,7 @@ def host (dir : System.FilePath) (config : Option String) (self : List String :=
   now := return (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.val
   sample := if System.Platform.isOSX then sampleDarwin else sampleLinux
   procs := procs
+  group := groupAlive
   store := fileStore dir
   config := config
   caps := caps

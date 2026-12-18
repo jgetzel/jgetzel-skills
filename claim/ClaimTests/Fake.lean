@@ -75,6 +75,7 @@ def World.host (w : World) : Host IO where
       return .error "the fake reading failed"
     return .ok (← w.sample.get)
   procs pids := do return some ((← w.live.get).filter fun (p, _) => pids.contains p)
+  group := System.groupAlive
   store := System.fileStore w.dir
   config := some (w.home ++ "/.config/claim/config.toml")
   caps := w.caps.get

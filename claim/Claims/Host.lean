@@ -31,6 +31,8 @@ structure Host (m : Type → Type) where
   sample : m (Except String Sample)
   /-- Of these pids, the running ones with their start times; none when the process table could not be read. -/
   procs : List Nat → m (Option (List (Nat × String)))
+  /-- Whether the process group with this id has a process. -/
+  group : Nat → m Bool
   store : Store m
   /-- The default settings file (none: neither XDG_CONFIG_HOME nor HOME is set). -/
   config : Option String

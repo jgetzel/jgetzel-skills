@@ -8,7 +8,7 @@ namespace Claims
 open Ledger (Reply)
 
 /-- The version of the ops' wire: sent with each op (`--wire`) and the first line of each reply, `claim-op <version>`. -/
-def PROTOCOL : Nat := 2
+def PROTOCOL : Nat := 3
 
 def opHeader : String := s!"claim-op {PROTOCOL}"
 
