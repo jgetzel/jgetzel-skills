@@ -54,6 +54,7 @@ def test_claim_help_and_op_from_the_binary (t : T) : IO Unit := do
   -- this machine's real reading, and its ledger under XDG_STATE_HOME
   let r ← t.exec [← bin, "op", "here", "ls"]
   eq r.code 0; eq ((splitlines r.stdout).headD "") "claim-op 3"; eq (words ((splitlines r.stdout).getD 1 "")).length 9
+  has r.stdout "\nenforced "
   eq ((splitlines (← t.exec [← bin, "op", "here", "bogus"]).stdout).headD "") "claim-op 3"
   eq (← t.exec [← bin, "op", "here", "bogus"]).code 2
   eq (← t.exec [← bin, "op", "here", "off"]).code 0
@@ -485,9 +486,30 @@ def test_claim_show_says_whether_memory_is_enforced_here (t : T) : IO Unit := do
   has (← claim w ["here"]).stdout "  claimed memory is not enforced (limit = false)"
   has (← claim w ["--json"]).stdout "\"mem_enforced\":false"
 
+/-- A machine that answers `ls` says whether claimed memory is enforced on it, in text and JSON; one that does not say is null. -/
+def test_claim_show_says_whether_memory_is_enforced_there (t : T) : IO Unit := do
+  let w ← World.new t
+  let ls := "echo claim-op 3\necho '8 0.00 16777216 16777216 8 16777216 0 0 0'\n"
+  let on ← script t "far-on" (ls ++ "echo enforced scope\n")
+  let noScope ← script t "far-no-scope" (ls ++ "echo enforced no-scope\n")
+  let off ← script t "far-off" (ls ++ "echo enforced limit-off\n")
+  let silent ← script t "far-silent" ls
+  farConfig t ["scoped", "noscope", "unlimited", "silent"]
+    s!"[machine.scoped]\nremote = {on.quote}\n[machine.noscope]\nremote = {noScope.quote}\n[machine.unlimited]\nremote = {off.quote}\n[machine.silent]\nremote = {silent.quote}\n"
+  let r ← claim w ["scoped", "noscope", "unlimited", "silent"]
+  has r.stdout "  claimed memory is enforced there (a systemd scope per job)"
+  has r.stdout "  claimed memory is not enforced there (no systemd user scope): a reservation only"
+  has r.stdout "  claimed memory is not enforced (limit = false)"
+  eq ((splitlines r.stdout).filter (·.startsWith "  claimed memory")).length 3
+  let j := (← claim w ["--json", "scoped", "noscope", "unlimited", "silent"]).stdout
+  has j "\"scoped\":{"; has j "\"limit_mem_kb\":16777216,\"mem_enforced\":true,\"ncpu\":8"
+  has j "\"mem_enforced\":false"
+  has j "\"mem_enforced\":null"
+
 def tests : List Case := [
   ("test_claim_help_and_op_from_the_binary", test_claim_help_and_op_from_the_binary),
   ("test_claim_show_and_op", test_claim_show_and_op),
+  ("test_claim_show_says_whether_memory_is_enforced_there", test_claim_show_says_whether_memory_is_enforced_there),
   ("test_claim_cap_off_on", test_claim_cap_off_on),
   ("test_claim_run_holds_the_claim_while_it_runs", test_claim_run_holds_the_claim_while_it_runs),
   ("test_claim_run_exits_with_the_commands_code", test_claim_run_exits_with_the_commands_code),
