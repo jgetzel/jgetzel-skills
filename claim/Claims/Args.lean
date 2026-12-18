@@ -58,4 +58,37 @@ def kibPositive (what x : String) : Except String Int :=
   | some g => if g > 0 then kib what x else .error s!"{what}: not a size in G: {x}"
   | none => .error s!"{what}: not a size in G: {x}"
 
+/-- A size as KiB: a decimal with an optional `K`, `M` or `G` (powers of 1024; none means G), at least 1 KiB. -/
+def sizeKib (what x : String) : Except String Int :=
+  let bad : Except String Int := .error s!"{what}: not a size (a number with K, M or G): {x}"
+  let cs := (strip x).toList.reverse
+  let (mult, body) : Nat × List Char :=
+    match cs with
+    | 'K' :: r => (1, r)
+    | 'M' :: r => (1024, r)
+    | 'G' :: r => (1048576, r)
+    | _ => (1048576, cs)
+  match parseFloat (String.ofList body.reverse) with
+  | some g =>
+    let k := (g * Float.ofNat mult).floor.toUInt64.toNat
+    if k ≥ 1 then .ok (Int.ofNat k) else bad
+  | none => bad
+
+/-- A duration in milliseconds: a count with `ms`, `s`, `m` or `h`, at least 1 ms. -/
+def durationMs (what x : String) : Except String Int :=
+  let bad : Except String Int := .error s!"{what}: not a duration (a count with ms, s, m or h): {x}"
+  let cs := (strip x).toList.reverse
+  let (mult, body) : Int × List Char :=
+    match cs with
+    | 's' :: 'm' :: r => (1, r)
+    | 's' :: r => (1000, r)
+    | 'm' :: r => (60000, r)
+    | 'h' :: r => (3600000, r)
+    | _ => (0, cs)
+  let s := String.ofList body.reverse
+  if mult == 0 || s.isEmpty || !s.all Char.isDigit then bad
+  else match parseInt s with
+    | some n => if n ≥ 1 then .ok (n * mult) else bad
+    | none => bad
+
 end Claims.Args
