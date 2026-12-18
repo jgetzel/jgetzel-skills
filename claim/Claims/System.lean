@@ -102,13 +102,13 @@ def procs (pids : List Nat) : IO (Option (List (Nat × String))) :=
 /-- The ledger in `dir`: the file `ledger`, rewritten whole (a temporary file renamed over it) under an exclusive `flock`
 of the file `lock`, which also covers removing the old records of detached jobs (`Jobs.prune`). The kernel drops the lock when its holder dies; the handle is kept to the end, since dropping it would
 close the file and with it the lock. -/
-def fileStore (dir : System.FilePath) : Store IO where
+def fileStore (dir : System.FilePath) (ps : Jobs.Procs := ⟨procs, groupAlive⟩) : Store IO where
   withLock f := do
     IO.FS.createDirAll dir
     let lk ← IO.FS.Handle.mk (dir / "lock") .append
     lk.lock
     try
-      Jobs.prune ⟨procs, groupAlive⟩ dir.toString (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.val
+      Jobs.prune ps dir.toString (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.val
       let p := dir / "ledger"
       let txt ← if ← p.pathExists then IO.FS.readFile p else pure ""
       let (new, a) ← f txt

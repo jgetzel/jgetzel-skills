@@ -122,17 +122,49 @@ def test_drain_term_then_kill_after_the_grace (t : T) : IO Unit := do
   eq (← claim w ["wait", "a.1"]).code 75
   eq (← rows w "c").length 0
 
+/-- `claim on` while a drain waits ends it: the drain says so and exits 1, and does not turn the machine off again. -/
+def test_drain_ended_by_on (t : T) : IO Unit := do
+  let w ← World.new t
+  holder w 4242 "hog"
+  let (d, task) ← bgDrain w ["--deadline", "10m"]
+  until_ do return subIn (← ledgerText w) "off 1\n"
+  eq (← claim w ["on", "here"]).code 0
+  eq (← Claims.Tests.Cli.ended task) 1
+  has (← d.err.get) "claim on ended the drain"
+  eq (← d.out.get) ""
+  hasnt (← ledgerText w) "off 1"; hasnt (← ledgerText w) "drain"
+  eq (← w.signalled.get) []
+  eq (strip (← claim w ["run", "--cores", "1", "--", "echo", "ran"]).stdout) "ran"
+
+/-- Claims still held after KILL are an error, not "drained": nothing is printed on stdout and the exit code is 1. -/
+def test_drain_claims_left_after_kill_are_an_error (t : T) : IO Unit := do
+  let w ← World.new t
+  holder w 4242 "a"
+  let (d, task) ← bgDrain w ["--deadline", "10m", "--grace", "30s"]
+  until_ do return subIn (← ledgerText w) "drain 1000600\n"
+  w.now.set 1000601
+  until_ do return (← w.signalled.get).length == 1
+  w.now.set 1000632
+  until_ do return (← w.signalled.get).length == 2
+  eq (← w.signalled.get) [("TERM", 4242), ("KILL", 4242)]
+  w.now.set 1000640
+  eq (← Claims.Tests.Cli.ended task) 1
+  has (← d.err.get) "1 claims are still held after KILL"
+  eq (← d.out.get) ""
+
 /-- The ops: `stop` ends the claims no process holds and marks the others, `on` lifts the drain. -/
 def test_drain_ops_stop_and_on (t : T) : IO Unit := do
   let w ← World.new t
   holder w 4242 "a"
   discard <| claim w ["take", "--id", "kept"]
   eq (← op w ["drain", "5000"]).out "2\n"
+  eq (← op w ["draining"]).out "2 5000\n"
   eq (← op w ["stop"]).out "4242\na kept\n"
   eq (← rows w "c").length 1
   eq (← op w ["stop"]).out "4242\na\n"
   eq (← op w ["drain", "x"]).code 2
   discard <| op w ["on"]
+  eq (← op w ["draining"]).out "1 -\n"
   hasnt (← ledgerText w) "drain"
   has (← ledgerText w) "s a\n"
 
@@ -149,48 +181,68 @@ def test_drain_clock_deadline (t : T) : IO Unit := do
   eq (← claim w ["drain"]).code 2
   eq (← claim w ["drain", "nowhere"]).code 1
 
+/-- Kills the processes of a test that failed half way: the pids given, those in the files of the test's dir, and the
+process groups of the detached jobs' supervisors. -/
+def killJobs (t : T) (pids files : List String) : IO Unit := do
+  let mut all := pids
+  for f in files do
+    if let some s ← slurp (t.d ++ "/" ++ f) then all := all ++ [strip s]
+  for p in all do discard <| t.exec ["kill", "-9", p]
+  let jobs := t.d ++ "/.state/claim/jobs"
+  if ← System.FilePath.pathExists jobs then
+    for e in ← System.FilePath.readDir jobs do
+      if let some s ← slurp (e.path.toString ++ "/pid") then
+        if let some sup := (words s).head? then discard <| t.exec ["sh", "-c", "kill -9 -- -$0 2>/dev/null", sup]
+
 /-- A foreground job and a detached one are stopped at the deadline and exit 75, and `wait` says drained; the machine stays
 off afterwards. -/
 def test_drain_stops_a_foreground_and_a_detached_job (t : T) : IO Unit := do
   let b ← bin
   let loop (name : String) := s!"echo $$ > {name}; while :; do sleep 0.05; done"
   let fg ← t.start (setsid := true) [b, "run", "--cores", "1", "--", "sh", "-c", loop "fgpid"]
-  let det ← t.exec [b, "run", "--detach", "--cores", "1", "--", "sh", "-c", loop "dpid"] (cwd := some t.d)
-  eq det.code 0
-  let jid := strip det.stdout
-  until_ (exists_ (t.d ++ "/fgpid"))
-  until_ (exists_ (t.d ++ "/dpid"))
-  let r ← t.exec [b, "drain", "here", "--deadline", "1s", "--grace", "20s", "--poll", "200ms", "--json"]
-  eq r.code 0
-  has r.stdout "\"machine\":\"here\",\"state\":\"drained\""; has r.stdout "\"stopped\":2,\"killed\":0}"
-  eq (← fg.wait) 75
-  has (← readF [t.d, "out"]) "this machine was drained"
-  let w ← t.exec [b, "wait", "--json", jid]
-  eq w.code 75; eq w.stdout "{\"v\":1,\"state\":\"drained\",\"rc\":75}\n"
-  eq (← t.exec [b, "wait", jid]).code 75
-  for p in ["fgpid", "dpid"] do
-    eq (← running ((strip (← readF [t.d, p])).toNat?.getD 0)) false
-  eq (← t.exec [b, "run", "--cores", "1", "--", "true"]).code 255
-  has (← t.exec [b, "here"]).stdout "here: off (drained)"
-  eq (← t.exec [b, "on", "here"]).code 0
-  eq (← t.exec [b, "run", "--cores", "1", "--", "true"]).code 0
+  try
+    let det ← t.exec [b, "run", "--detach", "--cores", "1", "--", "sh", "-c", loop "dpid"] (cwd := some t.d)
+    eq det.code 0
+    let jid := strip det.stdout
+    until_ (exists_ (t.d ++ "/fgpid"))
+    until_ (exists_ (t.d ++ "/dpid"))
+    let r ← t.exec [b, "drain", "here", "--deadline", "1s", "--grace", "20s", "--poll", "200ms", "--json"]
+    eq r.code 0
+    has r.stdout "\"machine\":\"here\",\"state\":\"drained\""; has r.stdout "\"stopped\":2,\"killed\":0}"
+    until_ do return !(← running fg.pid.toNat)
+    eq (← fg.wait) 75
+    has (← readF [t.d, "out"]) "this machine was drained"
+    let w ← t.exec [b, "wait", "--json", jid]
+    eq w.code 75; eq w.stdout "{\"v\":1,\"state\":\"drained\",\"rc\":75}\n"
+    eq (← t.exec [b, "wait", jid]).code 75
+    for p in ["fgpid", "dpid"] do
+      eq (← running ((strip (← readF [t.d, p])).toNat?.getD 0)) false
+    eq (← t.exec [b, "run", "--cores", "1", "--", "true"]).code 255
+    has (← t.exec [b, "here"]).stdout "here: off (drained)"
+    eq (← t.exec [b, "on", "here"]).code 0
+    eq (← t.exec [b, "run", "--cores", "1", "--", "true"]).code 0
+  finally
+    killJobs t [fg.pid.toNat.repr] ["fgpid", "dpid"]
 
 /-- A job that ignores TERM is sent KILL when the grace period is over, supervisor and all, and still waits as drained. -/
 def test_drain_kills_a_job_that_ignores_term (t : T) : IO Unit := do
   let b ← bin
   let det ← t.exec [b, "run", "--detach", "--cores", "1", "--", "sh", "-c",
-    "trap '' TERM; echo $$ > dpid; while :; do sleep 0.05; done"] (cwd := some t.d)
+    "trap '' TERM; echo $ > dpid; while :; do sleep 0.05; done"] (cwd := some t.d)
   eq det.code 0
   let jid := strip det.stdout
-  until_ (exists_ (t.d ++ "/dpid"))
-  let r ← t.exec [b, "drain", "here", "--deadline", "1s", "--grace", "1s", "--poll", "200ms", "--json"]
-  eq r.code 0
-  has r.stdout "\"stopped\":1,\"killed\":1}"
-  has r.stderr "grace over: KILL to 1 process groups"
-  eq (← exists_ (t.d ++ "/.state/claim/jobs/" ++ jid ++ "/rc")) false
-  let w ← t.exec [b, "wait", "--json", jid]
-  eq w.code 75; eq w.stdout "{\"v\":1,\"state\":\"drained\",\"rc\":75}\n"
-  eq (← running ((strip (← readF [t.d, "dpid"])).toNat?.getD 0)) false
+  try
+    until_ (exists_ (t.d ++ "/dpid"))
+    let r ← t.exec [b, "drain", "here", "--deadline", "1s", "--grace", "1s", "--poll", "200ms", "--json"]
+    eq r.code 0
+    has r.stdout "\"stopped\":1,\"killed\":1}"
+    has r.stderr "grace over: KILL to 1 process groups"
+    eq (← exists_ (t.d ++ "/.state/claim/jobs/" ++ jid ++ "/rc")) false
+    let w ← t.exec [b, "wait", "--json", jid]
+    eq w.code 75; eq w.stdout "{\"v\":1,\"state\":\"drained\",\"rc\":75}\n"
+    eq (← running ((strip (← readF [t.d, "dpid"])).toNat?.getD 0)) false
+  finally
+    killJobs t [] ["dpid"]
 
 /-- A drain of another machine runs there, through its transport: it is off with its deadline, its claim is stopped, and the
 answer names the machine. -/
@@ -218,6 +270,8 @@ def test_drain_a_remote_machine (t : T) : IO Unit := do
 def tests : List Case := [
   ("test_drain_refuses_new_claims_and_ends_with_the_claims", test_drain_refuses_new_claims_and_ends_with_the_claims),
   ("test_drain_term_then_kill_after_the_grace", test_drain_term_then_kill_after_the_grace),
+  ("test_drain_ended_by_on", test_drain_ended_by_on),
+  ("test_drain_claims_left_after_kill_are_an_error", test_drain_claims_left_after_kill_are_an_error),
   ("test_drain_ops_stop_and_on", test_drain_ops_stop_and_on),
   ("test_drain_clock_deadline", test_drain_clock_deadline),
   ("test_drain_stops_a_foreground_and_a_detached_job", test_drain_stops_a_foreground_and_a_detached_job),

@@ -55,6 +55,11 @@ def World.env (w : World) : IO (List (String × Option String)) := do
   return [("PATH", some (w.home ++ "/bin:" ++ (← IO.getEnv "PATH").getD "")), ("XDG_STATE_HOME", some (w.home ++ "/.state")),
     ("XDG_CONFIG_HOME", some (w.home ++ "/.config"))] ++ jobVars.map (·, none)
 
+/-- The world's processes as the jobs' records see them: the table the test keeps, a group living while a process of its id does. -/
+def World.procs (w : World) : Jobs.Procs :=
+  ⟨fun pids => do return some ((← w.live.get).filter fun (p, _) => pids.contains p),
+   fun g => do return (← w.live.get).any (·.1 == g)⟩
+
 def World.host (w : World) : Host IO where
   run argv := do
     let some cmd := argv.head? | return none
@@ -77,10 +82,10 @@ def World.host (w : World) : Host IO where
       return .error "the fake reading failed"
     return .ok (← w.sample.get)
   procs pids := do return some ((← w.live.get).filter fun (p, _) => pids.contains p)
-  group := System.groupAlive
+  group := w.procs.group
   pgids pids := do return some ((← w.live.get).filterMap fun (p, _) => if pids.contains p then some (p, p) else none)
   signalGroup sig g := do w.signalled.modify (· ++ [(sig, g)]); return true
-  store := System.fileStore w.dir
+  store := System.fileStore w.dir w.procs
   config := some (w.home ++ "/.config/claim/config.toml")
   caps := w.caps.get
   found cmd := do return (← System.whichIn (w.home ++ "/bin:" ++ (← IO.getEnv "PATH").getD "") cmd).isSome

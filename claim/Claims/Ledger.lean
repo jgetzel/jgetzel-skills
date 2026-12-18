@@ -239,7 +239,7 @@ those seconds. `drop` fails on an id that is neither a claim nor a ticket. `hold
 alive while it runs, past the claim's expiry too; `hold id t` starts a timed claim's time again; both answer the claim's cores, memory and how many other
 running processes hold it. `unhold id pid` takes a holder off and answers how many running ones are left. `held pid…` names the claim the first of these processes holds, with its cores and memory.
 `cap`: none keeps a field, `some none` lifts it. `drain d` turns the machine off with the deadline `d` and answers how many claims are
-left; `on` lifts both. `stop` marks every claim stopped (a claim no process holds ends at once; a stopped claim takes no new
+left; `draining` changes nothing and answers that count and the deadline (`-` once `on` lifted the drain); `on` lifts both. `stop` marks every claim stopped (a claim no process holds ends at once; a stopped claim takes no new
 holder, and `hold`, `renew` of it answer no such claim) and answers the pids of the running holders, then the ids of the claims it stopped. -/
 inductive Op
   | try_ (r : Req)
@@ -254,13 +254,14 @@ inductive Op
   | off
   | on
   | drain (deadline : Int)
+  | draining
   | stop
   deriving BEq, Repr
 
 def usage : String :=
   "ops: try <id> <cores|all> <mem_kb> <est|-> <pid|t|t<s>> <wait_s> <who> <cmd…> | drop <id> | hold <id> <pid|t> | " ++
   "held <pid…> | renew <id> <seconds> | unhold <id> <pid> | ls | " ++
-  "cap <cores|-|=> <mem_kb|-|=> | reserve <cores> <mem_kb> | off | on | drain <deadline> | stop"
+  "cap <cores|-|=> <mem_kb|-|=> | reserve <cores> <mem_kb> | off | on | drain <deadline> | draining | stop"
 
 def Op.parse (args : List String) : Except Reply Op :=
   let bad (msg : String) : Except Reply Op := .error { code := 2, err := msg }
@@ -269,6 +270,7 @@ def Op.parse (args : List String) : Except Reply Op :=
   | ["off"] => .ok .off
   | ["on"] => .ok .on
   | ["stop"] => .ok .stop
+  | ["draining"] => .ok .draining
   | ["drain", d] => match num? d with
     | some n => .ok (.drain n)
     | none => bad "bad deadline"
@@ -407,6 +409,7 @@ def Op.apply (op : Op) (l : Ledger) (s : Option Sample) (now : Int) (procs : Opt
   | .off => ({ l with off := true }, {})
   | .on => ({ l with off := false, drain := none }, {})
   | .drain d => ({ l with off := true, drain := some d }, { out := s!"{l.claims.length}\n" })
+  | .draining => (l, { out := s!"{l.claims.length} {optText l.drain}\n" })
   | .stop =>
     let marked := l.claims.map fun c => { c with stopped := true, expires := none }
     let kept := marked.filter (!·.holders.isEmpty)

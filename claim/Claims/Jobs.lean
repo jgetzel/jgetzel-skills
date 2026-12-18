@@ -58,7 +58,7 @@ def state (ps : Procs) (st id : String) : IO State := do
   let drained ← System.FilePath.pathExists (d ++ "/drained")
   let done (rc : Int) : State := if drained then .drained else .exited rc
   if let some rc ← readInt (d ++ "/rc") then return done rc
-  if ← System.FilePath.pathExists (d ++ "/lost") then return if drained then .drained else .lost
+  if ← System.FilePath.pathExists (d ++ "/lost") then return .lost
   let sup ← try some <$> IO.FS.readFile (d ++ "/pid") catch _ => pure none
   let some sup := sup | return .running
   let (pid, alive) ← match words sup with

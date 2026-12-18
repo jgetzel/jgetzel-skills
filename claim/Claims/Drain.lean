@@ -75,56 +75,76 @@ def signalHolders (h : Host IO) (sig : String) (pids : List Nat) : IO Nat := do
   for g in groups do discard <| h.signalGroup sig g
   return groups.length
 
-/-- The drain on this machine: off with `deadline` at once, then polling every `pollMs` until no claim is left; at the
-deadline the claims left are stopped (their jobs' records marked drained, their holders' groups sent TERM), and `grace` seconds
-later the groups still running are sent KILL. Progress goes to stderr as `name`'s. -/
+/-- The drain on this machine: off with `deadline` at once, written once; then polling every `pollMs` until no claim is left
+(`claim on` meanwhile ends the drain, which is an error here; another drain's deadline replaces this one). At the deadline the
+claims left are stopped (their jobs' records marked drained, their holders' groups sent TERM), and `grace` seconds later
+the groups still running are sent KILL. An error when claims remain after that. Progress goes to stderr as `name`'s. -/
 def run (h : Host IO) (name : String) (deadline grace : Int) (pollMs : Nat) : ExceptT String IO Result := do
   let say (s : String) : IO Unit := h.err s!"claim: drain {name}: {s}"
-  let left : ExceptT String IO Nat := do
-    let r ← (callReply h Via.hereOnly none ["drain", toString deadline] : IO _)
-    if r.code != 0 then throw (if r.err.isEmpty then "drain failed" else r.err)
-    match (strip r.out).toNat? with
-    | some n => return n
-    | none => throw s!"unreadable answer {r.out.quote}"
+  let ask (args : List String) : ExceptT String IO String := do
+    let r ← (callReply h Via.hereOnly none args : IO _)
+    if r.code != 0 then throw (if r.err.isEmpty then s!"{args.headD ""} failed" else r.err)
+    return r.out
+  let count (out : String) : ExceptT String IO Nat :=
+    match (strip out).toNat? with
+    | some n => pure n
+    | none => throw s!"unreadable answer {out.quote}"
+  let poll : ExceptT String IO (Nat × Option Int) := do
+    let out ← ask ["draining"]
+    match words out with
+    | [n, d] => return (← count n, if d == "-" then none else parseInt d)
+    | _ => throw s!"unreadable answer {out.quote}"
   let stop : ExceptT String IO (List Nat × List String) := do
-    let r ← (callReply h Via.hereOnly none ["stop"] : IO _)
-    if r.code != 0 then throw (if r.err.isEmpty then "stop failed" else r.err)
-    match r.out.splitOn "\n" with
+    let out ← ask ["stop"]
+    match out.splitOn "\n" with
     | pids :: ids :: _ => return ((words pids).filterMap String.toNat?, words ids)
-    | _ => throw s!"unreadable answer {r.out.quote}"
-  let mut n ← left
+    | _ => throw s!"unreadable answer {out.quote}"
+  let mut deadline := deadline
+  let mut n ← count (← ask ["drain", toString deadline])
   say s!"off, deadline in {span (deadline - (← h.now))}, {n} claims to wait for"
   let mut told := n
   let mut saidAt ← h.now
   while n > 0 && (← h.now) < deadline do
     h.sleep pollMs
-    n ← left
+    let (k, d) ← poll
+    n := k
+    match d with
+    | none => throw "claim on ended the drain"
+    | some d =>
+      if d != deadline then say s!"another drain moved the deadline to in {span (d - (← h.now))}"
+      deadline := d
     let now ← h.now
     if n != told || now - saidAt ≥ 60 then
       say s!"{n} claims left, deadline in {span (deadline - now)}"
       told := n
       saidAt := now
   if n == 0 then return { deadline }
+  let signal (sig : String) (pids : List Nat) : ExceptT String IO Nat := do
+    let groups ← signalHolders h sig pids
+    if groups == 0 && !pids.isEmpty then
+      say s!"no process group to send {sig} to: the holders {pids} are this drain's own group, or the process table is unreadable"
+    return groups
   let (pids, ids) ← stop
   let stopped := ids.length
   Jobs.markDrained h.dir ids
-  let termed ← signalHolders h "TERM" pids
+  let termed ← signal "TERM" pids
   say s!"deadline: stopped {ids.length} claims, TERM to {termed} process groups, KILL in {grace}s"
   let graceEnd := (← h.now) + grace
-  n ← left
+  n := (← poll).1
   while n > 0 && (← h.now) < graceEnd do
     h.sleep pollMs
-    n ← left
+    n := (← poll).1
   let mut killed := 0
   if n > 0 then
     let (pids, ids) ← stop
     Jobs.markDrained h.dir ids
-    killed ← signalHolders h "KILL" pids
+    killed ← signal "KILL" pids
     say s!"grace over: KILL to {killed} process groups"
     let end_ := (← h.now) + 5
     while n > 0 && (← h.now) < end_ do
       h.sleep (min pollMs 200)
-      n ← left
+      n := (← poll).1
+    if n > 0 then throw s!"{n} claims are still held after KILL"
   return { deadline, stopped := stopped, killed }
 
 end Claims.Drain

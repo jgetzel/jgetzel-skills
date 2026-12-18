@@ -38,7 +38,8 @@ def help : String := "claim: sized claims on a machine's cores and memory (ledge
                                                    --grace (default 30s). A claim run or job stopped that way exits 75, and
                                                    wait says drained. It runs on the machine itself (through its transport);
                                                    the machine stays off until claim on, even if the drain is killed (then
-                                                   nothing enforces the deadline). Progress goes to stderr, --poll is how
+                                                   nothing enforces the deadline); claim on while it waits ends it (exit 1),
+                                                   as do claims still held after KILL. Progress goes to stderr, --poll is how
                                                    often it looks (1s)
   claim run [--on M|any] [--claim ID[@M] [--keep] [--ttl D]] [--dir D] [--detach] [--cores N|all] [--mem SIZE]
             [--est S] [--who NAME] [--poll D] [--steady D] [--no-nice] [--no-limit] [--json] -- <cmd…>
