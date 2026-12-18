@@ -3,16 +3,16 @@ import Claims.Run
 import Claims.Take
 import Claims.Drain
 
-/-! claim's commands as one table, and what is built from it: the help, `claim help`, and the names a plugin cannot take;
-`claim version`; and `claim <name>` for a name that is no command: a machine's show, or a plugin. -/
+/-! claim's commands as one table, and what is built from it: each command's words read once (its flags and the global
+ones), its usage, the help, `claim help`, and the names a plugin cannot take; `claim version`; and `claim <name>` for a name
+that is no command: a machine's show, or a plugin. -/
 
 namespace Claims
 
 /-- `claim version [--json]`: claim's version and its wire version. -/
-def versionCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 := do
-  let (pos, fl) ← orBad h (Args.parse [] ["--json"] args ([], []))
-  if let p :: _ := pos then bad h s!"unexpected {p}"
-  h.out (if fl.has "--json" then (Json.doc [("version", .str VERSION), ("wire", .nat PROTOCOL)]).compress
+def versionCmd (h : Host IO) (i : Invocation) : ExceptT UInt32 IO UInt32 := do
+  if let p :: _ := i.pos then bad h s!"unexpected {p}"
+  h.out (if i.flags.has "--json" then (Json.doc [("version", .str VERSION), ("wire", .nat PROTOCOL)]).compress
          else s!"claim {VERSION} (wire {PROTOCOL})")
   return 0
 
@@ -20,32 +20,45 @@ def versionCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 := 
 structure Row where
   usage : List String
   summary : List String
+  deriving BEq
 
-/-- One of claim's commands: `claim <name> <args…>` runs `run` on the args, and the help shows its `rows`. `run` is none
-for `help`, which `cli` runs itself since it shows this table; its rows also tell of `--skill` and of plugins, which `cli`
-runs too. -/
+/-- One of claim's commands: `claim <name> <args…>` runs `run` on the args as `flags` reads them, with the global flags,
+and the help shows its `rows`, which its usage errors print too. `run` is none for `help`, which `invoke` runs itself since it
+shows this table; its rows also tell of `--skill` and of plugins, which `cli` runs. -/
 structure Command where
   name : String
   rows : List Row := []
-  run : Option (Host IO → List String → ExceptT UInt32 IO UInt32)
+  flags : Args.Spec := {}
+  /-- what it prints on stdout before its answer, a refusal of the caller's wire too: `op`'s `claim-op` line -/
+  header : Option String := none
+  run : Option (Host IO → Invocation → ExceptT UInt32 IO UInt32)
 
-/-- claim's commands, in the order of the help. -/
-def table : List Command := [
-  { name := "show", run := some (computeCmd "show"),
+/-- The row of `off` and `on`, which share it. -/
+def offOnRow : Row :=
+  { usage := ["claim off|on <machine|here>"],
+    summary := ["refuses every claim / allows them again (on also ends a drain)"] }
+
+/-- `claim [show]`, also what `claim` runs on a first word that is a flag, a machine or no word. -/
+def showCommand : Command :=
+  { name := "show", flags := { bare := ["--json"] }, run := some showCmd,
     rows := [
       { usage := ["claim [show] [--json] [here|<machine>…]"],
         summary := ["the claims, waiting claims, cap, reservation and load of here and every",
-                    "configured machine (asked at once), or of the ones named"] }] },
-  { name := "cap", run := some (computeCmd "cap"),
+                    "configured machine (asked at once), or of the ones named"] }] }
+
+/-- claim's commands, in the order of the help. -/
+def table : List Command := [
+  showCommand,
+  { name := "cap", flags := { valued := ["--cores", "--mem"] }, run := some capCmd,
     rows := [
-      { usage := ["claim cap <machine|here> [--cores N|all] [--mem G|all]"],
+      { usage := ["claim cap <machine|here> [--cores N|all] [--mem SIZE|all]"],
         summary := ["the most that claims may take (all: no cap)"] }] },
-  { name := "reserve", run := some (computeCmd "reserve"),
+  { name := "reserve", flags := { valued := ["--mem"] }, run := some reserveCmd,
     rows := [
-      { usage := ["claim reserve <machine|here> <cores> [--mem G]"],
+      { usage := ["claim reserve <machine|here> <cores> [--mem SIZE]"],
         summary := ["the part of the machine kept for you, now: claims wait for the rest;",
                     "states the whole reservation, so `reserve here 0` lifts it"] }] },
-  { name := "help", run := none,
+  { name := "help", flags := { tail := .after 1 }, run := none,
     rows := [
       { usage := ["claim --skill"],
         summary := ["prints a manual for agents: when to run a command under claim, how, and what",
@@ -57,16 +70,13 @@ def table : List Command := [
                     "first executable claim-<name> on PATH ([a-z0-9-]+), its output, input and",
                     "exit code as they are, with the same environment; a plugin never replaces a",
                     "command here; claim -h lists the plugins on PATH"] }] },
-  { name := "off", run := some (computeCmd "off"),
-    rows := [
-      { usage := ["claim off|on <machine|here>"],
-        summary := ["refuses every claim / allows them again (on also ends a drain)"] }] },
-  { name := "on", run := some (computeCmd "on") },
-  { name := "version", run := some versionCmd,
+  { name := "off", rows := [offOnRow], run := some (switchCmd "off") },
+  { name := "on", rows := [offOnRow], run := some (switchCmd "on") },
+  { name := "version", flags := { bare := ["--json"] }, run := some versionCmd,
     rows := [
       { usage := ["claim version [--json]"],
         summary := ["claim's version and its wire version (--version: the same)"] }] },
-  { name := "drain", run := some drainCmd,
+  { name := "drain", flags := { valued := ["--deadline", "--grace", "--poll", "--as"], bare := ["--json"] }, run := some drainCmd,
     rows := [
       { usage := ["claim drain <machine|here> [--deadline D] [--grace D] [--poll D] [--json]"],
         summary := ["turns the machine off, with its drain and deadline in its ledger (claim",
@@ -80,9 +90,11 @@ def table : List Command := [
                     "as do claims still held after KILL. Progress goes to stderr, --poll is how",
                     "often it looks (1s)"] }] },
   { name := "run", run := some runCmd,
+    flags := { valued := sizeFlags ++ ["--claim", "--dir"], bare := ["--no-nice", "--no-limit", "--keep", "--detach", "--json"],
+               tail := .dashes },
     rows := [
-      { usage := ["claim run [--on M|any] [--claim ID[@M] [--keep] [--ttl D]] [--dir D] [--detach] [--cores N|all] [--mem SIZE]",
-                  "          [--est S] [--who NAME] [--poll D] [--steady D] [--no-nice] [--no-limit] [--json] -- <cmd…>"],
+      { usage := ["claim run [--on M|any] [--claim ID[@M] [--keep] [--ttl D]] [--dir DIR] [--detach] [--cores N|all] [--mem SIZE]",
+                  "          [--est D] [--who NAME] [--poll D] [--steady D] [--no-nice] [--no-limit] [--json] -- <cmd…>"],
         summary := ["claims here (the settings' cores and mem, by default 2 cores, 2G), waits,",
                     "runs the command at the lowest priority (--no-nice: not) and, where a",
                     "systemd user scope works, held to the claimed memory (--no-limit: not),",
@@ -90,7 +102,7 @@ def table : List Command := [
                     "In the command's words {cores}, {mem} (MiB) and {claim} are the granted",
                     "claim's; {{ and }} are braces. A default over the cap is lowered to",
                     "it; memory that unclaimed use keeps short for --steady (2m)",
-                    "lowers a default and refuses a --mem. --est S (seconds the job takes) lets",
+                    "lowers a default and refuses a --mem. --est D (how long the job takes) lets",
                     "it start before older waiters that cannot start sooner. --cores all: the",
                     "whole machine, alone (no --mem). --poll D: how often it asks (5s).",
                     "The command and claim run both hold the claim; a TERM or HUP sent to",
@@ -105,14 +117,14 @@ def table : List Command := [
                     "apart, its output kept; prints the job's id (JOB@M on another machine),",
                     "which is its own: a claim kept for several --detach runs has a job each;",
                     "--json (only with --detach): {v,machine,claim,job}"] }] },
-  { name := "take", run := some takeCmd,
+  { name := "take", flags := { valued := sizeFlags ++ ["--id"], bare := ["--no-wait", "--json"] }, run := some takeCmd,
     rows := [
-      { usage := ["claim take [--on M|any] [--cores N|all] [--mem SIZE] [--est S] [--ttl D] [--who NAME] [--id ID] [--no-wait] [--json]"],
+      { usage := ["claim take [--on M|any] [--cores N|all] [--mem SIZE] [--est D] [--ttl D] [--who NAME] [--id ID] [--no-wait] [--json]"],
         summary := ["claims as run does and holds the claim for --ttl (15m) with no process:",
                     "prints `here <id>`. --no-wait: one try, which leaves a ticket where it",
                     "waits (the same --id keeps its place): prints `<state> <id>`, the state",
                     "waiting, never or off (255), or `here <id>` when granted"] }] },
-  { name := "renew", run := some fun h => claimOp h "renew",
+  { name := "renew", flags := { valued := ["--ttl"] }, run := some fun h => claimOp h "renew",
     rows := [
       { usage := ["claim renew ID[@M] [--ttl D]"],
         summary := ["times the claim for --ttl (15m) from now"] }] },
@@ -120,23 +132,25 @@ def table : List Command := [
     rows := [
       { usage := ["claim drop ID[@M]"],
         summary := ["ends the claim (1: there is none)"] }] },
-  { name := "wait", run := some waitCmd,
+  { name := "wait", flags := { valued := ["--poll"], bare := ["--json"] }, run := some waitCmd,
     rows := [
-      { usage := ["claim wait JOB[@M] [--json]"],
+      { usage := ["claim wait JOB[@M] [--poll D] [--json]"],
         summary := ["waits for a detached job; exits with its code, as often as it is asked",
                     "(a record stays a week); 255 when it was lost (its supervisor and process",
                     "group ended without one; one that outlives its supervisor is waited for);",
-                    "JSON {v,state: exited|drained|lost,rc}"] }] },
-  { name := "log", run := some logCmd,
+                    "JSON {v,state: exited|drained|lost,rc}. --poll D: how often it looks (200ms),",
+                    "on another machine how long it waits to ask again when the connection drops"] }] },
+  { name := "log", flags := { valued := ["--from"], bare := ["-f"] }, run := some logCmd,
     rows := [
       { usage := ["claim log JOB[@M] [-f] [--from N]"],
         summary := ["a detached job's output (from byte N); -f: followed until the job ends"] }] },
-  { name := "op", run := some opCmd,
+  { name := "op", flags := { tail := .after 1 }, header := some opHeader, run := some opCmd,
     rows := [
-      { usage := ["claim op <machine|here> <try|drop|hold|unhold|held|renew|ls|cap|reserve|off|on> <args…>"],
+      { usage := ["claim op <machine|here> <try|drop|hold|unhold|held|renew|ls|cap|reserve|off|on|drain|draining|stop> <args…>"],
         summary := ["a ledger op, its output as is after a first line `claim-op 3` (exit 1:",
                     "failed or no answer, 2: bad args, 3: no such claim)"] }] },
-  { name := "supervise", run := some superviseCmd }]
+  { name := "supervise", run := some superviseCmd,
+    flags := { valued := ["--id", "--job", "--mem", "--ttl", "--unit"], bare := ["--keep"], tail := .dashes } }]
 
 /-- The commands that are claim's own: a plugin of the same name is never run. -/
 def commands : List String := table.map (·.name)
@@ -164,10 +178,13 @@ def help : String := "\n".intercalate <|
   ["claim: sized claims on a machine's cores and memory (ledger: $XDG_STATE_HOME/claim, else",
    "~/.local/state/claim; settings: --config FILE, else $XDG_CONFIG_HOME/claim/config.toml, else ~/.config/claim/config.toml)",
    ""] ++
-  (table.flatMap (·.rows)).flatMap Row.lines ++
+  (table.flatMap (·.rows)).eraseDups.flatMap Row.lines ++
   ["",
-   "Every command takes --config FILE. A machine is `here` or one the settings name (`machines`, [machine.NAME] tables); an op",
-   "on one runs `<transport> <remote> op here --wire 3 …`, by default",
+   "D is a duration: a count with ms, s, m or h, a bare count being seconds (90, 1500ms, 10m), rounded up to whole seconds",
+   "where seconds are meant. SIZE is a number with K, M or G (powers of 1024), a bare number being G (8, 512M, 1.5G).",
+   "Every command takes --config FILE and --wire VERSION (a caller's other wire is refused) anywhere before -- (op: before",
+   "its op); a plugin's words are its own. A machine is `here` or one the settings name (`machines`, [machine.NAME] tables);",
+   "an op on one runs `<transport> <remote> op here --wire 3 …`, by default",
    "`ssh -o BatchMode=yes -o ConnectTimeout=5 NAME claim op here --wire 3 …`."]
 
 /-- The help, then the plugins on PATH. -/
@@ -180,22 +197,52 @@ def helpWithPlugins (h : Host IO) : IO Unit := do
     h.out "Plugins (an executable claim-<name> on PATH is run by claim <name> …; claim help <name> runs claim-<name> --help):"
     for (n, p) in ps do h.out s!"  {n}  {p}"
 
-/-- `claim help <name>`: a command's help, or its plugin's own. -/
+/-- `claim help <name>`: a command's rows (the whole help for one that has none), or its plugin's own help. -/
 def helpFor (h : Host IO) (name : String) : ExceptT UInt32 IO UInt32 := do
-  if commands.contains name then h.out help; return 0
+  if let some c := table.find? (·.name == name) then
+    if c.rows.isEmpty then h.out help else for l in c.rows.flatMap Row.lines do h.out l
+    return 0
   match (← h.plugins).lookup name with
   | some p => (h.exec p ["--help"] : IO _)
   | none => bad h s!"no command or plugin {name}"
 
+/-- `claim help [NAME]`: the help, or one command's or plugin's. -/
+def helpCmd (h : Host IO) (i : Invocation) : ExceptT UInt32 IO UInt32 := do
+  match i.pos with
+  | name :: _ => helpFor h name
+  | [] => helpWithPlugins h; return 0
+
+/-- A command's usage, for its errors: the usage of each of its rows on a line. -/
+def Command.usage (c : Command) : String :=
+  "usage: " ++ "\n       ".intercalate (c.rows.map fun r => " ".intercalate (r.usage.map strip))
+
+/-- Runs command `c` on its words, read once: its flags as it declares them and the global ones, wherever they stand before
+the words it passes on. Words that do not read, or a `--wire` other than this claim's, are refused before the command runs
+(after `c`'s header). -/
+def Command.invoke (c : Command) (h : Host IO) (words : List String) : ExceptT UInt32 IO UInt32 := do
+  let l ← match Args.parse { c.flags with valued := c.flags.valued ++ GLOBAL } words with
+    | .ok l => pure l
+    | .error e => do
+      if let some hd := c.header then h.out hd
+      bad h e
+  if let some v := l.flags.get "--wire" then
+    if v != toString PROTOCOL then
+      if let some hd := c.header then h.out hd
+      h.err s!"claim: the caller speaks wire {v}, this claim speaks wire {PROTOCOL}"
+      throw 2
+  let i : Invocation := { pos := l.pos, flags := l.flags.filter (!GLOBAL.contains ·.1), tail := l.tail,
+                          config := l.flags.get "--config", usage := c.usage }
+  match c.run with
+  | some run => run h i
+  | none => helpCmd h i
+
 /-- `claim <name> …` for a first word that is no command of claim's: a machine of the settings (or here) is shown, else the
-plugin `claim-<name>` on PATH runs with the rest of the words, its exit code claim's; else it is a usage error. -/
+plugin `claim-<name>` on PATH runs with the rest of the words as they are, its exit code claim's; else it is a usage error. -/
 def named (h : Host IO) (name : String) (args : List String) : ExceptT UInt32 IO UInt32 := do
   let flag := (args.dropWhile (· != "--config")).drop 1 |>.head?
   let file ← (loadFile h flag : IO _)
   let machines := match file with | .ok f => (Config.resolve f.parsed {} none).machines | .error _ => []
-  if name == "here" || machines.contains name then
-    compute h args
-    return 0
+  if name == "here" || machines.contains name then return ← showCommand.invoke h args
   let plugins ← if okPluginName name then (h.plugins : IO _) else pure []
   match plugins.lookup name with
   | some p => (h.exec p (args.drop 1) : IO _)

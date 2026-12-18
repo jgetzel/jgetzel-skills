@@ -84,24 +84,20 @@ def remoteRun (h : Host IO) (r : Request) (fl : Args.Flags) (m id : String) (cmd
   relayLog h there m jid true r.s.pollMs.toNat
   return ← (ended h s!"{jid}@{m}" (← remoteWait h there m jid r.s.pollMs.toNat) false : IO _)
 
-/-- `claim run [--on M|any] [--claim ID[@M]] [--keep] [--ttl D] [--dir D] [--detach] [--cores N|all] [--mem SIZE] [--est S]
-[--who NAME] [--poll D] [--steady D] [--no-nice] [--no-limit] [--config FILE] -- cmd…`. With `--claim`, the command runs
+/-- `claim run [--on M|any] [--claim ID[@M]] [--keep] [--ttl D] [--dir DIR] [--detach] [--cores N|all] [--mem SIZE] [--est D]
+[--who NAME] [--poll D] [--steady D] [--no-nice] [--no-limit] -- cmd…`. With `--claim`, the command runs
 under that claim, which this process and the job then hold; inside a claim an ancestor holds here, it runs in that one.
 Either way it neither claims nor waits, and drops the claim at the end only when no other process holds it (`--keep`:
 times it for `--ttl`). On another machine the command runs detached there and is followed from here. -/
-def runCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 := do
-  let (opts, cmd) := (args.takeWhile (· != "--"), (args.dropWhile (· != "--")).drop 1)
-  let usage := "usage: claim run [--on M|any] [--claim ID[@M]] [--keep] [--ttl D] [--dir D] [--detach] [--cores N|all] [--mem SIZE] [--est S] [--who NAME] [--poll D] [--steady D] [--no-nice] [--no-limit] [--json] [--config FILE] -- <cmd…>"
-  if cmd.isEmpty then bad h usage
-  let (pos, fl) ← orBad h (Args.parse (sizeFlags ++ ["--claim", "--dir"]) ["--no-nice", "--no-limit", "--keep", "--detach", "--json"]
-    opts ([], []))
-  wireCheck h fl
-  if let p :: _ := pos then bad h s!"unexpected {p} before --"
+def runCmd (h : Host IO) (i : Invocation) : ExceptT UInt32 IO UInt32 := do
+  let (fl, cmd) := (i.flags, i.tail)
+  if cmd.isEmpty then bad h i.usage
+  if let p :: _ := i.pos then bad h s!"unexpected {p} before --"
   if fl.has "--keep" && !fl.has "--claim" then bad h "--keep: only with --claim"
   if fl.has "--json" && !fl.has "--detach" then bad h "--json: only with --detach (otherwise the job's own output is what is printed)"
   if fl.has "--claim" && (fl.has "--on" || fl.has "--cores" || fl.has "--mem" || fl.has "--est") then
     bad h "--claim: the claim's own size and machine; no --on, --cores, --mem or --est"
-  let r ← request h fl
+  let r ← request h i
   let cands ← orDie h (r.f.candidates (fl.get "--on"))
   let claimRef ← match fl.get "--claim" with
     | some x => do pure (some (← orBad h (r.f.ref x)))
@@ -157,13 +153,12 @@ def runCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 := do
   under id got gotMem false false
 
 /-- `claim supervise --id CLAIM --job JOB --mem KIB --ttl S [--unit U] [--keep] -- argv…`: a detached job's supervisor (`detachJob`). -/
-def superviseCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 := do
-  let (opts, argv) := (args.takeWhile (· != "--"), (args.dropWhile (· != "--")).drop 1)
-  let (_, fl) ← orBad h (Args.parse ["--id", "--job", "--mem", "--ttl", "--unit"] ["--keep"] opts ([], []))
+def superviseCmd (h : Host IO) (i : Invocation) : ExceptT UInt32 IO UInt32 := do
+  let (fl, argv) := (i.flags, i.tail)
   let some id := fl.get "--id" | bad h "supervise: no --id"
   let some job := fl.get "--job" | bad h "supervise: no --job"
   let mem ← orBad h (Args.count0 "--mem" ((fl.get "--mem").getD "0"))
-  let ttl ← orBad h (Args.count "--ttl" ((fl.get "--ttl").getD (toString Ledger.TIMED)))
+  let ttl := (← orBad h (fl.opt "--ttl" Args.duration)).getD Ledger.TIMED
   let note := Jobs.note h.dir job
   let h := { h with err := note }
   let pid := (← IO.Process.getPID).toNat

@@ -7,6 +7,35 @@ store, lock and jobs in the test's dir), and the built `claim` where a test need
 namespace Claims.Tests.Cli
 open Claims Claims.Tests
 
+#guard (Args.duration "--ttl" "90").toOption == some 90
+#guard (Args.duration "--ttl" "10m").toOption == some 600
+#guard (Args.duration "--ttl" "1500ms").toOption == some 2
+#guard (Args.duration "--ttl" "2h").toOption == some 7200
+#guard (Args.duration "--ttl" "0").toOption == none
+#guard (Args.duration "--ttl" "5x").toOption == none
+#guard (Args.duration "--ttl" "-5").toOption == none
+#guard (Args.duration0 "--steady" "0").toOption == some 0
+#guard (Args.durationMs "--poll" "1500ms").toOption == some 1500
+#guard (Args.durationMs "--poll" "2").toOption == some 2000
+#guard (Args.durationMs "--poll" "0ms").toOption == none
+#guard (Args.size "--mem" "512M").toOption == some 524288
+#guard (Args.size "--mem" "1.5").toOption == some 1572864
+#guard (Args.size "--mem" "100K").toOption == some 100
+#guard (Args.size "--mem" "0").toOption == none
+#guard (Args.size "--mem" "lots").toOption == none
+#guard (Args.size0 "--mem" "0").toOption == some 0
+#guard (Args.parse { valued := ["--a"], bare := ["--b"] } ["x", "--a", "1", "--b", "y", "--a", "2"]).toOption ==
+  some ⟨["x", "y"], [("--a", some "2"), ("--b", none), ("--a", some "1")], []⟩
+#guard (Args.parse { valued := ["--a"], tail := .dashes } ["--a", "1", "--", "--a", "x"]).toOption ==
+  some ⟨[], [("--a", some "1")], ["--a", "x"]⟩
+#guard (Args.parse { valued := ["--a"], tail := .after 1 } ["--a", "1", "m", "--a", "2", "op", "--a", "x"]).toOption ==
+  some ⟨["m"], [("--a", some "2"), ("--a", some "1")], ["op", "--a", "x"]⟩
+#guard (Args.parse {} ["--"]).toOption == none
+#guard (Args.parse { valued := ["--a"] } ["--a"]).toOption == none
+#guard commandWord ["--config", "f", "run", "--", "x"] == some ("run", ["--config", "f", "--", "x"])
+#guard commandWord ["--who", "run", "run", "--", "x"] == some ("run", ["--who", "run", "--", "x"])
+#guard commandWord ["--json", "--", "run"] == none
+
 /-- A `run` polling every 200 ms, with `steady` as the memory wait. -/
 def quick (args : List String) (steady : Int) : List String :=
   match args with
@@ -499,6 +528,90 @@ def test_claim_show_says_whether_memory_is_enforced_there (t : T) : IO Unit := d
   has j "\"scoped\":{"; has j "\"limit_mem_kb\":16777216,\"mem_enforced\":true,\"ncpu\":8"
   has j "\"mem_enforced\":false"
   has j "\"mem_enforced\":null"
+
+/-- `--config FILE` and `--wire VERSION` stand anywhere before the words a command passes on: before the command, after it
+and after its positionals, every command reads the one and refuses another wire; after `--`, or from `op`'s op on, they are
+the job's or the op's own words. -/
+def test_claim_global_flags_anywhere_before_the_tail (t : T) : IO Unit := do
+  let w ← World.new t
+  let missing := t.d ++ "/missing.toml"
+  let lines : List (List String × List Nat) := [
+    (["show"], [0, 1]), (["here"], [0, 1]), (["cap", "here", "--cores", "2"], [0, 1, 2, 4]), (["reserve", "here", "1"], [0, 1, 2, 3]),
+    (["off", "here"], [0, 1, 2]), (["on", "here"], [0, 1, 2]), (["version"], [0, 1]), (["run", "--cores", "1", "--", "true"], [0, 1, 3]),
+    (["take", "--id", "k"], [0, 1, 3]), (["renew", "k"], [0, 1, 2]), (["drop", "k"], [0, 1, 2]), (["wait", "j"], [0, 1, 2]),
+    (["log", "j"], [0, 1, 2]), (["drain", "here"], [0, 1, 2]), (["op", "laptop", "ls"], [0, 1, 2])]
+  for (args, spots) in lines do
+    for k in spots do
+      let at' (g : List String) := args.take k ++ g ++ args.drop k
+      if args != ["version"] then
+        let r ← claim w (at' ["--config", missing])
+        eq r.code 1 s!"{at' ["--config", missing]}"; has r.stderr s!"{missing}: no such file"
+      let r ← claim w (at' ["--wire", "1"])
+      eq r.code 2 s!"{at' ["--wire", "1"]}"; has r.stderr "the caller speaks wire 1, this claim speaks wire 3"
+      eq r.stdout (if args.head? == some "op" then "claim-op 3\n" else "")
+  eq (← claim w ["--wire", "3", "version"]).stdout s!"claim {VERSION} (wire 3)\n"
+  let r ← claim w ["op", "here", "--bogus", "ls"]
+  eq r.code 2; eq r.stdout "claim-op 3\n"; has r.stderr "unknown option --bogus"
+  put (t.d ++ "/other.toml") "cores = 4\n"
+  let size := ["sh", "-c", "echo {cores}"]
+  for args in [["--config", t.d ++ "/other.toml", "run", "--"] ++ size, ["run", "--config", t.d ++ "/other.toml", "--"] ++ size,
+      ["--wire", "3", "run", "--wire", "3", "--config", t.d ++ "/other.toml", "--"] ++ size] do
+    eq (← claim w args).stdout "4\n"
+  let r ← claim w ["run", "--cores", "1", "--", "echo", "--config", "x", "--wire", "9"]
+  eq r.code 0; eq r.stdout "--config x --wire 9\n"
+  farConfig t ["laptop"]
+  for args in [["--config", t.d ++ "/.config/claim/config.toml", "op", "laptop"], ["op", "--wire", "3", "laptop"], ["op", "laptop", "--wire", "3"]] do
+    let r ← claim w (args ++ ["try", "x", "1", "1024", "-", "t", "60", "who", "tool", "--config", "y", "--wire", "9"])
+    eq r.code 0; eq (splitlines r.stdout) ["claim-op 3", "ok 1 1024"]
+    has (← readF [t.d, "far", "laptop", "claim", "ledger"]) " who tool --config y --wire 9\n"
+    eq (← claim w ["op", "laptop", "drop", "x"]).code 0
+
+/-- Every duration reads alike (a count with ms, s, m or h, a bare count being seconds, rounded up where seconds are meant),
+and every size alike (a number with K, M or G, a bare one being G). -/
+def test_claim_durations_and_sizes_read_alike (t : T) : IO Unit := do
+  let w ← World.new t
+  eq (← claim w ["take", "--id", "a", "--ttl", "90", "--est", "10m"]).code 0
+  has ("\n".intercalate (← rows w "c")) "c a 2 2097152 t1000090 1000000 ~600 "
+  eq (← claim w ["take", "--id", "b", "--ttl", "1500ms", "--est", "90"]).code 0
+  has ("\n".intercalate (← rows w "c")) "c b 2 2097152 t1000002 1000000 ~90 "
+  eq (← claim w ["renew", "a", "--ttl", "2"]).code 0
+  has ("\n".intercalate (← rows w "c")) "c a 2 2097152 t1000002 "
+  for (flag, v) in [("--ttl", "0"), ("--est", "0"), ("--mem", "0"), ("--poll", "0")] do
+    eq (← claim w ["take", "--id", "z", flag, v]).code 2 s!"{flag} {v}"
+  eq (← claim w ["wait", "nojob", "--poll", "0"]).code 2
+  let r ← claim w ["take", "--id", "z", "--ttl", "5x"]
+  eq r.code 2; has r.stderr "--ttl: not a duration (a count with ms, s, m or h; a bare count is seconds): 5x"
+  eq (← claim w ["run", "--steady", "90", "--poll", "1", "--cores", "1", "--", "true"]).code 0
+  eq (← claim w ["cap", "here", "--mem", "512M"]).code 0
+  has (← claim w ["--json", "here"]).stdout "\"cap_mem_kb\":524288"
+  eq (← claim w ["cap", "here", "--mem", "1.5"]).code 0
+  has (← claim w ["--json", "here"]).stdout "\"cap_mem_kb\":1572864"
+  let r ← claim w ["cap", "here", "--mem", "0"]
+  eq r.code 2; has r.stderr "--mem: under 1K: 0"
+  eq (← claim w ["cap", "here", "--mem", "all"]).code 0
+  eq (← claim w ["reserve", "here", "1", "--mem", "512M"]).code 0
+  has (← claim w ["--json", "here"]).stdout "\"reserve_mem_kb\":524288"
+  eq (← claim w ["reserve", "here", "0", "--mem", "0"]).code 0
+  has (← claim w ["--json", "here"]).stdout "\"reserve_mem_kb\":0"
+  for x in ["a", "b"] do discard <| claim w ["drop", x]
+  let r ← claim w ["drain", "here", "--deadline", "90", "--grace", "5", "--poll", "1", "--json"]
+  eq r.code 0; has r.stdout "\"deadline\":1000090"
+
+/-- `claim help NAME` prints that command's rows, and a command's usage error its rows' usage. -/
+def test_claim_help_of_a_command_and_usage_errors (t : T) : IO Unit := do
+  let w ← World.new t
+  let r ← claim w ["help", "cap"]
+  eq r.code 0; eq r.stdout "  claim cap <machine|here> [--cores N|all] [--mem SIZE|all]   the most that claims may take (all: no cap)\n"
+  eq (← claim w ["help", "on"]).stdout (← claim w ["help", "off"]).stdout
+  has (← claim w ["help", "on"]).stdout "claim off|on <machine|here>"
+  eq ((← claim w ["help"]).stdout.splitOn "claim off|on").length 2
+  has (← claim w ["help"]).stdout "|off|on|drain|draining|stop> <args…>"
+  for (args, usage) in [(["wait"], "claim: usage: claim wait JOB[@M] [--poll D] [--json]\n"),
+      (["drop", "a", "b"], "claim: usage: claim drop ID[@M]\n"), (["cap"], "claim: usage: claim cap <machine|here> [--cores N|all] [--mem SIZE|all]\n"),
+      (["op", "here"], "claim: usage: claim op <machine|here> <try|drop|hold|unhold|held|renew|ls|cap|reserve|off|on|drain|draining|stop> <args…>\n"),
+      (["run", "--cores", "1"], "claim: usage: claim run [--on M|any] [--claim ID[@M] [--keep] [--ttl D]] [--dir DIR] [--detach] [--cores N|all] [--mem SIZE] [--est D] [--who NAME] [--poll D] [--steady D] [--no-nice] [--no-limit] [--json] -- <cmd…>\n")] do
+    let r ← claim w args
+    eq r.code 2 s!"{args}"; eq r.stderr usage
 
 def tests : List Case := tests%
 

@@ -12,6 +12,10 @@ open Claims Claims.Tests Claims.Tests.Cli Claims.Tests.Job
 #guard (Drain.parseWhen "90s").toOption == some (.after 90)
 #guard (Drain.parseWhen "1500ms").toOption == some (.after 2)
 #guard (Drain.parseWhen "0s").toOption == some (.after 0)
+#guard (Drain.parseWhen "90").toOption == some (.after 90)
+#guard (Drain.When.after 90).arg == "90s"
+#guard ((Drain.parseWhen "7:05").toOption.map (·.arg)) == some "7:05"
+#guard ((Drain.parseWhen "23:59").toOption.map (·.arg)) == some "23:59"
 #guard (Drain.parseWhen "07:30").toOption == some (.clock 27000)
 #guard (Drain.parseWhen "7:30").toOption == some (.clock 27000)
 #guard (Drain.parseWhen "23:59").toOption == some (.clock 86340)

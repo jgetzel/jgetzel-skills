@@ -11,14 +11,13 @@ def granted (json : Bool) (state : Option String) (mach : Option String) (id : S
       [("machine", .str (nameOf mach)), ("id", .str id), ("cores", .int c), ("mem_kb", .int m), ("expires", .int expires)])).compress
   else s!"{nameOf mach} {id}"
 
-/-- `claim take [--on M|any] [--cores N|all] [--mem G] [--est S] [--ttl D] [--who W] [--id ID] [--no-wait] [--json]`: a
+/-- `claim take [--on M|any] [--cores N|all] [--mem SIZE] [--est D] [--ttl D] [--who W] [--id ID] [--no-wait] [--json]`: a
 claim held by no process, alive for `--ttl` (15m) from its grant. `--no-wait`: one try on each machine, leaving a ticket
 where it waits. -/
-def takeCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 := do
-  let (pos, fl) ← orBad h (Args.parse (sizeFlags ++ ["--id"]) ["--no-wait", "--json"] args ([], []))
-  wireCheck h fl
-  if let p :: _ := pos then bad h s!"unexpected {p}"
-  let r ← request h fl
+def takeCmd (h : Host IO) (i : Invocation) : ExceptT UInt32 IO UInt32 := do
+  let fl := i.flags
+  if let p :: _ := i.pos then bad h s!"unexpected {p}"
+  let r ← request h i
   let cands ← orDie h (r.f.candidates (fl.get "--on"))
   let pid := (← IO.Process.getPID).toNat
   let who := fl.get "--who" |>.getD "take"
@@ -42,17 +41,10 @@ def takeCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 := do
   return 0
 
 /-- `claim renew ID[@M] [--ttl D]` and `claim drop ID[@M]`. -/
-def claimOp (h : Host IO) (verb : String) (args : List String) : ExceptT UInt32 IO UInt32 := do
-  let (pos, fl) ← orBad h (Args.parse ["--ttl", "--config"] [] args ([], []))
-  let [x] := pos | bad h s!"usage: claim {verb} ID[@M]{if verb == "renew" then " [--ttl D]" else ""}"
-  if verb == "drop" && fl.has "--ttl" then bad h "drop: no --ttl"
-  let ttl ← match fl.get "--ttl" with
-    | some d => do
-      let s ← orBad h (Config.secondsOf "--ttl" d)
-      if s < 1 then bad h "--ttl: at least a second"
-      pure s
-    | none => pure Ledger.TIMED
-  let f ← readFile h (fl.get "--config")
+def claimOp (h : Host IO) (verb : String) (i : Invocation) : ExceptT UInt32 IO UInt32 := do
+  let [x] := i.pos | bad h i.usage
+  let ttl := (← orBad h (i.flags.opt "--ttl" Args.duration)).getD Ledger.TIMED
+  let f ← readFile h i.config
   let (id, mach) ← orBad h (f.ref x)
   let r ← (callReply h (f.via {}) mach (if verb == "drop" then ["drop", id] else ["renew", id, toString ttl]) : IO _)
   if r.code == 3 then die h s!"no claim {id} on {nameOf mach}"

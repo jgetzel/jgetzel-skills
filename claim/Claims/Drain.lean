@@ -15,7 +15,7 @@ inductive When
   | clock (secOfDay : Nat)
   deriving BEq, Repr
 
-/-- `10m`, `90s`, `1h` (a duration) or `HH:MM`. -/
+/-- A duration (`10m`, `90`, `1h`) or `HH:MM`. -/
 def parseWhen (x : String) : Except String When :=
   match (strip x).splitOn ":" with
   | [hh, mm] =>
@@ -24,11 +24,12 @@ def parseWhen (x : String) : Except String When :=
       if (hh.length == 1 || hh.length == 2) && mm.length == 2 && h < 24 && m < 60 then .ok (.clock (h * 3600 + m * 60))
       else .error s!"--deadline: not a time HH:MM: {x}"
     | _, _ => .error s!"--deadline: not a time HH:MM: {x}"
-  | _ => (Args.durationMs "--deadline" x (zero := true)).map fun ms => .after ((ms + 999) / 1000)
+  | _ => (Args.duration0 "--deadline" x).map .after
 
-/-- A duration in whole seconds, rounded up. -/
-def parseSeconds (what x : String) : Except String Int :=
-  (Args.durationMs what x (zero := true)).map fun ms => (ms + 999) / 1000
+/-- The `--deadline` that says `w` to another claim: seconds, or `HH:MM`. -/
+def When.arg : When → String
+  | .after s => s!"{s}s"
+  | .clock t => s!"{t / 3600}:{if t % 3600 / 60 < 10 then "0" else ""}{t % 3600 / 60}"
 
 /-- The seconds into the day of `HH:MM:SS`. -/
 def parseTimeOfDay (s : String) : Option Nat :=
@@ -152,27 +153,22 @@ namespace Claims
 
 /-- `claim drain M [--deadline D] [--grace D] [--poll D] [--json]`: runs on `M` itself, through its transport when it is another
 machine, and prints what it did once the machine's claims are gone. -/
-def drainCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 := do
-  let (pos, fl) ← orBad h (Args.parse ["--deadline", "--grace", "--poll", "--config", "--wire", "--as"] ["--json"] args ([], []))
-  wireCheck h fl
-  let [n] := pos | bad h "usage: claim drain <machine|here> [--deadline D] [--grace D] [--poll D] [--json]"
+def drainCmd (h : Host IO) (i : Invocation) : ExceptT UInt32 IO UInt32 := do
+  let fl := i.flags
+  let [n] := i.pos | bad h i.usage
   let name := (fl.get "--as").getD n
-  let f ← readFile h (fl.get "--config")
+  let f ← readFile h i.config
   let target ← orDie h (f.target n)
-  let deadlineArg := (fl.get "--deadline").getD "10m"
-  let graceArg := (fl.get "--grace").getD "30s"
-  let when_ ← orBad h (Drain.parseWhen deadlineArg)
-  let grace ← orBad h (Drain.parseSeconds "--grace" graceArg)
-  let pollMs ← match fl.get "--poll" with
-    | some p => do pure (← orBad h (Args.durationMs "--poll" p)).toNat
-    | none => pure 1000
+  let when_ ← orBad h (Drain.parseWhen ((fl.get "--deadline").getD "10m"))
+  let grace := (← orBad h (fl.opt "--grace" Args.duration0)).getD 30
+  let pollMs := ((← orBad h (fl.opt "--poll" Args.durationMs)).getD 1000).toNat
   let json := fl.has "--json"
   let report (r : Drain.Result) : IO Unit := h.out (if json then (r.json name).compress else r.text name)
   if let some m := target then
     let there ← orDie h (f.there {} m)
     let buf ← IO.mkRef ByteArray.empty
-    let argv := there (["drain", "here", "--wire", toString PROTOCOL, "--as", n, "--json", "--deadline", deadlineArg,
-      "--grace", graceArg, "--poll", toString pollMs ++ "ms"])
+    let argv := there (["drain", "here", "--wire", toString PROTOCOL, "--as", n, "--json", "--deadline", when_.arg,
+      "--grace", s!"{grace}s", "--poll", s!"{pollMs}ms"])
     let some code ← (h.stream argv fun b => buf.modify (·.append b) : IO _) | die h s!"{m}: the transport did not start"
     if code != 0 then
       die h s!"{m}: the drain ended with exit {code}; the machine stays off, and its deadline is enforced only while the drain runs"

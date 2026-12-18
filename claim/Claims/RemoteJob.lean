@@ -64,34 +64,33 @@ def ended (h : Host IO) (id : String) (st : Jobs.State) (json : Bool) : IO UInt3
   if let some w := why then h.err s!"claim: job {id} {w}"
   return code
 
-/-- `claim wait JOB[@M] [--json]`: waits for a detached job and exits with its code, as often as it is asked; a lost job (its
-supervisor and process group ended without a code) is 255. -/
-def waitCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 := do
-  let (pos, fl) ← orBad h (Args.parse ["--config", "--wire", "--poll"] ["--json"] args ([], []))
-  wireCheck h fl
-  let [x] := pos | bad h "usage: claim wait JOB[@M] [--json]"
-  let f ← readFile h (fl.get "--config")
+/-- `claim wait JOB[@M] [--poll D] [--json]`: waits for a detached job and exits with its code, as often as it is asked; a lost
+job (its supervisor and process group ended without a code) is 255. `--poll`: how often it looks here (200ms), or how long
+it waits to ask another machine again after a dropped connection (the settings' poll). -/
+def waitCmd (h : Host IO) (i : Invocation) : ExceptT UInt32 IO UInt32 := do
+  let [x] := i.pos | bad h i.usage
+  let poll ← orBad h (i.flags.opt "--poll" Args.durationMs)
+  let f ← readFile h i.config
   let (id, mach) ← orBad h (f.ref x)
-  let json := fl.has "--json"
+  let json := i.flags.has "--json"
   if let some m := mach then
-    let poll := (Config.resolve f.parsed {} none).pollMs.toNat
+    let poll := (poll.getD (Config.resolve f.parsed {} none).pollMs).toNat
     return ← (ended h x (← remoteWait h (← orDie h (f.there {} m)) m id poll) json : IO _)
   repeat
     match ← (Jobs.state h.procs h.dir id : IO _) with
     | .none => die h s!"no job {id} here"
-    | .running => h.sleep 200
+    | .running => h.sleep (poll.getD 200).toNat
     | .exited rc => return ← (ended h id (.exited rc) json : IO _)
     | .drained => return ← (ended h id .drained json : IO _)
     | .lost => return ← (ended h id .lost json : IO _)
   return NOT_RUN
 
 /-- `claim log JOB[@M] [-f] [--from N]`: a detached job's output (from byte N), `-f`: followed until the job ends. -/
-def logCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 := do
-  let (pos, fl) ← orBad h (Args.parse ["--config", "--wire", "--from"] ["-f"] args ([], []))
-  wireCheck h fl
-  let [x] := pos | bad h "usage: claim log JOB[@M] [-f] [--from N]"
-  let start ← orBad h (Args.count0 "--from" ((fl.get "--from").getD "0"))
-  let f ← readFile h (fl.get "--config")
+def logCmd (h : Host IO) (i : Invocation) : ExceptT UInt32 IO UInt32 := do
+  let fl := i.flags
+  let [x] := i.pos | bad h i.usage
+  let start := (← orBad h (fl.opt "--from" Args.count0)).getD 0
+  let f ← readFile h i.config
   let (id, mach) ← orBad h (f.ref x)
   if let some m := mach then
     relayLog h (← orDie h (f.there {} m)) m id (fl.has "-f") (Config.resolve f.parsed {} none).pollMs.toNat

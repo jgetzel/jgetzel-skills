@@ -40,6 +40,10 @@ def test_sizes_and_durations (_ : T) : IO Unit := do
   eq (← ok "steady = \"2m\"").steadyS (some 120)
   eq (← ok "steady = \"90s\"").steadyS (some 90)
   eq (← ok "steady = \"0s\"").steadyS (some 0)
+  eq (← ok "poll = \"5\"").pollMs (some 5000)
+  eq (← ok "poll = \"1500ms\"").pollMs (some 1500)
+  eq (← ok "steady = \"90\"").steadyS (some 90)
+  eq (← ok "steady = \"1500ms\"").steadyS (some 2)
 
 def test_arrays_span_lines (_ : T) : IO Unit := do
   let f ← ok (lines ["machines = [", "  \"a\", # first", "  'b',", "", "  \"c\",", "]", "cores = 3"])
@@ -81,10 +85,11 @@ def test_error_wrong_type (_ : T) : IO Unit := do
 
 def test_error_bad_values (_ : T) : IO Unit := do
   bad "cores = 0" "c.toml:1: cores: not a count: 0"
-  bad "mem = \"lots\"" "c.toml:1: mem: not a size (a number with K, M or G): lots"
-  bad "poll = \"5\"" "c.toml:1: poll: not a duration (a count with ms, s, m or h): 5"
-  bad "steady = \"1500ms\"" "c.toml:1: steady: not a whole number of seconds: 1500ms"
-  bad "poll = \"0s\"" "c.toml:1: poll: not a duration (a count with ms, s, m or h): 0s"
+  bad "mem = \"lots\"" "c.toml:1: mem: not a size (a number with K, M or G; a bare number is G): lots"
+  bad "mem = \"0\"" "c.toml:1: mem: under 1K: 0"
+  bad "poll = \"5x\"" "c.toml:1: poll: not a duration (a count with ms, s, m or h; a bare count is seconds): 5x"
+  bad "steady = \"soon\"" "c.toml:1: steady: not a duration (a count with ms, s, m or h; a bare count is seconds): soon"
+  bad "poll = \"0s\"" "c.toml:1: poll: not more than 0: 0s"
   bad "machines = [\"here\"]" "c.toml:1: machines: here names this machine"
   bad "[machine.here]" "c.toml:1: [machine.here]: here names this machine"
   bad "machines = [\"a\", \"v\"]" "c.toml:1: machines: v is the version in claim's JSON"
