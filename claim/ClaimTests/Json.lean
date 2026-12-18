@@ -7,13 +7,6 @@ import Lean.Data.Json
 namespace Claims.Tests.Json
 open Claims.Tests
 
-abbrev Gen := StateM UInt64
-
-def nat (n : Nat) : Gen Nat := do
-  let s := (← get) * 6364136223846793005 + 1442695040888963407
-  set s
-  return (s >>> 33).toNat % n
-
 def pick {α} [Inhabited α] (xs : Array α) : Gen α := return xs[(← nat xs.size)]?.getD default
 
 def chars : Array Char :=
@@ -228,7 +221,6 @@ def test_accessors (_ : T) : IO Unit := do
   eq ((j.get? "z").map (·.isNull)) (some true)
   eq ((Claims.Json.arr #[]).get? "a").isNone true
 
-def tests : List Case := [("emit_to_lean", test_emit_to_lean), ("lean_to_parse", test_lean_to_parse), ("floats", test_floats),
-  ("numbers", test_numbers), ("rejects", test_rejects), ("accepts", test_accepts), ("emit", test_emit), ("accessors", test_accessors)]
+def tests : List Case := tests% "test_"
 
 end Claims.Tests.Json

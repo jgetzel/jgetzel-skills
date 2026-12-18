@@ -91,12 +91,6 @@ def test_shapes_drain_and_version (t : T) : IO Unit := do
   eq (← claim w ["--version"]).stdout "claim 0.1.0 (wire 3)\n"
   eq (← claim w ["version", "x"]).code 2
 
-def tests : List Case := [
-  ("test_shapes_show", test_shapes_show),
-  ("test_shapes_show_far", test_shapes_show_far),
-  ("test_shapes_take", test_shapes_take),
-  ("test_shapes_run_detach", test_shapes_run_detach),
-  ("test_shapes_wait", test_shapes_wait),
-  ("test_shapes_drain_and_version", test_shapes_drain_and_version)]
+def tests : List Case := tests%
 
 end Claims.Tests.Shapes

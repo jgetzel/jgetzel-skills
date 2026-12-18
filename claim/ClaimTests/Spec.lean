@@ -10,15 +10,6 @@ them through the whole store; `cases_cover_the_rule` checks that the cases reach
 namespace Claims.Tests.Spec
 open Claims Claims.Admit Claims.Tests
 
-/-- A fixed-seed LCG (Knuth's MMIX constants): the same cases on every run. -/
-abbrev Gen := StateM UInt64
-
-/-- A draw in `0 .. n-1`. -/
-def nat (n : Nat) : Gen Nat := do
-  let s := (← get) * 6364136223846793005 + 1442695040888963407
-  set s
-  return (s >>> 33).toNat % n
-
 /-- A draw in `a .. b`. -/
 def range (a b : Int) : Gen Int := return a + (← nat (b - a + 1).toNat)
 
@@ -229,7 +220,6 @@ def test_store_try (t : T) : IO Unit := do
     unless rows (l.model (toSample m) m.now) == rows (Admit.after m r) do
       fail s!"try left {repr (rows (l.model (toSample m) m.now))}, the model {repr (rows (Admit.after m r))}\n  case {showCase m r}"
 
-def tests : List Case := [("cases_cover_the_rule", test_cases_cover_the_rule), ("store_oracle", test_store_oracle),
-  ("store_try", test_store_try)]
+def tests : List Case := tests% "test_"
 
 end Claims.Tests.Spec

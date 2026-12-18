@@ -93,10 +93,6 @@ def test_plugin_an_unknown_name_is_a_usage_error (t : T) : IO Unit := do
   discard <| script t "claim-nosuchthing" "echo ran\n"
   eq (← t.exec [b, "nosuchthing"]).stdout "ran\n"
 
-def tests : List Case := [
-  ("test_plugin_runs_with_args_and_exit_code", test_plugin_runs_with_args_and_exit_code),
-  ("test_plugin_cannot_shadow_a_command", test_plugin_cannot_shadow_a_command),
-  ("test_plugin_lookup", test_plugin_lookup),
-  ("test_plugin_an_unknown_name_is_a_usage_error", test_plugin_an_unknown_name_is_a_usage_error)]
+def tests : List Case := tests%
 
 end Claims.Tests.Plugin

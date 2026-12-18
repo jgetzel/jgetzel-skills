@@ -7,9 +7,6 @@ store, lock and jobs in the test's dir), and the built `claim` where a test need
 namespace Claims.Tests.Cli
 open Claims Claims.Tests
 
-/-- The `claim` next to claim-tests. -/
-def bin : IO String := return ((← IO.appPath).parent.getD ".").toString ++ "/claim"
-
 /-- A `run` polling every 200 ms, with `steady` as the memory wait. -/
 def quick (args : List String) (steady : Int) : List String :=
   match args with
@@ -22,18 +19,11 @@ def claim (w : World) (args : List String) (steady : Int := Config.defaultSteady
   let code ← Claims.cli w.host (quick args steady)
   return { stdout := ← w.out.get, stderr := ← w.err.get, code := code.toNat }
 
-/-- A ledger op here, as another process would make it. -/
-def op (w : World) (args : List String) : IO Ledger.Reply := runOp w.host args
-
-/-- The `ls` lines of a kind (`c` or `q`). -/
-def rows (w : World) (tag : String) : IO (List String) :=
-  return (splitlines (← claim w ["op", "here", "ls"]).stdout).filter (·.startsWith (tag ++ " "))
-
-/-- `claim run …` in the background: its world, whose `out` and `err` are its own, and its exit code to come. -/
-def bgRun (w : World) (args : List String) (steady : Int := Config.defaultSteadyS) : IO (World × Task (Except IO.Error UInt32)) := do
+/-- `claim args…` in-process in `w` in the background (a `run` as `quick`): its world, whose `out` and `err` are its own,
+and its exit code to come. -/
+def bg (w : World) (args : List String) : IO (World × Task (Except IO.Error UInt32)) := do
   let w ← w.fresh
-  let task ← IO.asTask (Claims.cli w.host (quick ("run" :: args) steady)) .dedicated
-  return (w, task)
+  return (w, ← IO.asTask (Claims.cli w.host (quick args Config.defaultSteadyS)) .dedicated)
 
 /-- Waits (100 ms steps, up to 20 s) for `p`. -/
 def until_ (p : IO Bool) : IO Unit := do
@@ -144,7 +134,7 @@ def test_claim_run_est_is_in_the_claim_line (t : T) : IO Unit := do
 def test_claim_run_waits_while_the_ledger_is_full (t : T) : IO Unit := do
   let w ← World.new t
   has (← op w ["try", "hog", "8", "1024", "-", "t", "60", "w", "cmd"]).out "ok 8"
-  let (r, task) ← bgRun w ["--cores", "2", "--", "echo", "ran"]
+  let (r, task) ← bg w ["run", "--cores", "2", "--", "echo", "ran"]
   until_ (saysErr r "waiting for room")
   IO.sleep 600
   eq (← IO.hasFinished task) false
@@ -157,14 +147,14 @@ time left. -/
 def test_claim_run_wait_line_names_what_the_head_waits_on (t : T) : IO Unit := do
   let w ← World.new t
   has (← op w ["try", "ci", "4", "1024", "-", "t", "60", "hpl-ci", "bisect"]).out "ok 4"
-  let (r, task) ← bgRun w ["--cores", "all", "--", "echo", "alone"]
+  let (r, task) ← bg w ["run", "--cores", "all", "--", "echo", "alone"]
   until_ (saysErr r "waiting for room: here: whole machine waits on hpl-ci (4 cores, no estimate, ")
   discard <| op w ["drop", "ci"]
   eq (← ended task) 0
   eq (strip (← r.out.get)) "alone"
   -- 4 busy cores no claim explains
   w.sample.set { IDLE with busy := 400 }
-  let (r, task) ← bgRun w ["--cores", "all", "--", "echo", "alone"]
+  let (r, task) ← bg w ["run", "--cores", "all", "--", "echo", "alone"]
   until_ (saysErr r "waiting for room: here: whole machine waits on 4.0 cores unclaimed use, yields in 10m")
   discard <| op w ["off"]
   eq (← ended task) 255
@@ -356,7 +346,7 @@ def test_claim_run_all_is_exclusive_and_refuses_mem (t : T) : IO Unit := do
   eq r.stdout "8 16384\n"
   -- held by a reservation: it waits, and runs when that is lifted
   discard <| claim w ["reserve", "here", "1"]
-  let (r, task) ← bgRun w ["--cores", "all", "--", "echo", "alone"]
+  let (r, task) ← bg w ["run", "--cores", "all", "--", "echo", "alone"]
   until_ (saysErr r "waiting for room")
   discard <| claim w ["reserve", "here", "0"]
   eq (← ended task) 0
@@ -387,7 +377,7 @@ def test_claim_run_short_of_memory_by_unclaimed_use (t : T) : IO Unit := do
   eq r.code 255; has r.stderr "under the 1.0G it could be lowered to"
   -- before the steady time: the wait line says what will happen and when
   availKb w 1572864
-  let (r, task) ← bgRun w ["--cores", "1", "--", "echo", "ran"]
+  let (r, task) ← bg w ["run", "--cores", "1", "--", "echo", "ran"]
   until_ (saysErr r "held by unclaimed memory use; younger jobs go first; unclaimed use leaves at most 1.5G with every claim ended: lowered to ")
   discard <| claim w ["off", "here"]
   eq (← ended task) 255
@@ -510,32 +500,6 @@ def test_claim_show_says_whether_memory_is_enforced_there (t : T) : IO Unit := d
   has j "\"mem_enforced\":false"
   has j "\"mem_enforced\":null"
 
-def tests : List Case := [
-  ("test_claim_help_and_op_from_the_binary", test_claim_help_and_op_from_the_binary),
-  ("test_claim_show_and_op", test_claim_show_and_op),
-  ("test_claim_show_says_whether_memory_is_enforced_there", test_claim_show_says_whether_memory_is_enforced_there),
-  ("test_claim_cap_off_on", test_claim_cap_off_on),
-  ("test_claim_run_holds_the_claim_while_it_runs", test_claim_run_holds_the_claim_while_it_runs),
-  ("test_claim_run_exits_with_the_commands_code", test_claim_run_exits_with_the_commands_code),
-  ("test_claim_run_a_missing_command_is_127", test_claim_run_a_missing_command_is_127),
-  ("test_claim_run_nothing_fits_is_255", test_claim_run_nothing_fits_is_255),
-  ("test_claim_run_at_the_lowest_priority_and_with_its_claim", test_claim_run_at_the_lowest_priority_and_with_its_claim),
-  ("test_claim_run_est_is_in_the_claim_line", test_claim_run_est_is_in_the_claim_line),
-  ("test_claim_run_waits_while_the_ledger_is_full", test_claim_run_waits_while_the_ledger_is_full),
-  ("test_claim_run_wait_line_names_what_the_head_waits_on", test_claim_run_wait_line_names_what_the_head_waits_on),
-  ("test_claim_run_a_failed_reading_is_asked_again", test_claim_run_a_failed_reading_is_asked_again),
-  ("test_claim_reserve_and_the_one_machine_view", test_claim_reserve_and_the_one_machine_view),
-  ("test_claim_ops_on_another_machine_run_claim_there", test_claim_ops_on_another_machine_run_claim_there),
-  ("test_claim_an_unknown_machine", test_claim_an_unknown_machine),
-  ("test_claim_a_different_protocol_version_is_refused", test_claim_a_different_protocol_version_is_refused),
-  ("test_claim_show_asks_every_machine_at_once", test_claim_show_asks_every_machine_at_once),
-  ("test_claim_settings_through_the_command_line", test_claim_settings_through_the_command_line),
-  ("test_claim_run_all_is_exclusive_and_refuses_mem", test_claim_run_all_is_exclusive_and_refuses_mem),
-  ("test_claim_run_short_of_memory_by_unclaimed_use", test_claim_run_short_of_memory_by_unclaimed_use),
-  ("test_claim_run_defaulted_cores_over_the_cap_are_lowered", test_claim_run_defaulted_cores_over_the_cap_are_lowered),
-  ("test_claim_run_sets_no_variables", test_claim_run_sets_no_variables),
-  ("test_claim_run_wraps_the_job_as_the_machine_allows", test_claim_run_wraps_the_job_as_the_machine_allows),
-  ("test_claim_run_reports_an_oom_kill_and_resets_the_scope", test_claim_run_reports_an_oom_kill_and_resets_the_scope),
-  ("test_claim_show_says_whether_memory_is_enforced_here", test_claim_show_says_whether_memory_is_enforced_here)]
+def tests : List Case := tests%
 
 end Claims.Tests.Cli

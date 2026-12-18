@@ -9,8 +9,10 @@ open Claims Claims.Tests Claims.Tests.Cli
 #guard Sample.ancestry (fun p => [(9, 7), (7, 3), (3, 1)].lookup p) 9 64 == [7, 3]
 #guard Sample.ancestry (fun p => [(9, 9)].lookup p) 9 64 == []
 
-/-- Whether a process runs. -/
-def alive (pid : Nat) : IO Bool := return (← IO.Process.output { cmd := "kill", args := #["-0", toString pid] }).exitCode == 0
+/-- Whether a process runs, as this OS's process table says (a zombie does not). -/
+def running (pid : Nat) : IO Bool := do
+  let some ps ← System.procs [pid] | fail "no process table"
+  return (ps.lookup pid).isSome
 
 /-- The `c` row of claim `id` as the built `claim` sees this machine's processes, or "". -/
 def row (t : T) (id : String) : IO String := do
@@ -47,8 +49,8 @@ def test_job_kill9_of_claim_run_keeps_the_claim_while_the_job_lives (t : T) : IO
     until_ do let r ← row t "x"; return subIn r s!"p{job}@" && subIn r s!"p{cr}@" && subIn r s!"p{p.pid}@"
     discard <| t.exec ["kill", "-9", toString p.pid, toString cr]
     discard <| p.wait
-    until_ do return !(← alive cr)
-    eq (← alive job) true
+    until_ do return !(← running cr)
+    eq (← running job) true
     has (← row t "x") s!"p{job}@"
     put (t.d ++ "/go") ""
     until_ do return (← row t "x").isEmpty
@@ -65,9 +67,9 @@ def test_job_term_to_claim_run_reaches_the_job (t : T) : IO Unit := do
     discard <| t.exec ["kill", "-9", toString p.pid]
     discard <| p.wait
     discard <| t.exec ["kill", "-TERM", toString cr]
-    until_ do return !(← alive cr)
+    until_ do return !(← running cr)
     eq (← readF [t.d, "termed"]) "term\n"
-    eq (← alive job) false
+    eq (← running job) false
     eq (← row t "x") ""
   finally
     discard <| t.exec ["kill", "-9", toString job]
@@ -225,7 +227,7 @@ def test_job_term_after_the_job_ended_does_not_end_claim_run (t : T) : IO Unit :
     try
       eq (strip (← lock.stdout.getLine)) "held"
       put (t.d ++ "/go") ""
-      until_ do return !(← alive job)
+      until_ do return !(← running job)
       IO.sleep 300
       discard <| t.exec ["kill", "-TERM", toString cr]
       IO.sleep 300
@@ -243,9 +245,6 @@ def seedFar (t : T) (host id : String) : IO Unit := do
   mkdir s!"{t.d}/far/{host}/claim"
   put s!"{t.d}/far/{host}/claim/ledger"
     s!"claim-ledger 1\ncap - -\nreserve 0 0\noff 0\nc {id} 1 1048576 {n} - {n + 900} - test cmd\n"
-
-/-- Whether a process runs, as this OS's process table says (a zombie does not). -/
-def running (pid : Nat) : IO Bool := return ((← System.procs [pid]).bind (·.lookup pid)).isSome
 
 /-- A job on another machine: its output here as it comes, its exit code claim's; its claim there is gone after, its record stays. -/
 def test_remote_run_shows_the_jobs_output_and_code (t : T) : IO Unit := do
@@ -418,25 +417,6 @@ def test_remote_reattaches_after_a_dropped_connection (t : T) : IO Unit := do
   eq r.stdout "abcdefgh\n"
   has r.stderr "laptop: the connection dropped; reattaching"
 
-def tests : List Case := [
-  ("test_remote_run_shows_the_jobs_output_and_code", test_remote_run_shows_the_jobs_output_and_code),
-  ("test_remote_job_outlives_its_caller", test_remote_job_outlives_its_caller),
-  ("test_remote_a_killed_supervisor_is_lost", test_remote_a_killed_supervisor_is_lost),
-  ("test_detach_twice_under_a_kept_claim_keeps_both_jobs", test_detach_twice_under_a_kept_claim_keeps_both_jobs),
-  ("test_remote_claim_kept_or_gone", test_remote_claim_kept_or_gone),
-  ("test_remote_on_any_picks_a_machine_with_room", test_remote_on_any_picks_a_machine_with_room),
-  ("test_remote_a_missing_directory_is_refused", test_remote_a_missing_directory_is_refused),
-  ("test_detach_then_log_then_wait", test_detach_then_log_then_wait),
-  ("test_remote_reattaches_after_a_dropped_connection", test_remote_reattaches_after_a_dropped_connection),
-  ("test_take_lives_for_its_ttl", test_take_lives_for_its_ttl),
-  ("test_take_run_claim_consumes_or_keeps", test_take_run_claim_consumes_or_keeps),
-  ("test_take_renew_and_drop", test_take_renew_and_drop),
-  ("test_take_no_wait_states", test_take_no_wait_states),
-  ("test_take_term_to_run_claim_drops_it", test_take_term_to_run_claim_drops_it),
-  ("test_job_term_after_the_job_ended_does_not_end_claim_run", test_job_term_after_the_job_ended_does_not_end_claim_run),
-  ("test_job_kill9_of_claim_run_keeps_the_claim_while_the_job_lives", test_job_kill9_of_claim_run_keeps_the_claim_while_the_job_lives),
-  ("test_job_term_to_claim_run_reaches_the_job", test_job_term_to_claim_run_reaches_the_job),
-  ("test_job_a_nested_run_neither_waits_nor_claims", test_job_a_nested_run_neither_waits_nor_claims),
-  ("test_job_a_reused_pid_holds_nothing", test_job_a_reused_pid_holds_nothing)]
+def tests : List Case := tests%
 
 end Claims.Tests.Job
