@@ -56,6 +56,16 @@ def exec (t : T) (argv : List String) (env : List (String × Option String) := [
   let err ← IO.ofExcept (← IO.wait errT)
   return { stdout := out, stderr := err, code := (← child.wait).toNat }
 
+/-- Starts `argv` in the test's dir with the environment `exec` gives, without waiting for it; its stdout and stderr go to
+the file `out` in the test's dir. -/
+def start (t : T) (argv : List String) (out : String := "out") (env : List (String × Option String) := []) :
+    IO (IO.Process.Child { stdin := .null, stdout := .inherit, stderr := .inherit }) := do
+  let path := (← IO.getEnv "PATH").getD ""
+  let env := [("PATH", some (t.d ++ "/bin:" ++ path)), ("XDG_STATE_HOME", some (t.d ++ "/.state")),
+    ("XDG_CONFIG_HOME", some (t.d ++ "/.config"))] ++ env
+  IO.Process.spawn { cmd := "sh", args := (["-c", "exec \"$@\" >>\"$0\" 2>&1", t.d ++ "/" ++ out] ++ argv).toArray,
+                     env := env.toArray, cwd := some t.d, stdin := .null }
+
 /-- A fresh test dir. -/
 def new : IO T := do
   let r ← IO.Process.output { cmd := "mktemp", args := #["-d", s!"{(← IO.getEnv "TMPDIR").getD "/tmp"}/claim-test-XXXXXX"] }

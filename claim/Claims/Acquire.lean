@@ -28,10 +28,8 @@ def short (fixed : Bool) (room held steady : Int) : Short :=
 def ticketWait (pollMs : Nat) : Int := max 60 (3 * ((pollMs + 999) / 1000 : Nat))
 
 /-- What the loop needs of its caller. `cands` are the machines asked for (none: here), `usable` those of them that are
-connected; `stateOf` says why one is not. `prog` prefixes the messages and `capCmd` is the command whose `cap` and `on` change a machine's limits. -/
+connected; `stateOf` says why one is not. -/
 structure Ask where
-  prog : String
-  capCmd : String
   cands : List (Option String)
   usable : List (Option String)
   stateOf : Option String → String
@@ -51,8 +49,8 @@ structure Ask where
   coresFixed : Bool := true
   memFixed : Bool := true
   steadyS : Int := STEADY
-  /-- How often (s), at most, a waiting request reads its machines again (`acquire`'s `reread`). -/
-  rereadS : Int := 60
+  /-- some: every claim is timed for this many seconds, here too, with no process holding it -/
+  ttl : Option Int := none
   /-- How the named machines are reached. -/
   via : Via := Via.hereOnly
 
@@ -83,7 +81,6 @@ structure Loop where
   told : Option String := none
   lastWhy : Int := 0
   shortSince : Option Int := none
-  lastRead : Int := 0
 
 def nameOf (c : Option String) : String := c.getD "here"
 
@@ -91,23 +88,9 @@ def nameOf (c : Option String) : String := c.getD "here"
 def placing (a : Ask) (reads : List (Option String × Option Float)) : List (Option String) × String :=
   let ranked := rankByIdle reads
   let order := ranked.map (·.1)
-  (order, s!"{a.prog}: placing: " ++ ", ".intercalate (a.usable.map fun c =>
+  (order, s!"claim: placing: " ++ ", ".intercalate (a.usable.map fun c =>
     s!"{nameOf c} " ++ match ranked.lookup c with | some (some x) => s!"{fixed x 1} idle" | _ => "unreachable") ++
     s!" → {nameOf (order.headD none)}")
-
-/-- A reread of the candidates: the machines that left (to release), the line that says who joined and left, and the loop
-with the new candidates, waiting on the usable ones from now. -/
-def Loop.rejoin (s : Loop) (cands usable : List (Option String)) (stateOf : Option String → String) :
-    Loop × List (Option String) × Option String :=
-  let left := s.order.filter (!usable.contains ·)
-  let joined := usable.filter (!s.order.contains ·)
-  let a := { s.a with cands, usable, stateOf }
-  if left.isEmpty && joined.isEmpty then ({ s with a }, [], none) else
-  let order := s.order.filter usable.contains ++ joined
-  let says := joined.map (fun c => s!"{nameOf c} joined") ++
-    left.map fun c => s!"{nameOf c} left ({if cands.contains c then stateOf c else "no longer configured"})"
-  ({ s with a, order, tried := s.tried ++ joined.filter (!s.tried.contains ·), told := none, shortSince := none }, left,
-    some (s!"{a.prog}: " ++ "; ".intercalate says ++ ": waiting on " ++ ", ".intercalate (order.map nameOf)))
 
 /-- What a round of answers comes to: `retry` asks again at once with a smaller size (and says so), `refuse` gives up
 (and says why), `wait` goes on. -/
@@ -132,9 +115,9 @@ def Loop.judge (s : Loop) (seen : List (Option String × Try)) (gone : Bool) : V
     match capped with
     | some (c, x, y, n', g') =>
       .retry { s' with cores := toString n', mem := g', first := true }
-        s!"{a.prog}: claiming {n'} cores, {gi g'}G, not {s.cores} cores, {gi s.mem}G: {nameOf c}'s cap is {x} cores, {gi y}G"
+        s!"claim: claiming {n'} cores, {gi g'}G, not {s.cores} cores, {gi s.mem}G: {nameOf c}'s cap is {x} cores, {gi y}G"
     | none =>
-      .refuse (s!"{a.prog}: nothing can run this job: " ++ "; ".intercalate (a.cands.map fun c =>
+      .refuse (s!"claim: nothing can run this job: " ++ "; ".intercalate (a.cands.map fun c =>
         s!"{nameOf c}: " ++ match a.stateOf c, (seen.lookup c) with
           | "connected", some (.never x y) =>
             if a.cores == "all" then s!"the cap ({x} cores, {gi y}G) is below the whole machine"
@@ -142,8 +125,8 @@ def Loop.judge (s : Loop) (seen : List (Option String × Try)) (gone : Bool) : V
           | "connected", some .off => "off"
           | "connected", _ => "unreachable"
           | s, _ => s) ++
-        (if a.cores == "all" then s!". Ask for a count of cores, or lift the cap: `{a.capCmd} cap <machine> --cores all --mem all`."
-         else s!". Lower --cores/--mem, or `{a.capCmd} cap`/`on`."))
+        (if a.cores == "all" then s!". Ask for a count of cores, or lift the cap: `claim cap <machine> --cores all --mem all`."
+         else s!". Lower --cores/--mem, or `claim cap`/`on`."))
   else .wait s'
 
 /-- Whether the wait line is due: none said yet, or the last one a minute ago. -/
@@ -170,7 +153,7 @@ def Loop.report (s : Loop) (now : Int) (seen : List (Option String × Try)) (rea
     | _, _ => none
   let room := if !rooms.isEmpty && rooms.all (·.isSome) then (rooms.filterMap id).max? else none
   let say (s : Loop) (tail : String) : Report :=
-    let line := s!"{a.prog}: waiting for room: " ++ "; ".intercalate parts ++ tail
+    let line := s!"claim: waiting for room: " ++ "; ".intercalate parts ++ tail
     if s.told.map waitKey != some (waitKey line) then .line { s with told := some line } (some line) else .line s none
   match room with
   | none => say { s with shortSince := none } ""
@@ -184,52 +167,78 @@ def Loop.report (s : Loop) (now : Int) (seen : List (Option String × Try)) (rea
       say s (s!"; {why}: {act} in {spanHM left}" ++ (if a.memFixed then " (--mem was given)" else ""))
     | .lower kb =>
       .retry { s with mem := kb, shortSince := none, told := none }
-        s!"{a.prog}: claiming {gi kb}G, not {gi s.mem}G: {why}, for {spanHM (now - since)}"
+        s!"claim: claiming {gi kb}G, not {gi s.mem}G: {why}, for {spanHM (now - since)}"
     | .refuse =>
-      .refuse (s!"{a.prog}: nothing can run this job: it needs {gi s.mem}G, and {why}, for {spanHM (now - since)}" ++
+      .refuse (s!"claim: nothing can run this job: it needs {gi s.mem}G, and {why}, for {spanHM (now - since)}" ++
         (if a.memFixed then ". Lower --mem." else s!", under the {gi MIN_LOWER}G it could be lowered to."))
+/-- The machines of `a` in the order they are asked: by idle cores when there are several, said on stderr. -/
+def rank {m : Type → Type} [Monad m] (h : Host m) (a : Ask) : m (List (Option String)) := do
+  if a.usable.length ≤ 1 then return a.usable
+  let mut reads : List (Option String × Option Float) := []
+  for c in a.usable do
+    reads := reads ++ [(c, (parseLs ((← call h a.via c ["ls"]).getD "")).map idleCores)]
+  let (order, say) := placing a reads
+  h.err say
+  return order
+
+/-- The holder word a try on machine `c` carries: a claim timed for `a.ttl` when it has one, else this process here and
+the default time elsewhere. -/
+def Ask.holder (a : Ask) (c : Option String) : String :=
+  match a.ttl with
+  | some t => s!"t{t}"
+  | none => if c.isNone then toString a.pid else "t"
+
+/-- One try of the size `cores`, `mem` on each machine of `order` until one grants: the grant, the other answers, and
+whether a machine did not answer. -/
+def attempt {m : Type → Type} [Monad m] (h : Host m) (a : Ask) (order : List (Option String)) (cores : String) (mem : Int) :
+    m (Option (Option String × Int × Int) × List (Option String × Try) × Bool) := do
+  let mut seen : List (Option String × Try) := []
+  let mut gone := false
+  for c in order do
+    let r := parseTry ((← call h a.via c ["try", a.id, cores, toString mem, (a.est.elim "-" toString), a.holder c,
+      toString (ticketWait a.pollMs), a.who, a.cmd]).getD "")
+    match r with
+    | .ok n g => return (some (c, n, g), seen, gone)
+    | .gone => gone := true
+    | x => seen := seen ++ [(c, x)]
+  return (none, seen, gone)
+
+/-- What one round of tries came to: granted on a machine, waiting on some, never fitting, every machine off, or no
+machine answering. -/
+inductive Once
+  | granted (mach : Option String) (cores mem : Int)
+  | waiting (on : List (Option String))
+  | never
+  | off
+  | unreachable
+  deriving BEq, Repr
+
+/-- One round of tries, as `claim take --no-wait` makes it: a grant releases the tickets the request left on the machines
+tried before it; a waiting request keeps its tickets. -/
+def once {m : Type → Type} [Monad m] (h : Host m) (a : Ask) : m Once := do
+  let order ← rank h a
+  let (won, seen, _) ← attempt h a order a.cores a.mem_kb
+  if let some (c, n, g) := won then
+    for (o, _) in seen do release h a.via o a.id
+    return .granted c n g
+  let waits := seen.filterMap fun (c, x) => match x with | .wait .. | .error _ => some c | _ => none
+  if !waits.isEmpty then return .waiting waits
+  if seen.isEmpty then return .unreachable
+  if seen.all (·.2 == .off) then return .off
+  return .never
+
 /-- Claims on one of `a.usable` and waits for room (a machine whose reading failed is asked again, as one that waits): the machine, the cores and the memory granted, or none (after saying why)
 when nothing can ever run it. The claims on the machines not chosen are released. A request no machine can ever fit does
 not wait: a defaulted size over the cap is lowered to it, and a sized request short of memory by unclaimed use on every
-machine it waits on for `steadyS` is lowered or refused (`short`), each with a stderr line; the wait line says which.
-While it waits, `reread` gives the candidates, the usable ones and their states anew (none: as they were), at most every
-`rereadS`: a machine that became usable is tried from then on (its ticket dated then), one no longer usable is dropped, and
-every machine tried is released at the end. -/
-def acquire {m : Type → Type} [Monad m] (h : Host m) (a : Ask)
-    (reread : m (Option (List (Option String) × List (Option String) × (Option String → String))) := pure none) :
-    m (Option (Option String × Int × Int)) := do
-  let mut s : Loop := { a, order := a.usable, tried := a.usable, cores := a.cores, mem := a.mem_kb }
+machine it waits on for `steadyS` is lowered or refused (`short`), each with a stderr line; the wait line says which. -/
+def acquire {m : Type → Type} [Monad m] (h : Host m) (a : Ask) : m (Option (Option String × Int × Int)) := do
+  let mut s : Loop := { a, order := ← rank h a, tried := a.usable, cores := a.cores, mem := a.mem_kb }
   let mut won : Option (Option String × Int × Int) := none
-  if a.usable.length > 1 then
-    let mut reads : List (Option String × Option Float) := []
-    for c in a.usable do
-      reads := reads ++ [(c, (parseLs ((← call h a.via c ["ls"]).getD "")).map idleCores)]
-    let (order, say) := placing a reads
-    s := { s with order }
-    h.err say
-  s := { s with lastRead := ← h.now }
   repeat
-    if !s.first then
-      let now ← h.now
-      if now - s.lastRead ≥ s.a.rereadS then
-        s := { s with lastRead := now }
-        if let some (cands, usable, stateOf) ← reread then
-          let (s', left, say) := s.rejoin cands usable stateOf
-          s := s'
-          for c in left do release h a.via c s.a.id
-          if let some l := say then h.err l
     -- a listed machine not connected now is one that did not answer: no reason to give up
-    let mut gone := !s.first && s.a.cands.any (!s.order.contains ·)
-    let mut seen : List (Option String × Try) := []
-    for c in s.order do
-      if won.isSome then break
-      let holder := if c.isNone then toString s.a.pid else "t"
-      let r := parseTry ((← call h a.via c ["try", s.a.id, s.cores, toString s.mem, (s.a.est.elim "-" toString), holder,
-        toString (ticketWait s.a.pollMs), s.a.who, s.a.cmd]).getD "")
-      match r with
-      | .ok n g => won := some (c, n, g)
-      | .gone => gone := true
-      | x => seen := seen ++ [(c, x)]
+    let (w, seen, g) ← attempt h s.a s.order s.cores s.mem
+    let gone := g || (!s.first && s.a.cands.any (!s.order.contains ·))
+    won := w
     if won.isSome then break
     match s.judge seen gone with
     | .retry s' say => s := s'; h.err say; continue

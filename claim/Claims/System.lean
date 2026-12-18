@@ -1,5 +1,7 @@
 import Std.Time
+import Std.Async.Signal
 import Claims.Host
+import Claims.Jobs
 
 /-! The real world: this machine's readings (Linux's /proc, or macOS's `sysctl`, `ps` and `vm_stat`), its process table,
 the ledger file under its `flock`, processes, the clock. -/
@@ -52,8 +54,12 @@ def procsDarwin (pids : List Nat) : IO (Option (List (Nat × String))) := do
     return some ((Sample.psStarts r.stdout).filter fun (p, _) => pids.contains p)
   catch _ => return none
 
+/-- Of these pids, the running ones with their start times, as this OS reads them. -/
+def procs (pids : List Nat) : IO (Option (List (Nat × String))) :=
+  if System.Platform.isOSX then procsDarwin pids else procsLinux pids
+
 /-- The ledger in `dir`: the file `ledger`, rewritten whole (a temporary file renamed over it) under an exclusive `flock`
-of the file `lock`. The kernel drops the lock when its holder dies; the handle is kept to the end, since dropping it would
+of the file `lock`, which also covers removing the old records of detached jobs (`Jobs.prune`). The kernel drops the lock when its holder dies; the handle is kept to the end, since dropping it would
 close the file and with it the lock. -/
 def fileStore (dir : System.FilePath) : Store IO where
   withLock f := do
@@ -61,6 +67,7 @@ def fileStore (dir : System.FilePath) : Store IO where
     let lk ← IO.FS.Handle.mk (dir / "lock") .append
     lk.lock
     try
+      Jobs.prune procs dir.toString (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.val
       let p := dir / "ledger"
       let txt ← if ← p.pathExists then IO.FS.readFile p else pure ""
       let (new, a) ← f txt
@@ -97,13 +104,14 @@ def succeeds (argv : List String) : IO Bool := do
   catch _ => return false
 
 /-- This machine's offer to a job: a systemd user scope where `systemd-run --user --scope` works (a user manager is
-reachable), `ionice` where `ionice -c3` works. -/
+reachable), with `--expand-environment=no` where it takes it, `ionice` where `ionice -c3` works. -/
 def caps : IO Wrap.Caps := do
   if System.Platform.isOSX then return { systemdRun := false, ionice := false, os := .darwin }
-  let scope ← IO.asTask (succeeds ["systemd-run", "--user", "--scope", "--quiet", "true"]) .dedicated
+  let noExpand ← IO.asTask (succeeds ["systemd-run", "--user", "--scope", "--quiet", "--expand-environment=no", "true"]) .dedicated
   let ionice ← succeeds ["ionice", "-c3", "true"]
-  let scope := match ← IO.wait scope with | .ok b => b | .error _ => false
-  return { systemdRun := scope, ionice, os := if System.Platform.isWindows then .other else .linux }
+  let noExpand := match ← IO.wait noExpand with | .ok b => b | .error _ => false
+  let scope ← if noExpand then pure true else succeeds ["systemd-run", "--user", "--scope", "--quiet", "true"]
+  return { systemdRun := scope, ionice, noExpand, os := if System.Platform.isWindows then .other else .linux }
 
 /-- The file a command word names, as execvp finds it on the search path `path`: the word itself when it has a `/`, else
 the first `dir/word` that is a file. -/
@@ -120,29 +128,105 @@ def whichIn (path cmd : String) : IO (Option String) := do
 def which (cmd : String) : IO (Option String) := do
   whichIn ((← IO.getEnv "PATH").getD "/usr/bin:/bin") cmd
 
-/-- This machine, its ledger in `dir`, its default settings file `config`. -/
-def host (dir : System.FilePath) (config : Option String) : Host IO where
+/-- This process's ancestors, its parent first: Linux's /proc/<pid>/stat, else one `ps` of every process. -/
+def ancestors : IO (List Nat) := do
+  let me := (← IO.Process.getPID).toNat
+  if System.Platform.isOSX then
+    try
+      let r ← IO.Process.output { cmd := "ps", args := #["-A", "-o", "pid=", "-o", "ppid="], stdin := .null }
+      if r.exitCode != 0 then return []
+      let ps := Sample.psParents r.stdout
+      return Sample.ancestry (ps.lookup ·) me 64
+    catch _ => return []
+  let mut out := []
+  let mut p := me
+  for _ in [0:64] do
+    let q ← try pure (Sample.statPpid (← IO.FS.readFile s!"/proc/{p}/stat")) catch _ => pure none
+    match q with
+    | some q =>
+      if q ≤ 1 then break
+      out := out ++ [q]
+      p := q
+    | none => break
+  return out
+
+/-- Passes each signal `w` waits for on to `pid` as `kill -<name>` while `done` is false, at most `fuel` times. -/
+def forward (w : Std.Async.Signal.Waiter) (name : String) (pid : UInt32) (done : IO.Ref Bool) : Nat → IO Unit
+  | 0 => pure ()
+  | n + 1 => do
+    let t ← w.wait
+    discard <| IO.mapTask (t := t) fun r => do
+      if r matches .ok _ then
+        unless ← done.get do
+          discard <| (IO.Process.output { cmd := "kill", args := #[s!"-{name}", toString pid], stdin := .null }).toBaseIO
+          forward w name pid done n
+
+/-- Runs a job with the standard streams passed on, in this process group, so a terminal's Ctrl-C and Ctrl-Z reach it
+directly. While it runs, a TERM or HUP sent to this process is passed on to it and an INT is left to it. -/
+def spawnJob (j : Job IO) : IO UInt32 := do
+  let some cmd := j.argv.head? | return 127
+  if (← which cmd).isNone then
+    IO.eprintln s!"claim: {cmd}: command not found"
+    return 127
+  let child ← try IO.Process.spawn { cmd, args := j.argv.tail.toArray, cwd := j.cwd.map (·) }
+    catch e => do IO.eprintln s!"claim: {e}"; return 127
+  let done ← IO.mkRef false
+  let mut ws := #[]
+  for (s, name) in [(Std.Async.Signal.sigterm, "TERM"), (.sighup, "HUP"), (.sigint, "")] do
+    let w ← Std.Async.Signal.Waiter.mk s true
+    if name.isEmpty then discard w.wait else forward w name child.pid done 1000
+    ws := ws.push w
+  try
+    j.started child.pid.toNat
+    child.wait
+  finally
+    done.set true
+    for w in ws do w.stop
+
+/-- Starts an argv in its own session, its standard streams closed. -/
+def detachArgv (argv : List String) (cwd : String) : IO (Option Nat) := do
+  let some cmd := argv.head? | return none
+  try
+    let c ← IO.Process.spawn { cmd, args := argv.tail.toArray, cwd := some cwd, setsid := true, stdin := .null,
+                               stdout := .null, stderr := .null }
+    return some c.pid.toNat
+  catch _ => return none
+
+/-- Runs an argv, its stdout handed to `emit` as it comes. -/
+def streamArgv (argv : List String) (emit : ByteArray → IO Unit) : IO (Option Int) := do
+  let some cmd := argv.head? | return none
+  try
+    let c ← IO.Process.spawn { cmd, args := argv.tail.toArray, stdin := .null, stdout := .piped, stderr := .inherit }
+    repeat
+      let b ← c.stdout.read 65536
+      if b.isEmpty then break
+      emit b
+    return some (← c.wait).toNat
+  catch _ => return none
+
+/-- This machine, its ledger in `dir`, its default settings file `config`, `self` the argv that runs this claim. -/
+def host (dir : System.FilePath) (config : Option String) (self : List String := ["claim"]) : Host IO where
   run := runArgv
   sleep ms := IO.sleep ms.toUInt32
   err s := IO.eprintln s
   out s := IO.println s
   now := return (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.val
   sample := if System.Platform.isOSX then sampleDarwin else sampleLinux
-  procs := if System.Platform.isOSX then procsDarwin else procsLinux
+  procs := procs
   store := fileStore dir
   config := config
   caps := caps
   found cmd := return (← which cmd).isSome
-  spawn argv := do
-    let some cmd := argv.head? | return 127
-    if (← which cmd).isNone then
-      IO.eprintln s!"claim: {cmd}: command not found"
-      return 127
-    try
-      let child ← IO.Process.spawn { cmd, args := argv.tail.toArray }
-      child.wait
-    catch e =>
-      IO.eprintln s!"claim: {e}"
-      return 127
+  spawn := spawnJob
+  ancestors := ancestors
+  detach := detachArgv
+  stream := streamArgv
+  write b := do
+    let o ← IO.getStdout
+    o.write b
+    o.flush
+  self := self
+  dir := dir.toString
+  cwd := return (← IO.currentDir).toString
 
 end Claims.System

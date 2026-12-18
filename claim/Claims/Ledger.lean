@@ -140,9 +140,11 @@ def parse (s : String) : Except String Ledger := do
       | _ => throw s!"ledger: not a ledger line: {line.quote}"
     return l
 
-/-- Without the claims none of whose holders runs (`alive`) and whose expiry has passed, and the lapsed tickets. -/
+/-- Without the holders that do not run (`alive`), the claims left with none whose expiry has passed, and the lapsed
+tickets. -/
 def clean (l : Ledger) (now : Int) (alive : Holder → Bool) : Ledger :=
-  { l with claims := l.claims.filter (fun c => c.holders.any alive || c.expires.any (· > now)),
+  { l with claims := (l.claims.map fun c => { c with holders := c.holders.filter alive }).filter
+             (fun c => !c.holders.isEmpty || c.expires.any (· > now)),
            tickets := l.tickets.filter (·.expires > now) }
 
 /-- The pids that hold claims. -/
@@ -177,14 +179,15 @@ def toLs (l : Ledger) (s : Sample) : Ls :=
     queue := l.tickets.map fun t =>
       { id := t.id, first := t.first, cores := t.cores, mem_kb := t.mem_kb, since := t.since, who := t.who } }
 
-/-- A request to `try`: `holder` the pid whose claim it is (none: a timed claim), `wait_s` how long its ticket keeps its
-place without another try. -/
+/-- A request to `try`: `holder` the pid whose claim it is (none: a claim timed for `ttl` seconds), `wait_s` how long its
+ticket keeps its place without another try. -/
 structure Req where
   id : String
   cores : Option Int
   mem_kb : Int
   est : Option Int := none
   holder : Option Nat := none
+  ttl : Int := TIMED
   wait_s : Int
   who : String
   cmd : String
@@ -201,7 +204,7 @@ def admit (l : Ledger) (s : Sample) (now : Int) (holder : Option Holder) (r : Re
   | .ok c g =>
     let (expires, holders) := match holder with
       | some h => (none, [h])
-      | none => (some (now + TIMED), [])
+      | none => (some (now + r.ttl), [])
     let claim : Claim :=
       { id := r.id, cores := c, mem_kb := g, start := now, est := r.est, expires, holders, who := r.who, cmd := r.cmd }
     ({ l with claims := l.claims.filter (·.id != r.id) ++ [claim], tickets := rest }, d)
@@ -219,12 +222,18 @@ structure Reply where
   err : String := ""
   deriving BEq, Repr
 
-/-- The ledger's ops, as `claim op` takes them. `hold id pid` adds a holder, which then keeps the claim alive in place of
-its expiry; `hold id t` starts a timed claim's time again. `cap`: none keeps a field, `some none` lifts it. -/
+/-- The ledger's ops, as `claim op` takes them. `try`'s holder is a pid or `t`, `t<seconds>`: a claim timed for 15 minutes or
+those seconds. `drop` fails on an id that is neither a claim nor a ticket. `hold id pid` adds a holder, which keeps the claim
+alive while it runs, past the claim's expiry too; `hold id t` starts a timed claim's time again; both answer the claim's cores, memory and how many other
+running processes hold it. `unhold id pid` takes a holder off and answers how many running ones are left. `held pid…` names the claim the first of these processes holds, with its cores and memory.
+`cap`: none keeps a field, `some none` lifts it. -/
 inductive Op
   | try_ (r : Req)
   | drop (id : String)
   | hold (id : String) (pid : Option Nat)
+  | held (pids : List Nat)
+  | renew (id : String) (secs : Int)
+  | unhold (id : String) (pid : Nat)
   | ls
   | cap (cores mem : Option (Option Int))
   | reserve (cores mem : Int)
@@ -233,7 +242,8 @@ inductive Op
   deriving BEq, Repr
 
 def usage : String :=
-  "ops: try <id> <cores|all> <mem_kb> <est|-> <pid|t> <wait_s> <who> <cmd…> | drop <id> | hold <id> <pid|t> | ls | " ++
+  "ops: try <id> <cores|all> <mem_kb> <est|-> <pid|t|t<s>> <wait_s> <who> <cmd…> | drop <id> | hold <id> <pid|t> | " ++
+  "held <pid…> | renew <id> <seconds> | unhold <id> <pid> | ls | " ++
   "cap <cores|-|=> <mem_kb|-|=> | reserve <cores> <mem_kb> | off | on"
 
 def Op.parse (args : List String) : Except Reply Op :=
@@ -249,6 +259,20 @@ def Op.parse (args : List String) : Except Reply Op :=
     else match num? p with
       | some n => .ok (.hold id (some n.toNat))
       | none => bad "bad pid"
+  | ["renew", id, s] =>
+    if !okId id then bad "bad id"
+    else match num? s with
+      | some n => if n ≥ 1 then .ok (.renew id n) else bad "bad seconds"
+      | none => bad "bad seconds"
+  | ["unhold", id, p] =>
+    if !okId id then bad "bad id"
+    else match num? p with
+      | some n => .ok (.unhold id n.toNat)
+      | none => bad "bad pid"
+  | "held" :: ps =>
+    match ps.mapM num? with
+    | some ns => .ok (.held (ns.map Int.toNat))
+    | none => bad "bad pid"
   | ["cap", c, m] =>
     let f (x : String) : Option (Option (Option Int)) :=
       if x == "=" then some none else if x == "-" then some (some none) else (num? x).map fun n => some (some n)
@@ -271,14 +295,17 @@ def Op.parse (args : List String) : Except Reply Op :=
     match size with
     | none => bad "bad size"
     | some (c, m, e) =>
-      let h : Option (Option Nat) := if holder == "t" then some none else (num? holder).map fun n => some n.toNat
+      let h : Option (Option Nat × Int) :=
+        if holder == "t" then some (none, TIMED)
+        else if holder.startsWith "t" then (num? (holder.drop 1).toString).bind fun n => if n ≥ 1 then some (none, n) else none
+        else (num? holder).map fun n => (some n.toNat, TIMED)
       match h, num? wait with
       | none, _ => bad "bad pid"
       | some _, none => bad "bad wait"
-      | some h, some w =>
+      | some (h, ttl), some w =>
         if w < 1 then bad "bad wait" else
         let r : Req :=
-          { id, cores := c, mem_kb := m, est := e, holder := h, wait_s := w, who := cleanWho (rest.headD ""),
+          { id, cores := c, mem_kb := m, est := e, holder := h, ttl, wait_s := w, who := cleanWho (rest.headD ""),
             cmd := cleanCmd (" ".intercalate (rest.drop 1)) }
         .ok (.try_ r)
   | op :: _ => bad s!"unknown op: {op}; {usage}"
@@ -293,6 +320,7 @@ def Op.reads : Op → Bool
 def Op.pids : Op → List Nat
   | .try_ r => r.holder.toList
   | .hold _ p => p.toList
+  | .held ps => ps
   | _ => []
 
 /-- The op on a cleaned ledger, the machine read as `s` (for `try` and `ls`) at `now`, with `procs` the running
@@ -318,17 +346,42 @@ def Op.apply (op : Op) (l : Ledger) (s : Option Sample) (now : Int) (procs : Opt
       | .error (true, e) => (l, { out := s!"error {e}\n" })
       | .error (false, e) => (l, { code := 2, err := e })
       | .ok h => let (l', d) := l.admit s now h r; (l', { out := d.line ++ "\n" })
-  | .drop id => ({ l with claims := l.claims.filter (·.id != id), tickets := l.tickets.filter (·.id != id) }, {})
+  | .drop id =>
+    if l.claims.any (·.id == id) || l.tickets.any (·.id == id) then
+      ({ l with claims := l.claims.filter (·.id != id), tickets := l.tickets.filter (·.id != id) }, {})
+    else (l, { code := 3, err := s!"no claim {id}" })
+  | .unhold id p =>
+    match l.claims.find? (·.id == id) with
+    | none => (l, { code := 3, err := s!"no claim {id}" })
+    | some c =>
+      let hs := c.holders.filter (·.pid != p)
+      let live := hs.filter fun x => (procs.getD []).contains (x.pid, x.start)
+      ({ l with claims := l.claims.map fun x => if x.id == id then { c with holders := hs } else x },
+       { out := s!"{live.length}\n" })
+  | .renew id secs =>
+    if l.claims.any (·.id == id) then
+      ({ l with claims := l.claims.map fun c => if c.id == id then { c with expires := some (now + secs) } else c },
+       { out := s!"{now + secs}\n" })
+    else (l, { code := 3, err := s!"no claim {id}" })
   | .hold id p =>
     match l.claims.find? (·.id == id) with
     | none => (l, { code := 3, err := s!"no claim {id}" })
     | some c =>
       let c' : Except (Bool × String) Claim := match p with
         | none => .ok (if c.holders.isEmpty then { c with expires := some (now + TIMED) } else c)
-        | some p => (holderOf p).map fun h => { c with holders := c.holders.filter (· != h) ++ [h], expires := none }
+        | some p => (holderOf p).map fun h => { c with holders := c.holders.filter (· != h) ++ [h] }
       match c' with
       | .error (unknown, e) => (l, { code := if unknown then 1 else 2, err := e })
-      | .ok c' => ({ l with claims := l.claims.map fun x => if x.id == id then c' else x }, {})
+      | .ok c' =>
+        let others := c.holders.filter fun x => p != some x.pid && (procs.getD []).contains (x.pid, x.start)
+        ({ l with claims := l.claims.map fun x => if x.id == id then c' else x },
+         { out := s!"{c'.cores} {c'.mem_kb} {others.length}\n" })
+  | .held ps =>
+    match procs with
+    | none => (l, { code := 1, err := "the process table could not be read" })
+    | some live =>
+      let hit := ps.findSome? fun p => (live.lookup p).bind fun st => l.claims.find? (·.holders.contains ⟨p, st⟩)
+      (l, { out := hit.elim "" fun c => s!"{c.id} {c.cores} {c.mem_kb}\n" })
   | .cap c m => ({ l with cap := (c.getD l.cap.1, m.getD l.cap.2) }, {})
   | .reserve c m => ({ l with res := (c, m) }, {})
   | .off => ({ l with off := true }, {})

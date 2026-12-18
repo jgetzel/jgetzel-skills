@@ -1,27 +1,28 @@
 import Claims.Store
 import Claims.Config
 
-/-! Ledger ops on other machines: `claim op here …` run there through the configured transport, its reply checked for the
-protocol version this claim speaks. -/
+/-! Ledger ops on other machines: `claim op here --wire <version> …` run there through the configured transport. The far
+side refuses another version before it reads the ledger; this side refuses a reply in another version. -/
 
 namespace Claims
 open Ledger (Reply)
 
-/-- The version of the `claim op` reply; a reply's first line is `claim-op <version>`. -/
-def PROTOCOL : Nat := 1
+/-- The version of the ops' wire: sent with each op (`--wire`) and the first line of each reply, `claim-op <version>`. -/
+def PROTOCOL : Nat := 2
 
 def opHeader : String := s!"claim-op {PROTOCOL}"
 
-/-- How a named machine is reached: the argv that runs `claim op here` there, before the op's own words, or why none. -/
+/-- How a named machine is reached: the argv that runs `claim op here --wire <version>` there, before the op's own words,
+or why none. -/
 abbrev Via := String → Except String (List String)
 
 /-- No machine but here. -/
 def Via.hereOnly : Via := fun n => .error s!"no machine {n}"
 
-/-- The transport's words for the machine of `s`, then `remote` and `op here`; `remote` is shell text the far side's
-shell reads, as the transport passes it on. -/
+/-- The transport's words for the machine of `s`, then `remote` and `op here --wire <version>`; `remote` is shell text
+the far side's shell reads, as the transport passes it on. -/
 def opPrefix (s : Config.Settings) : Except String (List String) :=
-  s.transportArgv.map (· ++ [s.remote, "op", "here"])
+  s.transportArgv.map (· ++ [s.remote, "op", "here", "--wire", toString PROTOCOL])
 
 /-- The argv of an op on a machine reached by `pre`: each op word quoted for the shell the transport hands it to. -/
 def remoteArgv (pre args : List String) : List String := pre ++ args.map shquote
@@ -66,7 +67,8 @@ def call {m : Type → Type} [Monad m] (h : Host m) (via : Via) (mach : Option S
   return none
 
 /-- Removes a claim and ticket (their absence is no error). -/
-def release {m : Type → Type} [Monad m] (h : Host m) (via : Via) (mach : Option String) (id : String) : m Unit :=
-  discard <| call h via mach ["drop", id]
+def release {m : Type → Type} [Monad m] (h : Host m) (via : Via) (mach : Option String) (id : String) : m Unit := do
+  let r ← callReply h via mach ["drop", id]
+  if r.code != 0 && r.code != 3 && !r.err.isEmpty then h.err s!"claim: {r.err}"
 
 end Claims

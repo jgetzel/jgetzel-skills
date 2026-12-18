@@ -53,8 +53,8 @@ def test_claim_help_and_op_from_the_binary (t : T) : IO Unit := do
   has (← t.exec [← bin, "-h"]).stdout "claim: sized claims"
   -- this machine's real reading, and its ledger under XDG_STATE_HOME
   let r ← t.exec [← bin, "op", "here", "ls"]
-  eq r.code 0; eq ((splitlines r.stdout).headD "") "claim-op 1"; eq (words ((splitlines r.stdout).getD 1 "")).length 9
-  eq ((splitlines (← t.exec [← bin, "op", "here", "bogus"]).stdout).headD "") "claim-op 1"
+  eq r.code 0; eq ((splitlines r.stdout).headD "") "claim-op 2"; eq (words ((splitlines r.stdout).getD 1 "")).length 9
+  eq ((splitlines (← t.exec [← bin, "op", "here", "bogus"]).stdout).headD "") "claim-op 2"
   eq (← t.exec [← bin, "op", "here", "bogus"]).code 2
   eq (← t.exec [← bin, "op", "here", "off"]).code 0
   let r ← t.exec [← bin, "here"]
@@ -67,7 +67,7 @@ def test_claim_help_and_op_from_the_binary (t : T) : IO Unit := do
 def test_claim_show_and_op (t : T) : IO Unit := do
   let w ← World.new t
   has (← claim w []).stdout "here: 0 of 8 cores claimed (cap 8 of 8, 0.0 busy), 0.0 of 16.0G claimed (16.0G available)"
-  eq ((splitlines (← claim w ["op", "here", "ls"]).stdout).take 2) ["claim-op 1", "8 0.00 16777216 16777216 8 16777216 0 0 0"]
+  eq ((splitlines (← claim w ["op", "here", "ls"]).stdout).take 2) ["claim-op 2", "8 0.00 16777216 16777216 8 16777216 0 0 0"]
   has (← claim w ["--json"]).stdout "\"ncpu\":8"
   has (← claim w ["--json"]).stdout "{\"v\":1,\"here\":{\"avail_kb\":16777216,\"busy\":0,"
   eq (← claim w ["op", "here", "bogus"]).code 2
@@ -86,12 +86,14 @@ def test_claim_cap_off_on (t : T) : IO Unit := do
 def test_claim_run_holds_the_claim_while_it_runs (t : T) : IO Unit := do
   let w ← World.new t
   let b ← bin
-  let r ← claim w ["run", "--cores", "3", "--mem", "1.5", "--", "sh", "-c", s!"echo {"{"}cores} {"{"}mem} {"{"}claim}; {shquote b} op here ls"]
+  let r ← claim w ["run", "--cores", "3", "--mem", "1.5", "--", "sh", "-c", s!"echo {"{"}cores} {"{"}mem} {"{"}claim} $$; {shquote b} op here ls"]
   eq r.code 0
   let id := s!"sh-{← IO.Process.getPID}-1000000"
-  has r.stdout s!"3 1536 {id}\n"
-  -- held by this process, by its pid and start time
+  has r.stdout s!"3 1536 {id} "
+  let job := (words ((splitlines r.stdout).headD "")).getD 3 ""
+  -- held by this process and the job, each by its pid and start time
   has r.stdout s!"c {id} 3 1572864 p{(← IO.Process.getPID)}@"
+  has r.stdout s!",p{job}@"
   -- and drops it
   eq (← rows w "c").length 0
 
@@ -136,7 +138,7 @@ def test_claim_run_est_is_in_the_claim_line (t : T) : IO Unit := do
   let w ← World.new t
   let b ← bin
   has (← claim w ["run", "--est", "90", "--", "sh", "-c", s!"{shquote b} op here ls"]).stdout " ~90 "
-  eq (← claim w ["run", "--est", "x", "--", "true"]).code 1
+  eq (← claim w ["run", "--est", "x", "--", "true"]).code 2
 
 def test_claim_run_waits_while_the_ledger_is_full (t : T) : IO Unit := do
   let w ← World.new t
@@ -223,9 +225,9 @@ def test_claim_reserve_and_the_one_machine_view (t : T) : IO Unit := do
   let j ← claim w ["--json", "here"]
   has j.stdout "\"reserve_cores\":0"; has j.stdout "\"limit_cores\":8"
   hasnt (← claim w ["here"]).stdout "reserved"
-  eq (← claim w ["reserve", "here", "-1"]).code 1
-  eq (← claim w ["reserve", "here", "x"]).code 1
-  eq (← claim w ["reserve", "here", "2", "--mem", "x"]).code 1
+  eq (← claim w ["reserve", "here", "-1"]).code 2
+  eq (← claim w ["reserve", "here", "x"]).code 2
+  eq (← claim w ["reserve", "here", "2", "--mem", "x"]).code 2
   eq (← claim w ["reserve", "nowhere", "2"]).code 1
   eq (← claim w ["nowhere"]).code 1
 
@@ -242,7 +244,7 @@ def test_claim_ops_on_another_machine_run_claim_there (t : T) : IO Unit := do
   eq (← claim w ["op", "laptop", "hold", "none", "t"]).code 3
   let odd := ["a b", "\"q\"", "$HOME", "it's", "*", "{cores}", ";", "\\", "`id`"]
   let r ← claim w (["op", "laptop", "try", "x", "1", "1024", "-", "t", "60", "who"] ++ odd)
-  eq r.code 0; eq (splitlines r.stdout) ["claim-op 1", "ok 1 1024"]
+  eq r.code 0; eq (splitlines r.stdout) ["claim-op 2", "ok 1 1024"]
   has (← readF [t.d, "far", "laptop", "claim", "ledger"]) (" who " ++ " ".intercalate odd ++ "\n")
   -- this machine's ledger is untouched
   has (← claim w ["here"]).stdout "cap 8 of 8"
@@ -264,23 +266,41 @@ def test_claim_an_unknown_machine (t : T) : IO Unit := do
   let r ← claim w []
   eq r.code 1; has r.stderr "machines: here names this machine"
 
-/-- A reply in another protocol version is refused, naming both; a reply with none is no answer. -/
+/-- Each op carries its wire version. A far side in another version refuses it before it reads the ledger, and a far side
+too old to know `--wire` fails it as a usage error; either way this side names both versions. A reply with none is no answer. -/
 def test_claim_a_different_protocol_version_is_refused (t : T) : IO Unit := do
   let w ← World.new t
-  let old ← script t "old-claim" "echo claim-op 2\necho '8 0.00 16777216 16777216 8 16777216 0 0 0'\n"
+  let b ← bin
+  let old ← script t "old-claim" "echo claim-op 1\necho 'claim: unknown op: --wire' >&2\nexit 2\n"
+  let new ← script t "new-claim" "echo claim-op 3\necho '8 0.00 16777216 16777216 8 16777216 0 0 0'\n"
   let other ← script t "not-claim" "echo hello\n"
-  farConfig t ["laptop", "old", "other"] s!"[machine.old]\nremote = {old.quote}\n[machine.other]\nremote = {other.quote}\n"
+  -- the binary itself, as a far side, sent wire 1
+  let older ← script t "older-caller" s!"for a; do shift; [ \"$a\" = 2 ] && [ \"$prev\" = --wire ] && a=1; set -- \"$@\" \"$a\"; prev=$a; done\nexec {shquote b} \"$@\"\n"
+  farConfig t ["laptop", "old", "new", "other", "older"]
+    s!"[machine.old]\nremote = {old.quote}\n[machine.new]\nremote = {new.quote}\n[machine.other]\nremote = {other.quote}\n[machine.older]\nremote = {older.quote}\n"
   let r ← claim w ["cap", "old", "--cores", "1"]
-  eq r.code 1; has r.stderr "old: claim there speaks claim-op 2, this claim speaks claim-op 1"
-  let r ← claim w ["op", "old", "ls"]
-  eq r.code 1; eq r.stdout "claim-op 1\n"; has r.stderr "old: claim there speaks claim-op 2, this claim speaks claim-op 1"
-  let r ← claim w []
+  eq r.code 1; has r.stderr "old: claim there speaks claim-op 1, this claim speaks claim-op 2"
+  let r ← claim w ["cap", "new", "--cores", "1"]
+  eq r.code 1; has r.stderr "new: claim there speaks claim-op 3, this claim speaks claim-op 2"
+  let r ← claim w ["op", "new", "ls"]
+  eq r.code 1; eq r.stdout "claim-op 2\n"; has r.stderr "new: claim there speaks claim-op 3, this claim speaks claim-op 2"
+  -- the far side refuses a wire it does not speak before it reads or writes its ledger
+  let r ← claim w ["cap", "older", "--cores", "1"]
+  eq r.code 1
+  eq (← exists_ (t.d ++ "/far/older/claim/ledger")) false
+  let r ← t.exec [b, "op", "here", "--wire", "1", "off"]
+  eq r.code 2; eq r.stdout "claim-op 2\n"; has r.stderr "the caller speaks wire 1, this claim speaks wire 2"
+  eq (← exists_ (t.d ++ "/.state/claim/ledger")) false
+  eq (← t.exec [b, "op", "here", "--wire", "2", "off"]).code 0
+  has (← readF [t.d, ".state", "claim", "ledger"]) "off 1"
+  let r ← claim w ["old", "new", "other", "laptop"]
   eq r.code 0
   has r.stdout "laptop: 0 of "
-  has r.stdout "old: claim there speaks claim-op 2, this claim speaks claim-op 1"
+  has r.stdout "old: claim there speaks claim-op 1, this claim speaks claim-op 2"
+  has r.stdout "new: claim there speaks claim-op 3, this claim speaks claim-op 2"
   has r.stdout "other: unreachable (no claim-op reply"
-  let j ← claim w ["--json", "old", "other"]
-  has j.stdout "\"old\":{\"state\":\"refused\""; has j.stdout "\"other\":{\"state\":\"unreachable\""
+  let j ← claim w ["--json", "new", "other"]
+  has j.stdout "\"new\":{\"state\":\"refused\""; has j.stdout "\"other\":{\"state\":\"unreachable\""
 
 /-- `claim` asks here and every configured machine at once, and shows them in the settings' order; a machine that does not
 answer is unreachable and holds up no other. -/
@@ -317,8 +337,8 @@ def test_claim_settings_through_the_command_line (t : T) : IO Unit := do
   eq r.code 1; has r.stderr s!"{t.d}/bad.toml:2: unknown key bogus"
   let r ← claim w ["--config", t.d ++ "/missing.toml"]
   eq r.code 1; has r.stderr s!"{t.d}/missing.toml: no such file"
-  eq (← claim w ["run", "--poll", "0s", "--", "true"]).code 1
-  eq (← claim w ["run", "--no-such-flag", "--", "true"]).code 1
+  eq (← claim w ["run", "--poll", "0s", "--", "true"]).code 2
+  eq (← claim w ["run", "--no-such-flag", "--", "true"]).code 2
   farConfig t ["laptop"] "[machine.desk]\nhost = \"far-desk\"\n"
   eq (← claim w ["cap", "desk", "--cores", "2"]).code 0
   has (← readF [t.d, "far", "far-desk", "claim", "ledger"]) "cap 2 -"
@@ -326,7 +346,7 @@ def test_claim_settings_through_the_command_line (t : T) : IO Unit := do
 
 def test_claim_run_all_is_exclusive_and_refuses_mem (t : T) : IO Unit := do
   let w ← World.new t
-  eq (← claim w ["run", "--cores", "all", "--mem", "1", "--", "true"]).code 1
+  eq (← claim w ["run", "--cores", "all", "--mem", "1", "--", "true"]).code 2
   let r ← claim w ["run", "--cores", "all", "--", "sh", "-c", "echo {cores} {mem}"]
   eq r.stdout "8 16384\n"
   -- held by a reservation: it waits, and runs when that is lifted
@@ -353,7 +373,7 @@ def test_claim_run_short_of_memory_by_unclaimed_use (t : T) : IO Unit := do
   -- the default 2G, with 1.5G free: lowered to nine tenths of it
   availKb w 1572864
   let r ← claim w ["run", "--cores", "1", "--", "sh", "-c", s!"echo {"{"}mem}; {shquote (← bin)} op here ls"] (steady := 0)
-  eq r.code 0; has r.stdout "claim-op 1\n"; eq ((splitlines r.stdout).headD "") "1382"
+  eq r.code 0; has r.stdout "claim-op 2\n"; eq ((splitlines r.stdout).headD "") "1382"
   has r.stdout s!" 1 1415577 p{(← IO.Process.getPID)}@"
   has r.stderr "not 2.0G: unclaimed use leaves at most 1.5G with every claim ended"
   -- with 0.5G free there is nothing to lower it to
