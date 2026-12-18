@@ -401,11 +401,15 @@ def test_claim_run_defaulted_cores_over_the_cap_are_lowered (t : T) : IO Unit :=
   has r.stderr "claiming 1 cores, 2.0G, not 2 cores, 2.0G: here's cap is 1 cores"
   eq (← claim w ["run", "--cores", "2", "--", "true"]).code 255
 
-/-- The job gets its size only through its words: no `jobVars` variable reaches it. -/
+/-- The job gets its size only through its words: its environment has the names a command started the same way has, and
+no `jobVars` variable. -/
 def test_claim_run_sets_no_variables (t : T) : IO Unit := do
   let w ← World.new t
+  let names (out : String) := ((splitlines out).filterMap fun l => (l.splitOn "=").head?).toArray.qsort (· < ·)
   let r ← claim w ["run", "--cores", "3", "--", "env"]
   eq r.code 0; has r.stdout "XDG_STATE_HOME="
+  let some (_, plain) ← w.host.run ["env"] | throw (IO.userError "env did not run")
+  eq (names r.stdout) (names plain)
   for v in jobVars do hasnt r.stdout (v ++ "=")
 
 /-- Fakes for systemd-run and ionice that write their words to a file and run the rest, and a systemctl that logs its words
