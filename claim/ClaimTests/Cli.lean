@@ -550,6 +550,8 @@ def test_claim_global_flags_anywhere_before_the_tail (t : T) : IO Unit := do
       eq r.code 2 s!"{at' ["--wire", "1"]}"; has r.stderr "the caller speaks wire 1, this claim speaks wire 3"
       eq r.stdout (if args.head? == some "op" then "claim-op 3\n" else "")
   eq (← claim w ["--wire", "3", "version"]).stdout s!"claim {VERSION} (wire 3)\n"
+  let r ← claim w ["op", "here", "--bogus", "ls"]
+  eq r.code 2; eq r.stdout "claim-op 3\n"; has r.stderr "unknown option --bogus"
   put (t.d ++ "/other.toml") "cores = 4\n"
   let size := ["sh", "-c", "echo {cores}"]
   for args in [["--config", t.d ++ "/other.toml", "run", "--"] ++ size, ["run", "--config", t.d ++ "/other.toml", "--"] ++ size,
@@ -576,6 +578,7 @@ def test_claim_durations_and_sizes_read_alike (t : T) : IO Unit := do
   has ("\n".intercalate (← rows w "c")) "c a 2 2097152 t1000002 "
   for (flag, v) in [("--ttl", "0"), ("--est", "0"), ("--mem", "0"), ("--poll", "0")] do
     eq (← claim w ["take", "--id", "z", flag, v]).code 2 s!"{flag} {v}"
+  eq (← claim w ["wait", "nojob", "--poll", "0"]).code 2
   let r ← claim w ["take", "--id", "z", "--ttl", "5x"]
   eq r.code 2; has r.stderr "--ttl: not a duration (a count with ms, s, m or h; a bare count is seconds): 5x"
   eq (← claim w ["run", "--steady", "90", "--poll", "1", "--cores", "1", "--", "true"]).code 0

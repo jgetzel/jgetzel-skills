@@ -217,9 +217,14 @@ def Command.usage (c : Command) : String :=
   "usage: " ++ "\n       ".intercalate (c.rows.map fun r => " ".intercalate (r.usage.map strip))
 
 /-- Runs command `c` on its words, read once: its flags as it declares them and the global ones, wherever they stand before
-the words it passes on. A `--wire` other than this claim's is refused before the command runs (after `c`'s header). -/
+the words it passes on. Words that do not read, or a `--wire` other than this claim's, are refused before the command runs
+(after `c`'s header). -/
 def Command.invoke (c : Command) (h : Host IO) (words : List String) : ExceptT UInt32 IO UInt32 := do
-  let l ← orBad h (Args.parse { c.flags with valued := c.flags.valued ++ GLOBAL } words)
+  let l ← match Args.parse { c.flags with valued := c.flags.valued ++ GLOBAL } words with
+    | .ok l => pure l
+    | .error e => do
+      if let some hd := c.header then h.out hd
+      bad h e
   if let some v := l.flags.get "--wire" then
     if v != toString PROTOCOL then
       if let some hd := c.header then h.out hd
