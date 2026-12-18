@@ -239,30 +239,24 @@ def runJob (h : Host IO) (s : Config.Settings) (caps : Wrap.Caps) (g : Wrap.Gran
       if let some ru := o.resetFailed then discard <| h.run ["systemctl", "--user", "reset-failed", ru]
   return rc
 
-/-- The world's processes as `Jobs.state` asks about them. -/
-def jobProcs (h : Host IO) : Jobs.Procs := ⟨h.procs, h.group⟩
-
 /-- Starts `job` under the claim `g` here, in `dir`, detached, as a job of its own (`Jobs.create`): a supervisor
 (`claim supervise`) in its own session holds the claim, runs the job with its output in the job's `log`, ends its part in the
 claim as `leave` does and then writes the job's exit code to `rc`, so a job `wait` saw end has left its claim. Its pid and
 start time are in `pid` before this returns. The job's id. -/
 def detachJob (h : Host IO) (s : Config.Settings) (caps : Wrap.Caps) (g : Wrap.Grant) (job : List String) (scope : Bool)
     (dir : String) (keep : Bool) (ttl : Int) : ExceptT UInt32 IO String := do
-  let jid ← (Jobs.create h.dir g.id : IO _)
+  let jid ← (Jobs.create h.dir g.id job : IO _)
   let d := Jobs.dir h.dir jid
-  IO.FS.writeFile (d ++ "/claim") (g.id ++ "\n")
-  IO.FS.writeFile (d ++ "/cmd") (" ".intercalate job ++ "\n")
-  IO.FS.writeFile (d ++ "/log") ""
   let w := Wrap.wrap caps { s with limit := s.limit && scope } g job
   let argv := h.self ++ ["supervise", "--id", g.id, "--job", jid, "--mem", toString g.memKib, "--ttl", toString ttl] ++
     (w.unit.elim [] fun u => ["--unit", u]) ++ (if keep then ["--keep"] else []) ++
     ["--", "sh", "-c", "exec \"$@\" >>\"$0\" 2>&1", d ++ "/log"] ++ w.argv
   let some sp ← (h.detach argv dir : IO _) | do
-    try IO.FS.removeDirAll d catch _ => pure ()
+    Jobs.remove h.dir jid
     die h "the job's supervisor did not start"
   discard <| (callReply h Via.hereOnly none ["hold", g.id, toString sp] : IO _)
-  let st := ((← h.procs [sp]).bind (·.lookup sp)).getD "-"
-  Jobs.writeWhole (d ++ "/pid") s!"{sp} {st}\n"
+  let st := ((← h.procs.table [sp]).bind (·.lookup sp)).getD "-"
+  Jobs.supervised h.dir jid sp st
   return jid
 
 /-- The flags of a sized request, as `run` and `take` take them. -/
@@ -524,10 +518,7 @@ def superviseCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 :
   let some job := fl.get "--job" | bad h "supervise: no --job"
   let mem ← orBad h (Args.count0 "--mem" ((fl.get "--mem").getD "0"))
   let ttl ← orBad h (Args.count "--ttl" ((fl.get "--ttl").getD (toString Ledger.TIMED)))
-  let d := Jobs.dir h.dir job
-  let note (s : String) : IO Unit := do
-    let f ← IO.FS.Handle.mk (d ++ "/log") .append
-    f.putStrLn s
+  let note := Jobs.note h.dir job
   let h := { h with err := note }
   let pid := (← IO.Process.getPID).toNat
   let rc : UInt32 ← (h.spawn { argv, cwd := none, started := fun p => discard <| callReply h Via.hereOnly none ["hold", id, toString p] } : IO UInt32)
@@ -537,10 +528,8 @@ def superviseCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 :
       let o := Wrap.finish (some u) { cores := 0, memKib := mem, id } result
       if let some msg := o.message then note msg
       if let some ru := o.resetFailed then discard <| h.run ["systemctl", "--user", "reset-failed", ru]
-  if ← (leave h id pid (fl.has "--keep") ttl : IO Bool) then
-    IO.FS.writeFile (d ++ "/drained") ""
-    Jobs.writeWhole (d ++ "/rc") s!"{DRAINED}\n"
-  else Jobs.writeWhole (d ++ "/rc") s!"{rc}\n"
+  let drained ← (leave h id pid (fl.has "--keep") ttl : IO Bool)
+  Jobs.finish h.dir job (if drained then DRAINED else rc).toNat drained
   return 0
 
 /-- `claim wait JOB[@M] [--json]`: waits for a detached job and exits with its code, as often as it is asked; a lost job (its
@@ -556,7 +545,7 @@ def waitCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 := do
     let poll := (Config.resolve f.parsed {} none).pollMs.toNat
     return ← (ended h x (← remoteWait h (← orDie h (f.there {} m)) m id poll) json : IO _)
   repeat
-    match ← (Jobs.state (jobProcs h) h.dir id : IO _) with
+    match ← (Jobs.state h.procs h.dir id : IO _) with
     | .none => die h s!"no job {id} here"
     | .running => h.sleep 200
     | .exited rc => return ← (ended h id (.exited rc) json : IO _)
@@ -575,8 +564,8 @@ def logCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 := do
   if let some m := mach then
     relayLog h (← orDie h (f.there {} m)) m id (fl.has "-f") (Config.resolve f.parsed {} none).pollMs.toNat
     return 0
-  if (← (Jobs.state (jobProcs h) h.dir id : IO _)) == .none then die h s!"no job {id} here"
-  Jobs.copyLog h.dir id start.toNat (fl.has "-f") (return (← Jobs.state (jobProcs h) h.dir id) != .running) (h.sleep 200) h.write
+  if (← (Jobs.state h.procs h.dir id : IO _)) == .none then die h s!"no job {id} here"
+  Jobs.copyLog h.dir id start.toNat (fl.has "-f") (return (← Jobs.state h.procs h.dir id) != .running) (h.sleep 200) h.write
   return 0
 
 /-- What `take` prints of a grant: `<machine> <id>`, or its JSON. -/

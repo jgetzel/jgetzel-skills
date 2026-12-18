@@ -35,7 +35,7 @@ def runOp {m : Type → Type} [Monad m] (h : Host m) (args : List String) : m Re
     | .error e => return (none, { code := 1, err := e })
     | .ok l =>
       let now ← h.now
-      let procs ← h.procs (l.holderPids ++ op.pids).eraseDups
+      let procs ← h.procs.table (l.holderPids ++ op.pids).eraseDups
       let alive (x : Holder) : Bool := procs.all fun ps => ps.contains (x.pid, x.start)
       let (l', r) := op.apply (l.clean now alive) s now procs
       let t := l'.print

@@ -137,10 +137,13 @@ def signalGroup (sig : String) (pgid : Nat) : IO Bool := do
     return r.exitCode == 0
   catch _ => return false
 
+/-- This machine's processes. -/
+def processes : Procs IO := ⟨procs, groupAlive⟩
+
 /-- The ledger in `dir`: the file `ledger`, rewritten whole (a temporary file renamed over it) under an exclusive `flock`
 of the file `lock`, which also covers removing the old records of detached jobs (`Jobs.prune`). The kernel drops the lock when its holder dies; the handle is kept to the end, since dropping it would
 close the file and with it the lock. -/
-def fileStore (dir : System.FilePath) (ps : Jobs.Procs := ⟨procs, groupAlive⟩) : Store IO where
+def fileStore (dir : System.FilePath) (ps : Jobs.Procs := processes) : Store IO where
   withLock f := do
     IO.FS.createDirAll dir
     let lk ← IO.FS.Handle.mk (dir / "lock") .append
@@ -275,8 +278,7 @@ def host (dir : System.FilePath) (config : Option String) (self : List String :=
   out s := IO.println s
   now := return (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.val
   sample := platform.sample
-  procs := procs
-  group := groupAlive
+  procs := processes
   pgids := pgids
   signalGroup := signalGroup
   store := fileStore dir
