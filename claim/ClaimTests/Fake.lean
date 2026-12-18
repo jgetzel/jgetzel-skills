@@ -81,8 +81,7 @@ def World.host (w : World) : Host IO where
       w.fails.set (n - 1)
       return .error "the fake reading failed"
     return .ok (← w.sample.get)
-  procs pids := do return some ((← w.live.get).filter fun (p, _) => pids.contains p)
-  group := w.procs.group
+  procs := w.procs
   pgids pids := do return some ((← w.live.get).filterMap fun (p, _) => if pids.contains p then some (p, p) else none)
   signalGroup sig g := do w.signalled.modify (· ++ [(sig, g)]); return true
   store := System.fileStore w.dir w.procs

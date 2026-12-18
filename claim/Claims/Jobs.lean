@@ -1,4 +1,4 @@
-import Claims.Text
+import Claims.Host
 
 /-! The records of detached jobs: `<state>/jobs/<job>/` holds `claim` (the claim it runs under), `cmd` (the command),
 `log` (its output), `pid` (its supervisor's `pid start`), `rc` (its exit code, once it has ended), `drained` (once its
@@ -11,18 +11,28 @@ def KEEP : Int := 7 * 86400
 
 def dir (state id : String) : String := s!"{state}/jobs/{id}"
 
-/-- A new job's record under `claim`: the first free `<claim>.<n>`, its directory made (creating it is what takes the name). -/
-def create (state claim : String) : IO String := do
+/-- A new job's record under `claim` for the command `cmd`: the first free `<claim>.<n>`, its directory made (creating it
+is what takes the name), with its claim, its command and an empty log. Its id. -/
+def create (state claim : String) (cmd : List String) : IO String := do
   IO.FS.createDirAll (state ++ "/jobs")
   let mut n := 1
   repeat
-    let id := s!"{claim}.{n}"
+    let d := dir state s!"{claim}.{n}"
     try
-      IO.FS.createDir (dir state id)
-      return id
+      IO.FS.createDir d
+      break
     catch _ =>
-      if ← System.FilePath.pathExists (dir state id) then n := n + 1 else throw (IO.userError s!"cannot create {dir state id}")
-  return claim
+      if ← System.FilePath.pathExists d then n := n + 1 else throw (IO.userError s!"cannot create {d}")
+  let id := s!"{claim}.{n}"
+  let d := dir state id
+  IO.FS.writeFile (d ++ "/claim") (claim ++ "\n")
+  IO.FS.writeFile (d ++ "/cmd") (" ".intercalate cmd ++ "\n")
+  IO.FS.writeFile (d ++ "/log") ""
+  return id
+
+/-- Removes job `id`'s record. -/
+def remove (state id : String) : IO Unit := do
+  try IO.FS.removeDirAll (dir state id) catch _ => pure ()
 
 /-- An integer file's number, none when it is missing or not one. -/
 def readInt (p : String) : IO (Option Int) := do
@@ -32,6 +42,21 @@ def readInt (p : String) : IO (Option Int) := do
 def writeWhole (p text : String) : IO Unit := do
   IO.FS.writeFile (p ++ ".tmp") text
   IO.FS.rename (p ++ ".tmp") p
+
+/-- Writes job `id`'s supervisor down: its pid and start time. -/
+def supervised (state id : String) (pid : Nat) (start : String) : IO Unit :=
+  writeWhole (dir state id ++ "/pid") s!"{pid} {start}\n"
+
+/-- A line at the end of job `id`'s log. -/
+def note (state id line : String) : IO Unit := do
+  let f ← IO.FS.Handle.mk (dir state id ++ "/log") .append
+  f.putStrLn line
+
+/-- Writes job `id`'s end: its exit code `rc`, and with `drained` that its machine's drain stopped it (written first, so
+the code is never read without it). -/
+def finish (state id : String) (rc : Nat) (drained : Bool) : IO Unit := do
+  if drained then IO.FS.writeFile (dir state id ++ "/drained") ""
+  writeWhole (dir state id ++ "/rc") s!"{rc}\n"
 
 /-- Where a job stands. `drained`: its machine's drain stopped it, which `wait` says as exit code 75 whatever its own code was.
 `lost`: its supervisor and its process group run no more, and it left no exit code. -/
@@ -43,11 +68,8 @@ inductive State
   | lost
   deriving BEq, Repr
 
-/-- How the world is asked about a job's processes: the process table (as `Host.procs`) and whether a process group
-has any process (as `Host.group`). -/
-structure Procs where
-  table : List Nat → IO (Option (List (Nat × String)))
-  group : Nat → IO Bool
+/-- The processes as a job's record asks about them. -/
+abbrev Procs := Claims.Procs IO
 
 /-- Where job `id` stands. A record whose supervisor is not yet written down is running. A supervisor that is gone leaves
 the job running while its process group (the supervisor's pid, as it leads its own session) has a process; a job found lost

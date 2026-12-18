@@ -16,6 +16,13 @@ structure Job (m : Type → Type) where
   cwd : Option String := none
   started : Nat → m Unit
 
+/-- The processes as the ledger and the jobs' records ask about them. -/
+structure Procs (m : Type → Type) where
+  /-- Of these pids, the running ones with their start times; none when the process table could not be read. -/
+  table : List Nat → m (Option (List (Nat × String)))
+  /-- Whether the process group with this id has a process. -/
+  group : Nat → m Bool
+
 /-- The world. `run`: an argv's exit code and stdout, none when it did not start. -/
 structure Host (m : Type → Type) where
   run : List String → m (Option (Int × String))
@@ -29,10 +36,7 @@ structure Host (m : Type → Type) where
   now : m Int
   /-- This machine's reading, or why it failed. -/
   sample : m (Except String Sample)
-  /-- Of these pids, the running ones with their start times; none when the process table could not be read. -/
-  procs : List Nat → m (Option (List (Nat × String)))
-  /-- Whether the process group with this id has a process. -/
-  group : Nat → m Bool
+  procs : Procs m
   /-- Of these pids, the running ones with their process groups; none when the process table could not be read. -/
   pgids : List Nat → m (Option (List (Nat × Nat)))
   /-- Sends a signal (`TERM`, `KILL`) to a process group: whether it was delivered. -/

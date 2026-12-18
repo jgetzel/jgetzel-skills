@@ -30,29 +30,95 @@ def sampleDarwin : IO (Except String Sample) := do
       (← output "ps" #["-A", "-o", "%cpu"]) (← output "vm_stat" #[])
   catch e => return .error (toString e)
 
-/-- Linux: each pid's /proc/<pid>/stat; a pid with none has ended. -/
-def procsLinux (pids : List Nat) : IO (Option (List (Nat × String))) := do
+/-- Linux: the column `f` of each pid's /proc/<pid>/stat; a pid with none has ended. -/
+def statTable (f : Sample.Field) (pids : List Nat) : IO (Option (List (Nat × String))) := do
   let mut live := []
   for p in pids do
     try
-      if let some s := Sample.statStart (← IO.FS.readFile s!"/proc/{p}/stat") then live := live ++ [(p, s)]
+      if let some s := f.ofStat (← IO.FS.readFile s!"/proc/{p}/stat") then live := live ++ [(p, s)]
     catch e =>
       match e with
       | .noFileOrDirectory .. | .noSuchThing .. => pure ()
       | _ => return none
   return some live
 
-/-- macOS (and any `ps` with `lstart`): one `ps` of every process, in the C locale so a start time reads the same from
-any caller, kept to the pids asked for. Every process rather than `-p`: BSD `ps` rejects a whole list for one pid past its
+/-- macOS (and any `ps` with `lstart`): the column `f` of every process from one `ps`, in the C locale so a start time
+reads the same from any caller. Every process rather than `-p`: BSD `ps` rejects a whole list for one pid past its
 `pid_max`. Each keyword gets its own `-o`, since BSD `ps` takes the rest of the argument as the header. -/
-def procsDarwin (pids : List Nat) : IO (Option (List (Nat × String))) := do
-  if pids.isEmpty then return some []
+def psColumn (f : Sample.Field) : IO (Option (List (Nat × String))) := do
   try
-    let r ← IO.Process.output { cmd := "ps", args := #["-A", "-o", "pid=", "-o", "lstart="], stdin := .null,
+    let r ← IO.Process.output { cmd := "ps", args := #["-A", "-o", "pid=", "-o", f.ps ++ "="], stdin := .null,
                                 env := #[("LC_ALL", some "C")] }
     if r.exitCode != 0 then return none
-    return some ((Sample.psStarts r.stdout).filter fun (p, _) => pids.contains p)
+    return some (Sample.psStarts r.stdout)
   catch _ => return none
+
+/-- macOS: `psColumn` kept to the pids asked for. -/
+def psTable (f : Sample.Field) (pids : List Nat) : IO (Option (List (Nat × String))) := do
+  if pids.isEmpty then return some []
+  return (← psColumn f).map (·.filter fun (p, _) => pids.contains p)
+
+/-- Whether an argv starts and exits 0, its streams closed. -/
+def succeeds (argv : List String) : IO Bool := do
+  let some cmd := argv.head? | return false
+  try
+    let c ← IO.Process.spawn { cmd, args := argv.tail.toArray, stdin := .null, stdout := .null, stderr := .null }
+    return (← c.wait) == 0
+  catch _ => return false
+
+/-- Linux's offer to a job: a systemd user scope where `systemd-run --user --scope` works (a user manager is reachable),
+with `--expand-environment=no` where it takes it, `ionice` where `ionice -c3` works. -/
+def capsLinux : IO Wrap.Caps := do
+  let noExpand ← IO.asTask (succeeds ["systemd-run", "--user", "--scope", "--quiet", "--expand-environment=no", "true"]) .dedicated
+  let ionice ← succeeds ["ionice", "-c3", "true"]
+  let noExpand := match ← IO.wait noExpand with | .ok b => b | .error _ => false
+  let scope ← if noExpand then pure true else succeeds ["systemd-run", "--user", "--scope", "--quiet", "true"]
+  return { systemdRun := scope, ionice, noExpand }
+
+/-- What claim reads one way on Linux and another on macOS: the machine's reading; a column of the process table for these
+pids, the running ones of them (none when the table could not be read); a process's parent, by a lookup made once and asked
+per process; and what the machine offers a job. -/
+structure Platform where
+  sample : IO (Except String Sample)
+  table : Sample.Field → List Nat → IO (Option (List (Nat × String)))
+  parents : IO (Nat → IO (Option Nat))
+  caps : IO Wrap.Caps
+
+/-- Linux: /proc, a parent read from its stat when it is asked for. -/
+def linux : Platform where
+  sample := sampleLinux
+  table := statTable
+  parents := pure fun p => do return ((← statTable .ppid [p]).bind (·.lookup p)).bind String.toNat?
+  caps := capsLinux
+
+/-- macOS: `sysctl`, `ps` and `vm_stat`, every parent from one `ps`; no systemd scope, no `ionice`. -/
+def darwin : Platform where
+  sample := sampleDarwin
+  table := psTable
+  parents := do
+    let t := (← psColumn .ppid).getD []
+    return fun p => pure ((t.lookup p).bind String.toNat?)
+  caps := pure { systemdRun := false, ionice := false }
+
+/-- This machine's platform. -/
+def platform : Platform := if System.Platform.isOSX then darwin else linux
+
+/-- Of these pids, the running ones with their start times, as Linux reads them. -/
+def procsLinux (pids : List Nat) : IO (Option (List (Nat × String))) := linux.table .start pids
+
+/-- Of these pids, the running ones with their start times, as macOS reads them. -/
+def procsDarwin (pids : List Nat) : IO (Option (List (Nat × String))) := darwin.table .start pids
+
+/-- Of these pids, the running ones with their start times, as this OS reads them. -/
+def procs (pids : List Nat) : IO (Option (List (Nat × String))) := platform.table .start pids
+
+/-- Of these pids, the running ones with their process groups, as this OS reads them. -/
+def pgids (pids : List Nat) : IO (Option (List (Nat × Nat))) := do
+  return (← platform.table .pgid pids).map (·.filterMap fun (p, g) => g.toNat?.map (p, ·))
+
+/-- This process's ancestors, its parent first. -/
+def ancestors : IO (List Nat) := do
+  Sample.ancestryM (← platform.parents) (← IO.Process.getPID).toNat 64
 
 /-- Whether the process group `pgid` has a process: signal 0 to the group, sent by `sh`'s builtin `kill` (written `-s 0 --`, the form
 dash, bash and macOS's sh all take). -/
@@ -71,39 +137,13 @@ def signalGroup (sig : String) (pgid : Nat) : IO Bool := do
     return r.exitCode == 0
   catch _ => return false
 
-/-- Linux: each pid's group from /proc/<pid>/stat; a pid with none has ended. -/
-def pgidsLinux (pids : List Nat) : IO (Option (List (Nat × Nat))) := do
-  let mut live := []
-  for p in pids do
-    try
-      if let some g := Sample.statPgrp (← IO.FS.readFile s!"/proc/{p}/stat") then live := live ++ [(p, g)]
-    catch e =>
-      match e with
-      | .noFileOrDirectory .. | .noSuchThing .. => pure ()
-      | _ => return none
-  return some live
-
-/-- macOS: one `ps` of every process, kept to the pids asked for. -/
-def pgidsDarwin (pids : List Nat) : IO (Option (List (Nat × Nat))) := do
-  if pids.isEmpty then return some []
-  try
-    let r ← IO.Process.output { cmd := "ps", args := #["-A", "-o", "pid=", "-o", "pgid="], stdin := .null }
-    if r.exitCode != 0 then return none
-    return some ((Sample.psParents r.stdout).filter fun (p, _) => pids.contains p)
-  catch _ => return none
-
-/-- Of these pids, the running ones with their process groups, as this OS reads them. -/
-def pgids (pids : List Nat) : IO (Option (List (Nat × Nat))) :=
-  if System.Platform.isOSX then pgidsDarwin pids else pgidsLinux pids
-
-/-- Of these pids, the running ones with their start times, as this OS reads them. -/
-def procs (pids : List Nat) : IO (Option (List (Nat × String))) :=
-  if System.Platform.isOSX then procsDarwin pids else procsLinux pids
+/-- This machine's processes. -/
+def processes : Procs IO := ⟨procs, groupAlive⟩
 
 /-- The ledger in `dir`: the file `ledger`, rewritten whole (a temporary file renamed over it) under an exclusive `flock`
 of the file `lock`, which also covers removing the old records of detached jobs (`Jobs.prune`). The kernel drops the lock when its holder dies; the handle is kept to the end, since dropping it would
 close the file and with it the lock. -/
-def fileStore (dir : System.FilePath) (ps : Jobs.Procs := ⟨procs, groupAlive⟩) : Store IO where
+def fileStore (dir : System.FilePath) (ps : Jobs.Procs := processes) : Store IO where
   withLock f := do
     IO.FS.createDirAll dir
     let lk ← IO.FS.Handle.mk (dir / "lock") .append
@@ -136,24 +176,6 @@ def runArgv (argv : List String) : IO (Option (Int × String)) := do
     let out ← child.stdout.readToEnd
     return some ((← child.wait).toNat, out)
   catch _ => return none
-
-/-- Whether an argv starts and exits 0, its streams closed. -/
-def succeeds (argv : List String) : IO Bool := do
-  let some cmd := argv.head? | return false
-  try
-    let c ← IO.Process.spawn { cmd, args := argv.tail.toArray, stdin := .null, stdout := .null, stderr := .null }
-    return (← c.wait) == 0
-  catch _ => return false
-
-/-- This machine's offer to a job: a systemd user scope where `systemd-run --user --scope` works (a user manager is
-reachable), with `--expand-environment=no` where it takes it, `ionice` where `ionice -c3` works. -/
-def caps : IO Wrap.Caps := do
-  if System.Platform.isOSX then return { systemdRun := false, ionice := false }
-  let noExpand ← IO.asTask (succeeds ["systemd-run", "--user", "--scope", "--quiet", "--expand-environment=no", "true"]) .dedicated
-  let ionice ← succeeds ["ionice", "-c3", "true"]
-  let noExpand := match ← IO.wait noExpand with | .ok b => b | .error _ => false
-  let scope ← if noExpand then pure true else succeeds ["systemd-run", "--user", "--scope", "--quiet", "true"]
-  return { systemdRun := scope, ionice, noExpand }
 
 /-- The file a command word names, as execvp finds it on the search path `path`: the word itself when it has a `/`, else
 the first `dir/word` that is a file. -/
@@ -193,28 +215,6 @@ def execFile (path : String) (args : List String) : IO UInt32 := do
 /-- `whichIn` on PATH, the search path the job is started with. -/
 def which (cmd : String) : IO (Option String) := do
   whichIn ((← IO.getEnv "PATH").getD "/usr/bin:/bin") cmd
-
-/-- This process's ancestors, its parent first: Linux's /proc/<pid>/stat, else one `ps` of every process. -/
-def ancestors : IO (List Nat) := do
-  let me := (← IO.Process.getPID).toNat
-  if System.Platform.isOSX then
-    try
-      let r ← IO.Process.output { cmd := "ps", args := #["-A", "-o", "pid=", "-o", "ppid="], stdin := .null }
-      if r.exitCode != 0 then return []
-      let ps := Sample.psParents r.stdout
-      return Sample.ancestry (ps.lookup ·) me 64
-    catch _ => return []
-  let mut out := []
-  let mut p := me
-  for _ in [0:64] do
-    let q ← try pure (Sample.statPpid (← IO.FS.readFile s!"/proc/{p}/stat")) catch _ => pure none
-    match q with
-    | some q =>
-      if q ≤ 1 then break
-      out := out ++ [q]
-      p := q
-    | none => break
-  return out
 
 /-- Passes each signal `w` waits for on to `pid` as `kill -<name>` while `done` is false, at most `fuel` times. -/
 def forward (w : Std.Async.Signal.Waiter) (name : String) (pid : UInt32) (done : IO.Ref Bool) : Nat → IO Unit
@@ -277,14 +277,13 @@ def host (dir : System.FilePath) (config : Option String) (self : List String :=
   err s := IO.eprintln s
   out s := IO.println s
   now := return (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.val
-  sample := if System.Platform.isOSX then sampleDarwin else sampleLinux
-  procs := procs
-  group := groupAlive
+  sample := platform.sample
+  procs := processes
   pgids := pgids
   signalGroup := signalGroup
   store := fileStore dir
   config := config
-  caps := caps
+  caps := platform.caps
   found cmd := return (← which cmd).isSome
   plugins := do pluginsIn ((← IO.getEnv "PATH").getD "")
   exec := execFile
