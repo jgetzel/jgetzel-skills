@@ -1,6 +1,7 @@
 import Std.Time
 import Std.Async.Signal
 import Claims.Host
+import Claims.Jobs
 
 /-! The real world: this machine's readings (Linux's /proc, or macOS's `sysctl`, `ps` and `vm_stat`), its process table,
 the ledger file under its `flock`, processes, the clock. -/
@@ -58,7 +59,7 @@ def procs (pids : List Nat) : IO (Option (List (Nat × String))) :=
   if System.Platform.isOSX then procsDarwin pids else procsLinux pids
 
 /-- The ledger in `dir`: the file `ledger`, rewritten whole (a temporary file renamed over it) under an exclusive `flock`
-of the file `lock`. The kernel drops the lock when its holder dies; the handle is kept to the end, since dropping it would
+of the file `lock`, which also covers removing the old records of detached jobs (`Jobs.prune`). The kernel drops the lock when its holder dies; the handle is kept to the end, since dropping it would
 close the file and with it the lock. -/
 def fileStore (dir : System.FilePath) : Store IO where
   withLock f := do
@@ -66,6 +67,7 @@ def fileStore (dir : System.FilePath) : Store IO where
     let lk ← IO.FS.Handle.mk (dir / "lock") .append
     lk.lock
     try
+      Jobs.prune procs dir.toString (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.val
       let p := dir / "ledger"
       let txt ← if ← p.pathExists then IO.FS.readFile p else pure ""
       let (new, a) ← f txt
@@ -181,8 +183,29 @@ def spawnJob (j : Job IO) : IO UInt32 := do
     done.set true
     for w in ws do w.stop
 
-/-- This machine, its ledger in `dir`, its default settings file `config`. -/
-def host (dir : System.FilePath) (config : Option String) : Host IO where
+/-- Starts an argv in its own session, its standard streams closed. -/
+def detachArgv (argv : List String) (cwd : String) : IO (Option Nat) := do
+  let some cmd := argv.head? | return none
+  try
+    let c ← IO.Process.spawn { cmd, args := argv.tail.toArray, cwd := some cwd, setsid := true, stdin := .null,
+                               stdout := .null, stderr := .null }
+    return some c.pid.toNat
+  catch _ => return none
+
+/-- Runs an argv, its stdout handed to `emit` as it comes. -/
+def streamArgv (argv : List String) (emit : ByteArray → IO Unit) : IO (Option Int) := do
+  let some cmd := argv.head? | return none
+  try
+    let c ← IO.Process.spawn { cmd, args := argv.tail.toArray, stdin := .null, stdout := .piped, stderr := .inherit }
+    repeat
+      let b ← c.stdout.read 65536
+      if b.isEmpty then break
+      emit b
+    return some (← c.wait).toNat
+  catch _ => return none
+
+/-- This machine, its ledger in `dir`, its default settings file `config`, `self` the argv that runs this claim. -/
+def host (dir : System.FilePath) (config : Option String) (self : List String := ["claim"]) : Host IO where
   run := runArgv
   sleep ms := IO.sleep ms.toUInt32
   err s := IO.eprintln s
@@ -196,5 +219,14 @@ def host (dir : System.FilePath) (config : Option String) : Host IO where
   found cmd := return (← which cmd).isSome
   spawn := spawnJob
   ancestors := ancestors
+  detach := detachArgv
+  stream := streamArgv
+  write b := do
+    let o ← IO.getStdout
+    o.write b
+    o.flush
+  self := self
+  dir := dir.toString
+  cwd := return (← IO.currentDir).toString
 
 end Claims.System

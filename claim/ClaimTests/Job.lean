@@ -210,7 +210,171 @@ def test_take_term_to_run_claim_drops_it (t : T) : IO Unit := do
   finally
     discard <| t.exec ["kill", "-9", toString job]
 
+/-- A claim `id` on the far machine `host` of `farConfig`, timed for 15 minutes from now, written to its ledger as it is. -/
+def seedFar (t : T) (host id : String) : IO Unit := do
+  let n ← realNow
+  mkdir s!"{t.d}/far/{host}/claim"
+  put s!"{t.d}/far/{host}/claim/ledger"
+    s!"claim-ledger 1\ncap - -\nreserve 0 0\noff 0\nc {id} 1 1048576 {n} - {n + 900} - test cmd\n"
+
+/-- Whether a process runs, as this OS's process table says (a zombie does not). -/
+def running (pid : Nat) : IO Bool := return ((← System.procs [pid]).bind (·.lookup pid)).isSome
+
+/-- A job on another machine: its output here as it comes, its exit code claim's; its claim and record there are gone after. -/
+def test_remote_run_shows_the_jobs_output_and_code (t : T) : IO Unit := do
+  let w ← World.new t
+  farConfig t ["laptop"]
+  let r ← claim w ["run", "--on", "laptop", "--cores", "1", "--", "sh", "-c", "echo out-{cores} $XDG_STATE_HOME; exit 6"]
+  eq r.code 6
+  eq r.stdout s!"out-1 {t.d}/far/laptop\n"
+  hasnt (← readF [t.d, "far", "laptop", "claim", "ledger"]) "\nc "
+  eq (← System.FilePath.readDir (t.d ++ "/far/laptop/claim/jobs")).size 0
+  eq (← rows w "c").length 0
+
+/-- The job on another machine is its own: a caller killed there leaves it running, and wait gives its code later. -/
+def test_remote_job_outlives_its_caller (t : T) : IO Unit := do
+  let w ← World.new t
+  farConfig t ["laptop"]
+  seedFar t "laptop" "f1"
+  let p ← t.start [← bin, "run", "--claim", "f1@laptop", "--poll", "200ms", "--", "sh", "-c",
+    s!"echo {"{"}claim} > {t.d}/started; while [ ! -e {t.d}/go ]; do sleep 0.05; done; exit 7"]
+  until_ (exists_ (t.d ++ "/started"))
+  let id := strip (← readF [t.d, "started"])
+  eq id "f1"
+  discard <| t.exec ["kill", "-9", toString p.pid]
+  discard <| p.wait
+  put (t.d ++ "/go") ""
+  let r ← claim w ["wait", "--json", id ++ "@laptop"]
+  eq r.code 7; eq r.stdout "{\"v\":1,\"state\":\"exited\",\"rc\":7}\n"
+  eq (← claim w ["wait", id ++ "@laptop"]).code 1
+
+/-- A claim on another machine given with `--keep --ttl` stays there timed anew; one that is gone there never runs the job,
+255; a command missing there is 127. -/
+def test_remote_claim_kept_or_gone (t : T) : IO Unit := do
+  let w ← World.new t
+  farConfig t ["laptop"]
+  seedFar t "laptop" "k1"
+  eq (← claim w ["run", "--claim", "k1@laptop", "--keep", "--ttl", "20m", "--", "true"]).code 0
+  let row := ((← readF [t.d, "far", "laptop", "claim", "ledger"]).splitOn "\n").find? (·.startsWith "c k1 ")
+  let some exp := (row.map words).bind (·[6]?) |>.bind String.toInt? | fail s!"no k1 row: {row}"
+  if exp < (← realNow) + 1100 then fail s!"k1 timed for less than 20m: {row}"
+  let r ← claim w ["run", "--claim", "gone@laptop", "--", "true"]
+  eq r.code 255; has r.stderr "no claim gone here"
+  let r ← claim w ["run", "--claim", "k1@laptop", "--", "no-such-command-claim"]
+  eq r.code 127; has r.stderr "command not found"
+
+/-- A job whose supervisor is killed has no exit code: wait says it was lost, 255. -/
+def test_remote_a_killed_supervisor_is_lost (t : T) : IO Unit := do
+  let w ← World.new t (now := ← realNow)
+  let k := s!"s-{← IO.Process.getPID}-{← realNow}"
+  discard <| claim w ["take", "--id", k]
+  let r ← t.exec [← bin, "run", "--claim", k, "--detach", "--", "sh", "-c",
+    "echo $$ > jobpid; while [ ! -e go ]; do sleep 0.05; done"] (cwd := some t.d)
+  eq r.code 0; eq r.stdout s!"{k}\n"
+  let some sp := (words (← readF [t.d, ".state", "claim", "jobs", k, "pid"])).head?.bind String.toNat? | fail "pid"
+  until_ (exists_ (t.d ++ "/jobpid"))
+  try
+    discard <| t.exec ["kill", "-9", toString sp]
+    until_ do return !(← running sp)
+    let r ← t.exec [← bin, "wait", "--json", k]
+    eq r.code 255; eq r.stdout "{\"v\":1,\"state\":\"lost\",\"rc\":null}\n"; has r.stderr "was lost"
+  finally
+    let job := strip (← readF [t.d, "jobpid"])
+    discard <| t.exec ["kill", "-9", job]
+    until_ do return !(← running (job.toNat?.getD 0))
+
+/-- `--on any` places the job on a machine that has room for it. -/
+def test_remote_on_any_picks_a_machine_with_room (t : T) : IO Unit := do
+  let w ← World.new t
+  farConfig t ["laptop", "desk"]
+  eq (← claim w ["cap", "laptop", "--cores", "1"]).code 0
+  eq (← claim w ["off", "here"]).code 0
+  let r ← claim w ["run", "--on", "any", "--cores", "2", "--", "sh", "-c", "echo {cores} $XDG_STATE_HOME"]
+  eq r.code 0; eq r.stdout s!"2 {t.d}/far/desk\n"
+  has r.stderr "placing: "
+
+/-- The job's directory there is --dir, else this one's path; one that is not there is refused, naming it, and the claim
+taken for the job is dropped. claim copies no files. -/
+def test_remote_a_missing_directory_is_refused (t : T) : IO Unit := do
+  let w ← World.new t
+  farConfig t ["laptop"]
+  let r ← claim w ["run", "--on", "laptop", "--dir", "/nonexistent-claim-dir", "--", "true"]
+  eq r.code 1
+  has r.stderr "/nonexistent-claim-dir: no such directory here; name the job's directory with --dir"
+  hasnt (← readF [t.d, "far", "laptop", "claim", "ledger"]) "\nc "
+  seedFar t "laptop" "f4"
+  let r ← claim w ["run", "--claim", "f4@laptop", "--dir", "/", "--", "pwd"]
+  eq r.code 0; eq r.stdout "/\n"
+  -- a claim given with --claim is the caller's: a job that does not start leaves it
+  seedFar t "laptop" "f5"
+  eq (← claim w ["run", "--claim", "f5@laptop", "--dir", "/nonexistent-claim-dir", "--", "true"]).code 1
+  has (← readF [t.d, "far", "laptop", "claim", "ledger"]) "\nc f5 "
+  let r ← claim w ["run", "--dir", "/nonexistent-claim-dir", "--", "true"]
+  eq r.code 1; has r.stderr "name the job's directory with --dir"
+
+/-- A detached job: run prints its id at once; log follows its output to its end; wait gives its code once and removes its
+record. Its supervisor leads its own session. -/
+def test_detach_then_log_then_wait (t : T) : IO Unit := do
+  let w ← World.new t
+  -- the session id where ps shows it (procps)
+  let sid := if System.Platform.isOSX then "echo sid" else "echo sid $(ps -o sid= -p $$ | tr -d ' ')"
+  let r ← claim w ["run", "--detach", "--cores", "1", "--", "sh", "-c", s!"echo hi {"{"}cores}; {sid} >&2; sleep 0.2; exit 4"]
+  eq r.code 0
+  let id := strip r.stdout
+  let l ← claim w ["log", "-f", id]
+  eq l.code 0
+  let sup := (words (← readF [w.dir, "jobs", id, "pid"])).headD ""
+  let sp := if System.Platform.isOSX then "" else " " ++ sup
+  eq l.stdout s!"hi 1\nsid{sp}\n"
+  eq (← claim w ["log", id, "--from", "3"]).stdout s!"1\nsid{sp}\n"
+  let r ← claim w ["wait", "--json", id]
+  eq r.code 4; eq r.stdout "{\"v\":1,\"state\":\"exited\",\"rc\":4}\n"
+  eq (← exists_ (w.dir ++ "/jobs/" ++ id)) false
+  eq (← claim w ["wait", id]).code 1
+  eq (← claim w ["log", id]).code 1
+  eq (← rows w "c").length 0
+  -- a record that ended more than a week ago goes with the next op; a newer one stays
+  for j in ["old", "new"] do
+    mkdir s!"{w.dir}/jobs/{j}"
+    put s!"{w.dir}/jobs/{j}/rc" "0\n"
+  discard <| t.exec ["touch", "-t", "202001010000", s!"{w.dir}/jobs/old/rc"]
+  discard <| op w ["ls"]
+  eq (← exists_ (w.dir ++ "/jobs/old")) false
+  eq (← exists_ (w.dir ++ "/jobs/new")) true
+  -- on another machine: the id there, then log and wait from here
+  farConfig t ["laptop"]
+  seedFar t "laptop" "f3"
+  let r ← claim w ["run", "--claim", "f3@laptop", "--detach", "--", "sh", "-c", "echo far; exit 9"]
+  eq r.code 0
+  let x := strip r.stdout
+  eq x "f3@laptop"
+  eq (← claim w ["log", "-f", x]).stdout "far\n"
+  eq (← claim w ["wait", x]).code 9
+
+/-- A dropped connection is said and reattached from the byte the output had reached, so none is lost or repeated. -/
+def test_remote_reattaches_after_a_dropped_connection (t : T) : IO Unit := do
+  let w ← World.new t
+  farConfig t ["laptop"]
+  let fake := shquote (t.d ++ "/bin/fake-ssh")
+  let flaky ← script t "flaky-ssh"
+    s!"case \"$*\" in *\" log \"*) [ -e {t.d}/dropped ] || {"{"} touch {t.d}/dropped; {fake} \"$@\" | head -c 3; exit 255; };; esac\nexec {fake} \"$@\"\n"
+  let cfg ← readF [t.d, ".config", "claim", "config.toml"]
+  put (t.d ++ "/.config/claim/config.toml") (cfg.replace (t.d ++ "/bin/fake-ssh") flaky)
+  seedFar t "laptop" "f2"
+  let r ← claim w ["run", "--claim", "f2@laptop", "--", "sh", "-c", "echo abcdefgh; exit 2"]
+  eq r.code 2
+  eq r.stdout "abcdefgh\n"
+  has r.stderr "laptop: the connection dropped; reattaching"
+
 def tests : List Case := [
+  ("test_remote_run_shows_the_jobs_output_and_code", test_remote_run_shows_the_jobs_output_and_code),
+  ("test_remote_job_outlives_its_caller", test_remote_job_outlives_its_caller),
+  ("test_remote_a_killed_supervisor_is_lost", test_remote_a_killed_supervisor_is_lost),
+  ("test_remote_claim_kept_or_gone", test_remote_claim_kept_or_gone),
+  ("test_remote_on_any_picks_a_machine_with_room", test_remote_on_any_picks_a_machine_with_room),
+  ("test_remote_a_missing_directory_is_refused", test_remote_a_missing_directory_is_refused),
+  ("test_detach_then_log_then_wait", test_detach_then_log_then_wait),
+  ("test_remote_reattaches_after_a_dropped_connection", test_remote_reattaches_after_a_dropped_connection),
   ("test_take_lives_for_its_ttl", test_take_lives_for_its_ttl),
   ("test_take_run_claim_consumes_or_keeps", test_take_run_claim_consumes_or_keeps),
   ("test_take_renew_and_drop", test_take_renew_and_drop),

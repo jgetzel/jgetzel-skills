@@ -28,6 +28,8 @@ structure World where
   spawned : IO.Ref (List (List String))
   out : IO.Ref String
   err : IO.Ref String
+  /-- the built `claim`, next to claim-tests -/
+  bin : String
 
 /-- A world in `t`'s dir (its ledger under `.state/<name>`) at `now`, on `IDLE`, where this process runs with its real
 start time, so a `claim` the test runs finds this process's claims alive too. -/
@@ -37,7 +39,8 @@ def World.new (t : T) (name := "claim") (now : Int := 1000000) : IO World := do
   return { dir := s!"{t.d}/.state/{name}", home := t.d, now := ← IO.mkRef now, sample := ← IO.mkRef IDLE,
            fails := ← IO.mkRef 0, live := ← IO.mkRef [(pid, start)],
            caps := ← IO.mkRef { systemdRun := false, ionice := false, os := if System.Platform.isOSX then .darwin else .linux },
-           spawned := ← IO.mkRef [], out := ← IO.mkRef "", err := ← IO.mkRef "" }
+           spawned := ← IO.mkRef [], out := ← IO.mkRef "", err := ← IO.mkRef "",
+           bin := ((← IO.appPath).parent.getD ".").toString ++ "/claim" }
 
 /-- The same world with its own stdout and stderr. -/
 def World.fresh (w : World) : IO World := return { w with out := ← IO.mkRef "", err := ← IO.mkRef "" }
@@ -55,8 +58,10 @@ def World.host (w : World) : Host IO where
     let some cmd := argv.head? | return none
     try
       let child ← IO.Process.spawn { cmd, args := argv.tail.toArray, env := (← w.env).toArray, cwd := some w.home,
-                                     stdin := .null, stdout := .piped, stderr := .null }
+                                     stdin := .null, stdout := .piped, stderr := .piped }
+      let errT ← IO.asTask child.stderr.readToEnd .dedicated
       let out ← child.stdout.readToEnd
+      w.err.modify (· ++ ((← IO.wait errT).toOption.getD ""))
       return some ((← child.wait).toNat, out)
     catch _ => return none
   sleep ms := IO.sleep ms.toUInt32
@@ -94,5 +99,31 @@ def World.host (w : World) : Host IO where
       w.err.modify (· ++ s!"claim: {e}\n")
       return 127
   ancestors := System.ancestors
+  detach argv cwd := do
+    let some cmd := argv.head? | return none
+    try
+      let c ← IO.Process.spawn { cmd, args := argv.tail.toArray, env := (← w.env).toArray, cwd := some cwd, setsid := true,
+                                 stdin := .null, stdout := .null, stderr := .null }
+      let pid := c.pid.toNat
+      if let some st := (← System.procs [pid]).bind (·.lookup pid) then w.live.modify (· ++ [(pid, st)])
+      return some pid
+    catch _ => return none
+  stream argv emit := do
+    let some cmd := argv.head? | return none
+    try
+      let c ← IO.Process.spawn { cmd, args := argv.tail.toArray, env := (← w.env).toArray, cwd := some w.home,
+                                 stdin := .null, stdout := .piped, stderr := .piped }
+      let errT ← IO.asTask c.stderr.readToEnd .dedicated
+      repeat
+        let b ← c.stdout.read 65536
+        if b.isEmpty then break
+        emit b
+      w.err.modify (· ++ ((← IO.wait errT).toOption.getD ""))
+      return some (← c.wait).toNat
+    catch _ => return none
+  write b := w.out.modify (· ++ (String.fromUTF8? b).getD "")
+  self := [w.bin]
+  dir := w.dir
+  cwd := pure w.home
 
 end Claims.Tests

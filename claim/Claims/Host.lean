@@ -39,6 +39,20 @@ structure Host (m : Type → Type) where
   spawn : Job m → m UInt32
   /-- This process's ancestors, its parent first. -/
   ancestors : m (List Nat)
+  /-- Starts an argv in its own session (`setsid`), in the directory given, its standard streams closed: its pid, none when
+  it did not start. -/
+  detach : List String → String → m (Option Nat)
+  /-- Runs an argv, its stdin closed and its stderr passed on, handing its stdout on as it comes: its exit code, none when
+  it did not start. -/
+  stream : List String → (ByteArray → m Unit) → m (Option Int)
+  /-- Bytes to stdout, as they are. -/
+  write : ByteArray → m Unit
+  /-- The argv that runs this claim. -/
+  self : List String
+  /-- The ledger's directory, where the records of detached jobs are kept too. -/
+  dir : String
+  /-- The current directory. -/
+  cwd : m String
   /-- What this machine offers a job: a systemd user scope, `ionice`. -/
   caps : m Wrap.Caps
   /-- Whether a command word names a file to run, as execvp finds it. -/
