@@ -57,10 +57,12 @@ def readFile (h : Host IO) (flag : Option String) : ExceptT UInt32 IO File := do
 def File.noMachine (f : File) (n : String) : String :=
   if f.parsed.isSome then s!"no machine {n} in {f.name}" else s!"no machine {n}: {f.name} does not exist"
 
-/-- How the file's machines are reached, with the flags `o`. -/
-def File.via (f : File) (o : Config.Options) : Via := fun n =>
-  if (Config.resolve f.parsed o none).machines.contains n then opPrefix (Config.resolve f.parsed o (some n))
-  else .error (f.noMachine n)
+/-- How the file's machines are reached, and this machine's limit, with the flags `o`. -/
+def File.via (f : File) (o : Config.Options) : Via where
+  reach n :=
+    if (Config.resolve f.parsed o none).machines.contains n then opPrefix (Config.resolve f.parsed o (some n))
+    else .error (f.noMachine n)
+  limit := (Config.resolve f.parsed o none).limit
 
 /-- A machine named on the command line: none for here, or one the file names. -/
 def File.target (f : File) (n : String) : Except String (Option String) :=

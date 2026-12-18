@@ -34,14 +34,16 @@ private def drained : Ledger :=
     claims := [{ id := "a", cores := 1, mem_kb := 2, start := 3, holders := [⟨4, "s"⟩], who := "w", cmd := "c", stopped := true },
                { id := "b", cores := 1, mem_kb := 2, start := 3, expires := some 9, who := "w", cmd := "c" }] }
 
-#guard drained.print == "claim-ledger 1\ncap - -\nreserve 0 0\noff 1\ndrain 77\nc a 1 2 3 - - 4@s w c\nc b 1 2 3 - 9 - w c\ns a\n"
+#guard drained.print == "{\"claim-ledger\":2,\"cap_cores\":null,\"cap_mem_kb\":null,\"reserve_cores\":0,\"reserve_mem_kb\":0,\"off\":true," ++
+  "\"drain\":77,\"claims\":[{\"id\":\"a\",\"cores\":1,\"mem_kb\":2,\"start\":3,\"est\":null,\"expires\":null," ++
+  "\"holders\":[{\"pid\":4,\"start\":\"s\"}],\"who\":\"w\",\"cmd\":\"c\",\"stopped\":true},{\"id\":\"b\",\"cores\":1,\"mem_kb\":2," ++
+  "\"start\":3,\"est\":null,\"expires\":9,\"holders\":[],\"who\":\"w\",\"cmd\":\"c\",\"stopped\":false}],\"tickets\":[]}\n"
 #guard (Ledger.parse drained.print).toOption == some drained
-#guard (Ledger.parse "claim-ledger 1\ncap - -\nreserve 0 0\noff 1\ns a\n").toOption == none
-private def lsOfDrain : Ls :=
-  { ncpu := 2, busy := 0, total_kb := 3, avail_kb := 3, cap_cores := 2, cap_mem_kb := 3, off := true, drain := some 5 }
+#guard (Ledger.parse (drained.print.replace "\"stopped\":true" "\"stopped\":1")).toOption == none
+private def lsOfDrain : Ls := { sample := { ncpu := 2, busy := 0, total_kb := 3, avail_kb := 3 }, ledger := { off := true, drain := some 5 } }
 
-#guard (parseLs lsOfDrain.text).bind (·.drain) == some 5
-#guard (parseLs { lsOfDrain with drain := none }.text).bind (·.drain) == none
+#guard ((Json.parse lsOfDrain.toJson.compress).toOption.bind Ls.ofJson?).bind (·.ledger.drain) == some 5
+#guard ((Json.parse { lsOfDrain with ledger.drain := none }.toJson.compress).toOption.bind Ls.ofJson?).bind (·.ledger.drain) == none
 
 /-- A process the fake world knows, as a claim's holder. -/
 def holder (w : World) (pid : Nat) (id : String) : IO Unit := do
@@ -112,7 +114,7 @@ def test_drain_term_then_kill_after_the_grace (t : T) : IO Unit := do
   eq (← Claims.Tests.Cli.ended task) 0
   eq (strip (← d.out.get)) "here: drained (stopped 2 claims, killed 1 process groups)"
   let r ← claim w ["wait", "--json", "b.1"]
-  eq r.code 75; eq r.stdout "{\"v\":1,\"state\":\"drained\",\"rc\":75}\n"; has r.stderr "was stopped: its machine was drained"
+  eq r.code 75; eq r.stdout "{\"v\":2,\"state\":\"drained\",\"rc\":75}\n"; has r.stderr "was stopped: its machine was drained"
   eq (← claim w ["wait", "a.1"]).code 75
   eq (← rows w "c").length 0
 
@@ -224,7 +226,7 @@ def test_drain_stops_a_foreground_and_a_detached_job (t : T) : IO Unit := do
     eq (← code.get) (some 75)
     has (← readF [t.d, "out"]) "this machine was drained"
     let w ← t.exec [b, "wait", "--json", jid]
-    eq w.code 75; eq w.stdout "{\"v\":1,\"state\":\"drained\",\"rc\":75}\n"
+    eq w.code 75; eq w.stdout "{\"v\":2,\"state\":\"drained\",\"rc\":75}\n"
     eq (← t.exec [b, "wait", jid]).code 75
     for p in ["fgpid", "dpid"] do
       eq (← running ((strip (← readF [t.d, p])).toNat?.getD 0)) false
@@ -250,7 +252,7 @@ def test_drain_kills_a_job_that_ignores_term (t : T) : IO Unit := do
     has r.stderr "grace over: KILL to 1 process groups"
     eq (← exists_ (t.d ++ "/.state/claim/jobs/" ++ jid ++ "/rc")) false
     let w ← t.exec [b, "wait", "--json", jid]
-    eq w.code 75; eq w.stdout "{\"v\":1,\"state\":\"drained\",\"rc\":75}\n"
+    eq w.code 75; eq w.stdout "{\"v\":2,\"state\":\"drained\",\"rc\":75}\n"
     eq (← running ((strip (← readF [t.d, "dpid"])).toNat?.getD 0)) false
   finally
     killJobs t [] ["dpid"]
@@ -265,7 +267,7 @@ def test_drain_a_remote_machine (t : T) : IO Unit := do
   eq r.code 0
   eq (strip r.stdout) "laptop: drained (stopped 1 claims)"
   has r.stderr "claim: drain laptop: off, deadline in "
-  let led ← readF [t.d, "far", "laptop", "claim", "ledger"]
+  let led ← ledgerAt [t.d, "far", "laptop", "claim", "ledger"]
   has led "off 1\n"; has led "\ndrain "; hasnt led "\nc "
   let j ← claim w ["--json", "laptop"]
   has j.stdout "\"drain_deadline\":"; has j.stdout "\"off\":true"
@@ -273,9 +275,9 @@ def test_drain_a_remote_machine (t : T) : IO Unit := do
   let r ← claim w ["run", "--on", "laptop", "--cores", "1", "--", "true"]
   eq r.code 255; has r.stderr "laptop: off"
   let r ← claim w ["drain", "laptop", "--deadline", "1s", "--json"]
-  eq r.code 0; has r.stdout "{\"v\":1,\"machine\":\"laptop\",\"state\":\"drained\",\"deadline\":"; has r.stdout ",\"stopped\":0,\"killed\":0}"
+  eq r.code 0; has r.stdout "{\"v\":2,\"machine\":\"laptop\",\"state\":\"drained\",\"deadline\":"; has r.stdout ",\"stopped\":0,\"killed\":0}"
   eq (← claim w ["on", "laptop"]).code 0
-  hasnt (← readF [t.d, "far", "laptop", "claim", "ledger"]) "drain"
+  hasnt (← ledgerAt [t.d, "far", "laptop", "claim", "ledger"]) "drain"
   eq (← claim w ["run", "--on", "laptop", "--cores", "1", "--", "true"]).code 0
 
 def tests : List Case := tests%

@@ -1,7 +1,6 @@
 import Claims.Text
 import Claims.Version
 import Claims.Args
-import Claims.Types
 import Claims.View
 import Claims.Sample
 import Claims.Host
@@ -18,6 +17,7 @@ import Claims.Request
 import Claims.RemoteJob
 import Claims.Run
 import Claims.Take
+import Claims.ConfigCmd
 import Claims.Help
 import Claims.Cli
 import Claims.Config

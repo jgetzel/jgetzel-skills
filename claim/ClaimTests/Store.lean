@@ -17,10 +17,15 @@ def sampleLedger : Ledger :=
 
 #guard (Ledger.parse sampleLedger.print).toOption == some sampleLedger
 #guard (Ledger.parse "").toOption == some {}
-#guard (Ledger.parse "claim-ledger 2\n").toOption.isNone
-#guard (Ledger.parse "claim-ledger 1\nc a 1 2 3\n").toOption.isNone
-#guard (sampleLedger.toLs IDLE).text.startsWith "8 0.00 16777216 16777216 6 16777216 1 2 1048576\nc a 2 1024 p12@345,p13@Wed_Dec_17_10:00:00_2026,t900 5 ~60 w a b  c\n"
-#guard (parseLs (sampleLedger.toLs IDLE).text).map (·.queue.map (·.cores)) == some [none, some 2]
+-- another version, an older claim's text file, a file without a version or with a member that does not read: errors
+#guard (Ledger.parse (sampleLedger.print.replace "\"claim-ledger\":2" "\"claim-ledger\":3")).toOption.isNone
+#guard (Ledger.parse "claim-ledger 1\ncap - -\nreserve 0 0\noff 0\n").toOption.isNone
+#guard (Ledger.parse (sampleLedger.print.replace "\"claim-ledger\":2," "")).toOption.isNone
+#guard (Ledger.parse (sampleLedger.print.replace "\"pid\":12" "\"pid\":\"12\"")).toOption.isNone
+#guard (Ledger.parse "{\"claim-ledger\":2}").toOption.isNone
+#guard (lsText { sample := IDLE, ledger := sampleLedger }).startsWith "8 0.00 16777216 16777216 6 16777216 1 2 1048576\nc a 2 1024 p12@345,p13@Wed_Dec_17_10:00:00_2026,t900 5 ~60 w a b  c\n"
+#guard ((Json.parse (Ls.toJson { sample := IDLE, ledger := sampleLedger }).compress).toOption.bind Ls.ofJson?).map
+  (·.ledger.tickets.map (·.cores)) == some [none, some 2]
 -- a claim lives while a holder runs or until it expires; a ticket until it expires
 #guard ((sampleLedger.clean 899 fun _ => false).claims.map (·.id)) == ["a"]
 #guard ((sampleLedger.clean 900 fun h => h.start == "345").claims.map (·.id)) == ["a"]
@@ -35,7 +40,7 @@ def sampleLedger : Ledger :=
 #guard (Ledger.Op.parse ["bogus"]) matches .error { code := 2, .. }
 -- a try held by a pid, with the process table unreadable, is no answer but an error; one by a pid not running is refused
 def heldTry : Ledger.Op := .try_ { id := "a", cores := some 1, mem := 0, holder := some 7, wait_s := 60, who := "w", cmd := "" }
-#guard (heldTry.apply {} (some IDLE) 0 none).2 == { out := "error the process table could not be read\n" }
+#guard (heldTry.apply {} (some IDLE) 0 none).2 == { out := .undecided "the process table could not be read" }
 #guard (heldTry.apply {} (some IDLE) 0 (some [])).2.code == 2
 
 -- the readings: busy cores from two /proc/stat lines, macOS's vm_stat, process start times
@@ -60,7 +65,7 @@ def try_ (w : World) (id cores : String) (est := "-") (holder := "t") (wait := "
 
 def lsHead (w : World) : IO String := return (splitlines (← op w ["ls"]).out).headD ""
 
-def ledger (w : World) : IO Ledger := do IO.ofExcept (Ledger.parse (← ledgerText w))
+def ledger (w : World) : IO Ledger := do IO.ofExcept (Ledger.parse ((← slurp (w.dir ++ "/ledger")).getD ""))
 
 /-- Changes the ledger under the lock, as a test's fixture. -/
 def seed (w : World) (f : Ledger → Ledger) : IO Unit :=
@@ -353,14 +358,17 @@ def test_store_hold_t_renews_a_timed_claim_and_fails_on_a_lapsed_one (t : T) : I
 def test_store_the_ledger_file (t : T) : IO Unit := do
   let w ← World.new t
   eq (← try_ w "r" "1" "60") "ok 1 1024"
-  eq ((splitlines (← readF [w.dir, "ledger"])).take 4) ["claim-ledger 1", "cap - -", "reserve 0 0", "off 0"]
+  let txt ← readF [w.dir, "ledger"]
+  eq ((splitlines txt).length, (txt.take 18).toString) (1, "{\"claim-ledger\":2,")
+  eq ((Ledger.parse txt).toOption.map (·.claims.map (·.id))) (some ["r"])
   eq (← exists_ (w.dir ++ "/ledger.tmp")) false
-  -- another version is an error, and its file is left as it is
-  put (w.dir ++ "/ledger") "claim-ledger 2\n"
-  let r ← op w ["ls"]
-  eq r.code 1; has r.err "claim-ledger 2"
-  eq (← op w ["try", "s", "1", "1024", "-", "t", "60", "w", "c"]).code 1
-  eq (← readF [w.dir, "ledger"]) "claim-ledger 2\n"
+  -- another version is an error, and its file is left as it is; so is an older claim's text file
+  for other in [txt.replace "\"claim-ledger\":2" "\"claim-ledger\":3", "claim-ledger 1\ncap - -\nreserve 0 0\noff 0\n"] do
+    put (w.dir ++ "/ledger") other
+    let r ← op w ["ls"]
+    eq r.code 1; has r.err (if other.startsWith "{" then "claim-ledger 3" else "claim-ledger 1")
+    eq (← op w ["try", "s", "1", "1024", "-", "t", "60", "w", "c"]).code 1
+    eq (← readF [w.dir, "ledger"]) other
 
 /-- This machine's own readings and process table, as `claim` reads them (macOS's on macOS). The `ps` reading is macOS's,
 and is also tried where Linux's `ps` has `lstart`. -/

@@ -158,8 +158,8 @@ def regions (m : Machine) (r : Req) : List String :=
 
 /-- The cases reach every region of the rule, and the desktop's and the Slurm-style ones say what they did. -/
 def test_cases_cover_the_rule (_ : T) : IO Unit := do
-  eq (Admit.decide desktop.1 desktop.2).line s!"ok 3 {12 * GiB}" "the desktop's case"
-  eq (slurm.map fun (m, r) => (Admit.decide m r).line) ["wait 1 15728640 1", "ok 1 0", "wait 1 15728640 1", "ok 1 0", "wait 6 16777216 1"]
+  eq (Admit.decide desktop.1 desktop.2) (.ok 3 (12 * GiB)) "the desktop's case"
+  eq (slurm.map fun (m, r) => Admit.decide m r) [.wait 1 15728640 1, .ok 1 0, .wait 1 15728640 1, .ok 1 0, .wait 6 16777216 1]
     "the Slurm-style cases"
   let counts := (cases.flatMap fun (m, r) => regions m r).foldl (fun (acc : List (String × Nat)) k =>
     match acc.find? (·.1 == k) with
@@ -198,8 +198,8 @@ def test_store_oracle (_ : T) : IO Unit := do
     unless (Ledger.parse l.print).toOption == some l do fail s!"the ledger does not read back\n  case {showCase m r}"
     let .ok op := Ledger.Op.parse (tryArgs r) | fail s!"try's arguments\n  case {showCase m r}"
     let (after, reply) := op.apply l (some (toSample m)) m.now (some [])
-    let want := (Admit.decide m r).line
-    unless reply.out == want ++ "\n" do fail s!"the store says {reply.out.quote}, the model {want.quote}\n  case {showCase m r}"
+    let want := Admit.decide m r
+    unless reply.out == .answer want do fail s!"the store says {repr reply.out}, the model {repr want}\n  case {showCase m r}"
     let some back := (Ledger.parse after.print).toOption | fail s!"the ledger left does not read back\n  case {showCase m r}"
     unless rows (back.model (toSample m) m.now) == rows (Admit.after m r) do
       fail s!"the store left {repr (rows (back.model (toSample m) m.now))}, the model {repr (rows (Admit.after m r))}\n  case {showCase m r}"
@@ -212,10 +212,10 @@ def test_store_try (t : T) : IO Unit := do
     let w ← World.new t (name := s!"c{i}") (now := m.now)
     w.sample.set (toSample m)
     w.host.store.withLock fun _ => return (some (toLedger m).print, ())
-    let out ← runOp w.host (tryArgs r)
-    let want := (Admit.decide m r).line
-    unless strip out.out == want do
-      fail s!"try says {(strip out.out).quote} ({out.code}, {out.err.quote}), the model {want.quote}\n  case {showCase m r}"
+    let out ← runArgs w.host (tryArgs r)
+    let want := Admit.decide m r
+    unless out.out == .answer want do
+      fail s!"try says {repr out.out} ({out.code}, {out.err.quote}), the model {repr want}\n  case {showCase m r}"
     let l ← IO.ofExcept (Ledger.parse (← readF [w.dir, "ledger"]))
     unless rows (l.model (toSample m) m.now) == rows (Admit.after m r) do
       fail s!"try left {repr (rows (l.model (toSample m) m.now))}, the model {repr (rows (Admit.after m r))}\n  case {showCase m r}"

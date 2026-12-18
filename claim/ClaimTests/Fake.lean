@@ -1,6 +1,7 @@
 import Claims.System
 import Claims.Store
 import ClaimTests.Harness
+import ClaimTests.Text
 
 /-! A world for in-process tests: the real ledger store in the test's dir, a clock, readings, a process table and the
 machine's offer to a job (no systemd scope, no ionice unless the test says) that the test sets, the jobs' argvs, and stdout
@@ -137,14 +138,31 @@ def World.host (w : World) : Host IO where
   dir := w.dir
   cwd := pure w.home
 
+/-- A ledger op's reply as a test reads it: its exit code, its answer as text (`outText`), and its error. -/
+structure Said where
+  code : UInt32
+  out : String
+  err : String
+
 /-- A ledger op here, as another process would make it. -/
-def op (w : World) (args : List String) : IO Ledger.Reply := runOp w.host args
+def op (w : World) (args : List String) : IO Said := do
+  let r ← runArgs w.host args
+  return { code := r.code, out := outText r.out, err := r.err }
 
 /-- The `ls` lines of a kind (`c` or `q`). -/
 def rows (w : World) (tag : String) : IO (List String) :=
   return (splitlines (← op w ["ls"]).out).filter (·.startsWith (tag ++ " "))
 
-/-- The ledger file's text, "" before there is one. -/
-def ledgerText (w : World) : IO String := return (← slurp (w.dir ++ "/ledger")).getD ""
+/-- The ledger in the file at `path` in the tests' notation (`ledgerNotation`): "" without a file, its text as it is when it
+does not read. -/
+def ledgerFile (path : String) : IO String := do
+  let some s ← slurp path | return ""
+  return match Ledger.parse s with | .ok l => ledgerNotation l | .error _ => s
+
+/-- `ledgerFile` of the path of `parts`. -/
+def ledgerAt (parts : List String) : IO String := ledgerFile ("/".intercalate parts)
+
+/-- The world's ledger in the tests' notation, "" before there is one. -/
+def ledgerText (w : World) : IO String := ledgerFile (w.dir ++ "/ledger")
 
 end Claims.Tests

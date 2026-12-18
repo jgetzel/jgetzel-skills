@@ -10,9 +10,7 @@ namespace Claims
 def nestedIn (h : Host IO) (pid : Nat) : IO (Option (String × Int × Int)) := do
   let anc ← h.ancestors
   if anc.isEmpty then return none
-  let r ← callReply h Via.hereOnly none ("held" :: anc.map toString)
-  let [id, c, m] := words r.out | return none
-  let (some c, some m) := (parseInt c, parseInt m) | return none
+  let .held (some (id, c, m)) := (← callReply h Via.hereOnly none ("held" :: anc.map toString)).out | return none
   let j ← callReply h Via.hereOnly none ["hold", id, toString pid]
   return if j.code == 0 then some (id, c, m) else none
 
@@ -47,14 +45,16 @@ def detachJob (h : Host IO) (s : Config.Settings) (caps : Wrap.Caps) (g : Wrap.G
   Jobs.supervised h.dir jid sp st
   return jid
 
-/-- Ends this process's part in claim `id` here, which it holds: when no other process holds it, it is dropped, or with
-`keep` timed for `ttl` seconds from now, in the same step that takes this holder off (a claim the drain stopped is dropped). Whether the claim was stopped by the drain. -/
-def leave (h : Host IO) (id : String) (pid : Nat) (keep : Bool) (ttl : Int) : IO Bool := do
-  let r ← callReply h Via.hereOnly none (["unhold", id, toString pid] ++ if keep then [toString ttl] else [])
-  if r.code != 0 then return false
-  let [live, stopped] := words r.out | return false
-  if live == "0" && (!keep || stopped == "1") then release h Via.hereOnly none id
-  return stopped == "1"
+/-- Ends process `pid`'s part in claim `id` on `mach` (here by default): when no other running process holds it, it is
+dropped, or with `keep` timed for `ttl` seconds from now, in the same step that takes this holder off (a claim the drain
+stopped is dropped). Whether the claim was stopped by the drain. From another machine, `pid` is 0, which no process there
+has: the claim ends only when no running process there holds it. -/
+def leave (h : Host IO) (id : String) (pid : Nat) (keep : Bool) (ttl : Int) (via : Via := Via.hereOnly)
+    (mach : Option String := none) : IO Bool := do
+  let .unhold live stopped := (← callReply h via mach (["unhold", id, toString pid] ++ if keep then [toString ttl] else [])).out
+    | return false
+  if live == 0 && (!keep || stopped) then release h via mach id
+  return stopped
 
 /-- What `run --detach` prints of the job it started under claim `claim`: its id (`JOB@M` on another machine), or its JSON. -/
 def detached (json : Bool) (mach : Option String) (claim job : String) : String :=
@@ -65,9 +65,11 @@ def detached (json : Bool) (mach : Option String) (claim job : String) : String 
     | none => job
 
 /-- Runs `cmd` on `m` under its claim `id`: `claim run --claim id --dir dir --detach` there, which answers the job's id, then,
-unless `--detach`, its log followed and its exit code. A claim that this run `took` is dropped when the job does not start. -/
-def remoteRun (h : Host IO) (r : Request) (fl : Args.Flags) (m id : String) (cmd : List String) (dir : String)
-    (took : Bool) : ExceptT UInt32 IO UInt32 := do
+unless `--detach`, its log followed and its exit code. When the job does not start, the claim ends there unless `--keep`:
+the far side's `run --claim` ends it once it holds it, and this side ends it too, for a far side that refused before it
+held it, unless a running process there holds it. -/
+def remoteRun (h : Host IO) (r : Request) (fl : Args.Flags) (m id : String) (cmd : List String) (dir : String) :
+    ExceptT UInt32 IO UInt32 := do
   let there ← orDie h (r.f.there r.o m)
   let pass := (if fl.has "--no-nice" then ["--no-nice"] else []) ++ (if fl.has "--no-limit" then ["--no-limit"] else []) ++
     (if fl.has "--keep" then ["--keep", "--ttl", s!"{r.ttl}s"] else [])
@@ -75,7 +77,7 @@ def remoteRun (h : Host IO) (r : Request) (fl : Args.Flags) (m id : String) (cmd
     ["--"] ++ cmd)) : IO _)
   let jid := started.bind fun (c, out) => if c == 0 && Ledger.okId (strip out) then some (strip out) else none
   let some jid := jid | do
-    if took then (release h (r.f.via r.o) (some m) id : IO Unit)
+    unless fl.has "--keep" do discard (leave h id 0 false 0 (r.f.via r.o) (some m) : IO Bool)
     h.err s!"claim: {m}: the job did not start"
     throw ((started.bind fun (c, _) => [NOT_FOUND, NOT_RUN].find? (·.toNat == c)).getD 1)
   if fl.has "--detach" then
@@ -87,8 +89,10 @@ def remoteRun (h : Host IO) (r : Request) (fl : Args.Flags) (m id : String) (cmd
 /-- `claim run [--on M|any] [--claim ID[@M]] [--keep] [--ttl D] [--dir DIR] [--detach] [--cores N|all] [--mem SIZE] [--est D]
 [--who NAME] [--poll D] [--steady D] [--no-nice] [--no-limit] -- cmd…`. With `--claim`, the command runs
 under that claim, which this process and the job then hold; inside a claim an ancestor holds here, it runs in that one.
-Either way it neither claims nor waits, and drops the claim at the end only when no other process holds it (`--keep`:
-times it for `--ttl`). On another machine the command runs detached there and is followed from here. -/
+Either way it neither claims nor waits. A claim given with `--claim` is held first, then ends when `claim run` ends, whether
+the job started or not: dropped when no other process holds it (`--keep`: timed for `--ttl`). Without one, a directory or
+command that is not there is refused before anything is claimed. On another machine the command runs detached there and is
+followed from here. -/
 def runCmd (h : Host IO) (i : Invocation) : ExceptT UInt32 IO UInt32 := do
   let (fl, cmd) := (i.flags, i.tail)
   if cmd.isEmpty then bad h i.usage
@@ -103,15 +107,16 @@ def runCmd (h : Host IO) (i : Invocation) : ExceptT UInt32 IO UInt32 := do
     | some x => do pure (some (← orBad h (r.f.ref x)))
     | none => pure none
   let remote := cands.all (·.isSome) || claimRef.any (·.2.isSome)
+  let given := claimRef.any (·.2.isNone)
   let dir ← match fl.get "--dir" with
     | some d =>
-      if remote || cands.length > 1 || (← System.FilePath.isDir d) then pure d
+      if remote || given || cands.length > 1 || (← System.FilePath.isDir d) then pure d
       else die h s!"{d}: no such directory here; name the job's directory with --dir"
     | none => h.cwd
   let notFound (w : String) : ExceptT UInt32 IO Unit := do
     unless ← h.found w do h.err s!"claim: {w}: command not found"; throw NOT_FOUND
   let word := cmd.headD ""
-  unless remote || word.contains '{' do notFound word
+  unless remote || given || word.contains '{' do notFound word
   let caps ← h.caps
   let pid := (← IO.Process.getPID).toNat
   let detach := fl.has "--detach"
@@ -121,8 +126,7 @@ def runCmd (h : Host IO) (i : Invocation) : ExceptT UInt32 IO UInt32 := do
       die h s!"{dir}: no such directory here; name the job's directory with --dir"
     let g : Wrap.Grant := { cores := c, memKib := m, id }
     let job := Wrap.substArgv g cmd
-    if word.contains '{' then
-      try notFound (job.headD "") catch e => do discard (leave h id pid keep r.ttl : IO Bool); throw e
+    try notFound (job.headD "") catch e => do discard (leave h id pid keep r.ttl : IO Bool); throw e
     if detach then
       let jid ← try detachJob h r.s caps g job (!others) dir keep r.ttl
         catch e => do discard (leave h id pid keep r.ttl : IO Bool); throw e
@@ -135,13 +139,13 @@ def runCmd (h : Host IO) (i : Invocation) : ExceptT UInt32 IO UInt32 := do
       return DRAINED
     return rc
   if let some (id, mach) := claimRef then
-    if let some m := mach then return ← remoteRun h r fl m id cmd dir false
+    if let some m := mach then return ← remoteRun h r fl m id cmd dir
     let j ← (callReply h Via.hereOnly none ["hold", id, toString pid] : IO _)
     if j.code == 3 then
       h.err s!"claim: no claim {id} here (it ended, or its time ran out)"
       return NOT_RUN
     if j.code != 0 then die h (if j.err.isEmpty then s!"hold {id} failed" else j.err)
-    let [some c, some m, some o] := (words j.out).map parseInt | die h s!"hold {id}: {j.out.quote}"
+    let .hold c m o := j.out | die h s!"hold {id}: no answer"
     return ← under id c m (o != 0) (fl.has "--keep")
   if cands == [none] then
     if let some (id, c, m) ← (nestedIn h pid : IO _) then return ← under id c m true false
@@ -149,7 +153,7 @@ def runCmd (h : Host IO) (i : Invocation) : ExceptT UInt32 IO UInt32 := do
   let id := newId who pid (← h.now)
   let ask := r.ask cands id who (" ".intercalate cmd) pid none
   let some (chosen, got, gotMem) ← (acquire h ask : IO _) | return NOT_RUN
-  if let some m := chosen then return ← remoteRun h r fl m id cmd dir true
+  if let some m := chosen then return ← remoteRun h r fl m id cmd dir
   under id got gotMem false false
 
 /-- `claim supervise --id CLAIM --job JOB --mem KIB --ttl S [--unit U] [--keep] -- argv…`: a detached job's supervisor (`detachJob`). -/

@@ -92,8 +92,9 @@ def test_error_bad_values (_ : T) : IO Unit := do
   bad "poll = \"0s\"" "c.toml:1: poll: not more than 0: 0s"
   bad "machines = [\"here\"]" "c.toml:1: machines: here names this machine"
   bad "[machine.here]" "c.toml:1: [machine.here]: here names this machine"
-  bad "machines = [\"a\", \"v\"]" "c.toml:1: machines: v is the version in claim's JSON"
-  bad "[machine.v]" "c.toml:1: [machine.v]: v is the version in claim's JSON"
+  -- v is a machine name like any other: show --json lists the machines apart from its version
+  eq (← ok "machines = [\"a\", \"v\"]").machines (some ["a", "v"])
+  discard <| ok "[machine.v]"
   bad "cores = x" "c.toml:1: expected a string, integer, boolean or array, got \"x\""
   bad "cores =" "c.toml:1: expected a value"
 

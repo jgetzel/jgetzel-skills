@@ -2,6 +2,7 @@ import Claims.Show
 import Claims.Run
 import Claims.Take
 import Claims.Drain
+import Claims.ConfigCmd
 
 /-! claim's commands as one table, and what is built from it: each command's words read once (its flags and the global
 ones), its usage, the help, `claim help`, and the names a plugin cannot take; `claim version`; and `claim <name>` for a name
@@ -61,8 +62,8 @@ def table : List Command := [
   { name := "help", flags := { tail := .after 1 }, run := none,
     rows := [
       { usage := ["claim --skill"],
-        summary := ["prints a manual for agents: when to run a command under claim, how, and what",
-                    "the exit codes mean (claim installs it nowhere)"] },
+        summary := ["prints a manual for agents, in markdown: when to run a command under claim, how,",
+                    "and what the exit codes mean (claim installs it nowhere)"] },
       { usage := ["claim help [NAME]"],
         summary := ["this help; of a plugin, its own (claim-NAME --help)"] },
       { usage := ["claim <name> …"],
@@ -76,6 +77,11 @@ def table : List Command := [
     rows := [
       { usage := ["claim version [--json]"],
         summary := ["claim's version and its wire version (--version: the same)"] }] },
+  { name := "config", flags := { bare := ["--json"] }, run := some configCmd,
+    rows := [
+      { usage := ["claim config [--json]"],
+        summary := ["the settings as claim reads them, read only: the size, poll, steady, nice and",
+                    "limit, and each machine's host, transport and remote"] }] },
   { name := "drain", flags := { valued := ["--deadline", "--grace", "--poll", "--as"], bare := ["--json"] }, run := some drainCmd,
     rows := [
       { usage := ["claim drain <machine|here> [--deadline D] [--grace D] [--poll D] [--json]"],
@@ -147,8 +153,8 @@ def table : List Command := [
   { name := "op", flags := { tail := .after 1 }, header := some opHeader, run := some opCmd,
     rows := [
       { usage := ["claim op <machine|here> <try|drop|hold|unhold|held|renew|ls|cap|reserve|off|on|drain|draining|stop> <args…>"],
-        summary := ["a ledger op, its output as is after a first line `claim-op 3` (exit 1:",
-                    "failed or no answer, 2: bad args, 3: no such claim)"] }] },
+        summary := [s!"a ledger op: a first line `claim-op {PROTOCOL}`, then its reply as JSON {"{"}code,err,out}",
+                    "(code and exit 1: failed or no answer, 2: bad args, 3: no such claim)"] }] },
   { name := "supervise", run := some superviseCmd,
     flags := { valued := ["--id", "--job", "--mem", "--ttl", "--unit"], bare := ["--keep"], tail := .dashes } }]
 
@@ -184,8 +190,8 @@ def help : String := "\n".intercalate <|
    "where seconds are meant. SIZE is a number with K, M or G (powers of 1024), a bare number being G (8, 512M, 1.5G).",
    "Every command takes --config FILE and --wire VERSION (a caller's other wire is refused) anywhere before -- (op: before",
    "its op); a plugin's words are its own. A machine is `here` or one the settings name (`machines`, [machine.NAME] tables);",
-   "an op on one runs `<transport> <remote> op here --wire 3 …`, by default",
-   "`ssh -o BatchMode=yes -o ConnectTimeout=5 NAME claim op here --wire 3 …`."]
+   s!"an op on one runs `<transport> <remote> op here --wire {PROTOCOL} …`, by default",
+   s!"`ssh -o BatchMode=yes -o ConnectTimeout=5 NAME claim op here --wire {PROTOCOL} …`."]
 
 /-- The help, then the plugins on PATH. -/
 def helpWithPlugins (h : Host IO) : IO Unit := do

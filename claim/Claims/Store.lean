@@ -19,18 +19,16 @@ def sampled {m : Type → Type} [Monad m] (h : Host m) (tries : Nat := 3) : m (E
       if i + 1 < tries then h.sleep 200
   return .error s!"reading the machine failed {tries} times: {last}"
 
-/-- Runs the op `args` (`Ledger.Op.parse`) on this machine's ledger. -/
-def runOp {m : Type → Type} [Monad m] (h : Host m) (args : List String) : m Reply := do
-  let op ← match Op.parse args with
-    | .ok op => pure op
-    | .error r => return r
+/-- Runs `op` on this machine's ledger; an `ls` says whether claimed memory is enforced here, with `limit` this machine's
+setting. -/
+def runOp {m : Type → Type} [Monad m] (h : Host m) (limit : Bool) (op : Op) : m Reply := do
   let mut reading : Option Sample := none
   if op.reads then
     match ← sampled h with
     | .ok x => reading := some x
-    | .error e => return (match op with | .try_ _ => { out := s!"error {e}\n" } | _ => { code := 1, err := e })
+    | .error e => return (match op with | .try_ _ => { out := .undecided e } | _ => { code := 1, err := e })
   let s := reading
-  h.store.withLock fun txt => do
+  let r ← h.store.withLock fun txt => do
     match Ledger.parse txt with
     | .error e => return (none, { code := 1, err := e })
     | .ok l =>
@@ -40,5 +38,16 @@ def runOp {m : Type → Type} [Monad m] (h : Host m) (args : List String) : m Re
       let (l', r) := op.apply (l.clean now alive) s now procs
       let t := l'.print
       return (if t == txt then none else some t, r)
+  match r.out with
+  | .ls l =>
+    let e : Enforcement ← if !limit then pure .unlimited else if (← h.caps).systemdRun then pure .scope else pure .noScope
+    return { r with out := .ls { l with enforced := some e } }
+  | _ => return r
+
+/-- Runs the op `args` (`Ledger.Op.parse`) on this machine's ledger, as `runOp`. -/
+def runArgs {m : Type → Type} [Monad m] (h : Host m) (args : List String) (limit := true) : m Reply :=
+  match Op.parse args with
+  | .ok op => runOp h limit op
+  | .error r => pure r
 
 end Claims

@@ -23,6 +23,12 @@ def short (fixed : Bool) (room held steady : Int) : Short :=
 /-- How long (s) a waiting request's ticket keeps its place without another try: three polls, at least a minute. -/
 def ticketWait (pollMs : Nat) : Int := max 60 (3 * ((pollMs + 999) / 1000 : Nat))
 
+/-- What a machine answered a try: the rule's answer, or that it could not decide now (asking again may). -/
+inductive Try
+  | answer (a : Admit.Answer)
+  | error (why : String)
+  deriving BEq, Repr
+
 /-- What the loop needs of its caller. `cands` are the machines asked for (none: here). -/
 structure Ask where
   cands : List (Option String)
@@ -49,10 +55,17 @@ structure Ask where
 
 /-- Real idle cores of a machine: `ncpu - max busy claimed`, at least 0. -/
 def idleCores (l : Ls) : Float :=
-  let cc : Int := l.claims.foldl (fun s c => s + c.cores) 0
+  let cc : Int := l.ledger.claims.foldl (fun s c => s + c.cores) 0
   let used := if l.busy > Float.ofInt cc then l.busy else Float.ofInt cc
-  let x := Float.ofInt l.ncpu - used
+  let x := Float.ofInt l.sample.ncpu - used
   if x < 0 then 0 else x
+
+/-- A sized request of `mem` KiB is short of memory by unclaimed use: more than is available plus what every live claim
+holds, so no claim ending lets it in. -/
+def Ls.memShort (l : Ls) (mem : Int) : Bool := mem > l.sample.avail_kb + l.claimedMem
+
+/-- The most memory (KiB) a sized request could hold with every live claim ended (`Admit.freeM + Admit.cm`). -/
+def Ls.memRoom (l : Ls) (now : Int) : Int := let m := l.model now; Admit.freeM m + Admit.cm m
 
 /-- `us` by real idle cores, most first; a tie keeps the order given (here first), a machine that did not answer goes last. -/
 def rankByIdle (xs : List (Option String × Option Float)) : List (Option String × Option Float) :=
@@ -95,11 +108,11 @@ inductive Verdict
 that was missing: a defaulted size over a cap is lowered to it, else nothing can run the job. -/
 def Loop.judge (s : Loop) (seen : List (Option String × Try)) (gone : Bool) : Verdict :=
   let a := s.a
-  let anyWait := seen.any fun (_, x) => match x with | .wait .. | .error _ => true | _ => false
+  let anyWait := seen.any fun (_, x) => match x with | .answer (.wait ..) | .error _ => true | _ => false
   let s' := { s with first := false }
   if !anyWait && (s.first || !gone) then
     let capped := seen.findSome? fun (c, x) => match x, s.size.cores with
-      | .never capc capm, some n =>
+      | .answer (.never capc capm), some n =>
         let n' := if a.coresFixed then n else min n capc
         let g' := if a.memFixed then s.size.mem else min s.size.mem capm
         if 1 ≤ n' && n' ≤ capc && g' ≤ capm && (n' != n || g' != s.size.mem) then some (c, capc, capm, n, n', g') else none
@@ -111,10 +124,10 @@ def Loop.judge (s : Loop) (seen : List (Option String × Try)) (gone : Bool) : V
     | none =>
       .refuse (s!"claim: nothing can run this job: " ++ "; ".intercalate (a.cands.map fun c =>
         s!"{nameOf c}: " ++ match seen.lookup c with
-          | some (.never x y) =>
+          | some (.answer (.never x y)) =>
             if a.size.cores.isNone then s!"the cap ({x} cores, {gi y}G) is below the whole machine"
             else s!"needs more than the cap ({x} cores, {gi y}G)"
-          | some .off => "off"
+          | some (.answer .off) => "off"
           | _ => "unreachable") ++
         (if a.size.cores.isNone then s!". Ask for a count of cores, or lift the cap: `claim cap <machine> --cores all --mem all`."
          else s!". Lower --cores/--mem, or `claim cap`/`on`."))
@@ -136,11 +149,11 @@ def Loop.report (s : Loop) (now : Int) (seen : List (Option String × Try)) (rea
   let s := { s with lastWhy := now }
   let rows := seen.zip reads
   let parts := rows.map fun ((c, x), l) => match x, l with
-    | .wait fc fm ah, some l => s!"{nameOf c}: " ++ ((l.bind (·.waitLine now a.id)).getD s!"{fc} cores, {gi fm}G free, {ah} ahead")
+    | .answer (.wait fc fm ah), some l => s!"{nameOf c}: " ++ ((l.bind (·.waitLine now a.id)).getD s!"{fc} cores, {gi fm}G free, {ah} ahead")
     | .error e, _ => s!"{nameOf c}: {e}; asking again"
     | _, _ => s!"{nameOf c}: no room"
   let rooms : List (Option Int) := rows.filterMap fun ((_, x), l) => match x, l with
-    | .wait .., some l => some (if s.size.cores.isNone then none else l.bind fun l => if l.memShort s.size.mem then some (l.memRoom now) else none)
+    | .answer (.wait ..), some l => some (if s.size.cores.isNone then none else l.bind fun l => if l.memShort s.size.mem then some (l.memRoom now) else none)
     | _, _ => none
   let room := if !rooms.isEmpty && rooms.all (·.isSome) then (rooms.filterMap id).max? else none
   let say (s : Loop) (tail : String) : Report :=
@@ -167,7 +180,7 @@ def rank {m : Type → Type} [Monad m] (h : Host m) (a : Ask) : m (List (Option 
   if a.cands.length ≤ 1 then return a.cands
   let mut reads : List (Option String × Option Float) := []
   for c in a.cands do
-    reads := reads ++ [(c, (parseLs ((← call h a.via c ["ls"]).getD "")).map idleCores)]
+    reads := reads ++ [(c, match ← call h a.via c ["ls"] with | some (.ls l) => some (idleCores l) | _ => none)]
   let (order, say) := placing a reads
   h.err say
   return order
@@ -186,12 +199,12 @@ def attempt {m : Type → Type} [Monad m] (h : Host m) (a : Ask) (order : List (
   let mut seen : List (Option String × Try) := []
   let mut gone := false
   for c in order do
-    let r := parseTry ((← call h a.via c ["try", a.id, size.cores.elim "all" toString, toString size.mem, (a.est.elim "-" toString), a.holder c,
-      toString (ticketWait a.pollMs), a.who, a.cmd]).getD "")
-    match r with
-    | .ok n g => return (some (c, n, g), seen, gone)
-    | .gone => gone := true
-    | x => seen := seen ++ [(c, x)]
+    match ← call h a.via c ["try", a.id, size.cores.elim "all" toString, toString size.mem, (a.est.elim "-" toString), a.holder c,
+      toString (ticketWait a.pollMs), a.who, a.cmd] with
+    | some (.answer (.ok n g)) => return (some (c, n, g), seen, gone)
+    | some (.answer x) => seen := seen ++ [(c, .answer x)]
+    | some (.undecided why) => seen := seen ++ [(c, .error why)]
+    | _ => gone := true
   return (none, seen, gone)
 
 /-- What one round of tries came to: granted on a machine, waiting on some, never fitting, every machine off, or no
@@ -212,10 +225,10 @@ def once {m : Type → Type} [Monad m] (h : Host m) (a : Ask) : m Once := do
   if let some (c, n, g) := won then
     for (o, _) in seen do release h a.via o a.id
     return .granted c n g
-  let waits := seen.filterMap fun (c, x) => match x with | .wait .. | .error _ => some c | _ => none
+  let waits := seen.filterMap fun (c, x) => match x with | .answer (.wait ..) | .error _ => some c | _ => none
   if !waits.isEmpty then return .waiting waits
   if seen.isEmpty then return .unreachable
-  if seen.all (·.2 == .off) then return .off
+  if seen.all (·.2 == .answer .off) then return .off
   return .never
 
 /-- Claims on one of `a.cands` and waits for room (a machine whose reading failed is asked again, as one that waits): the machine, the cores and the memory granted, or none (after saying why)
@@ -241,7 +254,7 @@ def acquire {m : Type → Type} [Monad m] (h : Host m) (a : Ask) : m (Option (Op
       let mut reads : List (Option (Option Ls)) := []
       for (c, x) in seen do
         match x with
-        | .wait .. => reads := reads ++ [some (parseLs ((← call h a.via c ["ls"]).getD ""))]
+        | .answer (.wait ..) => reads := reads ++ [some (match ← call h a.via c ["ls"] with | some (.ls l) => some l | _ => none)]
         | _ => reads := reads ++ [none]
       match s.report now seen reads with
       | .retry s' say => s := s'; h.err say; continue
