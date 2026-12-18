@@ -95,8 +95,9 @@ def test_claim_run_nothing_fits_is_255 (t : T) : IO Unit := do
 
 def test_claim_run_at_the_lowest_priority_and_with_its_claim (t : T) : IO Unit := do
   let w ← World.new t
+  let niced := strip (← t.exec ["nice", "-n", "19", "sh", "-c", "ps -o nice= -p $$ | tr -d ' '"]).stdout
   let r ← claim w ["run", "--cores", "2", "--", "sh", "-c", "echo $SWARM_CORES nice=$(ps -o nice= -p $$ | tr -d ' ')"]
-  eq r.stdout "2 nice=19\n"; eq r.code 0
+  eq r.stdout s!"2 nice={niced}\n"; eq r.code 0
   eq (← rows w "c").length 0
   -- where ionice works the job's I/O class is idle
   if (← t.exec ["ionice", "-c3", "true"]).code == 0 then
