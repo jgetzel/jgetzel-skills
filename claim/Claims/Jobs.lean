@@ -1,8 +1,8 @@
 import Claims.Text
 
 /-! The records of detached jobs: `<state>/jobs/<job>/` holds `claim` (the claim it runs under), `cmd` (the command),
-`log` (its output), `pid` (its supervisor's `pid start`), `rc` (its exit code, once it has ended) and `lost` (once it
-was found lost). A job's id is its claim's id and a number: `<claim>.<n>`. -/
+`log` (its output), `pid` (its supervisor's `pid start`), `rc` (its exit code, once it has ended), `drained` (once its
+machine's drain stopped it) and `lost` (once it was found lost). A job's id is its claim's id and a number: `<claim>.<n>`. -/
 
 namespace Claims.Jobs
 
@@ -33,11 +33,13 @@ def writeWhole (p text : String) : IO Unit := do
   IO.FS.writeFile (p ++ ".tmp") text
   IO.FS.rename (p ++ ".tmp") p
 
-/-- Where a job stands. `lost`: its supervisor and its process group run no more, and it left no exit code. -/
+/-- Where a job stands. `drained`: its machine's drain stopped it, which `wait` says as exit code 75 whatever its own code was.
+`lost`: its supervisor and its process group run no more, and it left no exit code. -/
 inductive State
   | none
   | running
   | exited (rc : Int)
+  | drained
   | lost
   deriving BEq, Repr
 
@@ -53,8 +55,10 @@ stays lost. -/
 def state (ps : Procs) (st id : String) : IO State := do
   let d := dir st id
   unless ← System.FilePath.pathExists d do return .none
-  if let some rc ← readInt (d ++ "/rc") then return .exited rc
-  if ← System.FilePath.pathExists (d ++ "/lost") then return .lost
+  let drained ← System.FilePath.pathExists (d ++ "/drained")
+  let done (rc : Int) : State := if drained then .drained else .exited rc
+  if let some rc ← readInt (d ++ "/rc") then return done rc
+  if ← System.FilePath.pathExists (d ++ "/lost") then return if drained then .drained else .lost
   let sup ← try some <$> IO.FS.readFile (d ++ "/pid") catch _ => pure none
   let some sup := sup | return .running
   let (pid, alive) ← match words sup with
@@ -66,9 +70,10 @@ def state (ps : Procs) (st id : String) : IO State := do
       | none => pure (none, false)
     | _ => pure (none, false)
   if alive then return .running
-  if let some rc ← readInt (d ++ "/rc") then return .exited rc
+  if let some rc ← readInt (d ++ "/rc") then return done rc
   if let some n := pid then
     if ← ps.group n then return .running
+  if drained then return .drained
   try IO.FS.writeFile (d ++ "/lost") "" catch _ => pure ()
   return .lost
 
@@ -83,9 +88,20 @@ def prune (ps : Procs) (st : String) (now : Int) : IO Unit := do
     let d := e.path.toString
     let gone ← match ← state ps st e.fileName with
       | .exited _ => old (d ++ "/rc")
+      | .drained => old (d ++ "/drained")
       | .lost => old (d ++ "/log")
       | _ => pure false
     if gone then try IO.FS.removeDirAll d catch _ => pure ()
+
+/-- Marks every job of the claims `ids` that has no exit code as drained. -/
+def markDrained (st : String) (ids : List String) : IO Unit := do
+  let root : System.FilePath := st ++ "/jobs"
+  unless ← root.pathExists do return
+  for e in ← root.readDir do
+    let d := e.path.toString
+    let claim ← try pure (strip (← IO.FS.readFile (d ++ "/claim"))) catch _ => pure ""
+    if ids.contains claim && !(← System.FilePath.pathExists (d ++ "/rc")) then
+      try IO.FS.writeFile (d ++ "/drained") "" catch _ => pure ()
 
 /-- Writes job `id`'s log from byte `start` with `emit`; with `follow`, goes on as it grows until the job has ended
 (`ended`), `pause` between looks. -/

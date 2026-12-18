@@ -26,6 +26,8 @@ structure World where
   caps : IO.Ref Wrap.Caps
   /-- the argv of every job spawned, in order -/
   spawned : IO.Ref (List (List String))
+  /-- every signal sent to a process group, in order: the signal and the group -/
+  signalled : IO.Ref (List (String × Nat))
   out : IO.Ref String
   err : IO.Ref String
   /-- the built `claim`, next to claim-tests -/
@@ -39,7 +41,7 @@ def World.new (t : T) (name := "claim") (now : Int := 1000000) : IO World := do
   return { dir := s!"{t.d}/.state/{name}", home := t.d, now := ← IO.mkRef now, sample := ← IO.mkRef IDLE,
            fails := ← IO.mkRef 0, live := ← IO.mkRef [(pid, start)],
            caps := ← IO.mkRef { systemdRun := false, ionice := false, os := if System.Platform.isOSX then .darwin else .linux },
-           spawned := ← IO.mkRef [], out := ← IO.mkRef "", err := ← IO.mkRef "",
+           spawned := ← IO.mkRef [], signalled := ← IO.mkRef [], out := ← IO.mkRef "", err := ← IO.mkRef "",
            bin := ((← IO.appPath).parent.getD ".").toString ++ "/claim" }
 
 /-- The same world with its own stdout and stderr. -/
@@ -76,6 +78,8 @@ def World.host (w : World) : Host IO where
     return .ok (← w.sample.get)
   procs pids := do return some ((← w.live.get).filter fun (p, _) => pids.contains p)
   group := System.groupAlive
+  pgids pids := do return some ((← w.live.get).filterMap fun (p, _) => if pids.contains p then some (p, p) else none)
+  signalGroup sig g := do w.signalled.modify (· ++ [(sig, g)]); return true
   store := System.fileStore w.dir
   config := some (w.home ++ "/.config/claim/config.toml")
   caps := w.caps.get

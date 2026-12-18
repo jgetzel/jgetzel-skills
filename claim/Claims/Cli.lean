@@ -4,6 +4,7 @@ import Claims.View
 import Claims.Acquire
 import Claims.Wrap
 import Claims.Jobs
+import Claims.Drain
 
 /-! `claim`'s commands: the show, `cap`, `reserve`, `off` and `on` over the machines' ledgers, `run`, and `op`, the ledger
 ops `claim` runs on other machines. -/
@@ -19,7 +20,17 @@ def help : String := "claim: sized claims on a machine's cores and memory (ledge
   claim cap <machine|here> [--cores N|all] [--mem G|all]   the most that claims may take (all: no cap)
   claim reserve <machine|here> <cores> [--mem G]   the part of the machine kept for you, now: claims wait for the rest;
                                                    states the whole reservation, so `reserve here 0` lifts it
-  claim off|on <machine|here>                      refuses every claim / allows them again
+  claim off|on <machine|here>                      refuses every claim / allows them again (on also ends a drain)
+  claim drain <machine|here> [--deadline D] [--grace D] [--poll D] [--json]
+                                                   turns the machine off, with its drain and deadline in its ledger (claim
+                                                   shows them), and waits for its claims to end; at the deadline (D: a duration
+                                                   such as 10m, or the next HH:MM on the machine's clock; default 10m) it stops
+                                                   the claims left, TERM to the process groups of their holders, KILL after
+                                                   --grace (default 30s). A claim run or job stopped that way exits 75, and
+                                                   wait says drained. It runs on the machine itself (through its transport);
+                                                   the machine stays off until claim on, even if the drain is killed (then
+                                                   nothing enforces the deadline). Progress goes to stderr, --poll is how
+                                                   often it looks (1s)
   claim run [--on M|any] [--claim ID[@M] [--keep] [--ttl D]] [--dir D] [--detach] [--cores N|all] [--mem SIZE]
             [--est S] [--who NAME] [--poll D] [--steady D] [--no-nice] [--no-limit] -- <cmd…>
                                                    claims here (the settings' cores and mem, by default 2 cores, 2G), waits,
@@ -308,12 +319,18 @@ def File.ref (f : File) (x : String) : Except String (String × Option String) :
   | _ => .error s!"not a claim id: {x}"
 
 /-- Ends this process's part in claim `id` here, which it holds: when no other process holds it, it is dropped, or with
-`keep` timed for `ttl` seconds from now. -/
-def leave (h : Host IO) (id : String) (pid : Nat) (keep : Bool) (ttl : Int) : IO Unit := do
+`keep` timed for `ttl` seconds from now (a claim the drain stopped is dropped). Whether the claim was stopped by the drain. -/
+def leave (h : Host IO) (id : String) (pid : Nat) (keep : Bool) (ttl : Int) : IO Bool := do
   let r ← callReply h Via.hereOnly none ["unhold", id, toString pid]
-  if r.code != 0 || strip r.out != "0" then return
-  if keep then discard <| callReply h Via.hereOnly none ["renew", id, toString ttl]
-  else release h Via.hereOnly none id
+  if r.code != 0 then return false
+  let [live, stopped] := words r.out | return false
+  if live == "0" then
+    if keep && stopped != "1" then discard <| callReply h Via.hereOnly none ["renew", id, toString ttl]
+    else release h Via.hereOnly none id
+  return stopped == "1"
+
+/-- The exit code of a `claim run` or supervisor whose claim the drain stopped. -/
+def DRAINED : UInt32 := 75
 
 /-- How often a remote run tries to reattach to its job before it gives up. -/
 def TRIES : Nat := 5
@@ -354,6 +371,7 @@ def waitAnswer (out : String) : Option Jobs.State := do
   let j ← (Json.parse (strip out)).toOption
   match (← j.get? "state").str? with
   | "exited" => return .exited (← (← j.get? "rc").int?)
+  | "drained" => return .drained
   | "lost" => return .lost
   | _ => none
 
@@ -373,12 +391,16 @@ def remoteWait (h : Host IO) (there : List String → List String) (m id : Strin
     h.sleep pollMs
   return .lost
 
-/-- A job's end as `wait` says it: its exit code, 255 for a lost one, with a stderr line. -/
+/-- A job's end as `wait` says it: its exit code, 75 for one the drain stopped, 255 for a lost one, with a stderr line. -/
 def ended (h : Host IO) (id : String) (st : Jobs.State) (json : Bool) : IO UInt32 := do
   match st with
   | .exited rc =>
     if json then h.out (Json.mkObj [("v", .int JSON_VERSION), ("state", .str "exited"), ("rc", .int rc)]).compress
     return rc.toNat.toUInt32
+  | .drained =>
+    if json then h.out (Json.mkObj [("v", .int JSON_VERSION), ("state", .str "drained"), ("rc", .int DRAINED.toNat)]).compress
+    h.err s!"claim: job {id} was stopped: its machine was drained"
+    return DRAINED
   | _ =>
     if json then h.out (Json.mkObj [("v", .int JSON_VERSION), ("state", .str "lost"), ("rc", .null)]).compress
     h.err s!"claim: job {id} was lost: its supervisor ended without its exit code"
@@ -443,20 +465,22 @@ def runCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 := do
   let detach := fl.has "--detach"
   let under (id : String) (c m : Int) (others : Bool) (keep : Bool) : ExceptT UInt32 IO UInt32 := do
     unless ← System.FilePath.isDir dir do
-      (leave h id pid keep r.ttl : IO Unit)
+      discard (leave h id pid keep r.ttl : IO Bool)
       die h s!"{dir}: no such directory here; name the job's directory with --dir"
     let g : Wrap.Grant := { cores := c, memKib := m, id }
     let job := Wrap.substArgv g cmd
     if word.contains '{' then
-      try notFound (job.headD "") catch e => do (leave h id pid keep r.ttl : IO Unit); throw e
+      try notFound (job.headD "") catch e => do discard (leave h id pid keep r.ttl : IO Bool); throw e
     if detach then
       let jid ← try detachJob h r.s caps g job (!others) dir keep r.ttl
-        catch e => do (leave h id pid keep r.ttl : IO Unit); throw e
-      (leave h id pid keep r.ttl : IO Unit)
+        catch e => do discard (leave h id pid keep r.ttl : IO Bool); throw e
+      discard (leave h id pid keep r.ttl : IO Bool)
       h.out jid
       return 0
     let rc ← (runJob h r.s caps g job (!others) dir : IO _)
-    (leave h id pid keep r.ttl : IO Unit)
+    if ← (leave h id pid keep r.ttl : IO Bool) then
+      h.err "claim: the job was stopped: this machine was drained"
+      return DRAINED
     return rc
   if let some (id, mach) := claimRef then
     if let some m := mach then return ← remoteRun h r fl m id cmd dir false
@@ -497,8 +521,10 @@ def superviseCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 :
       let o := Wrap.finish { argv, unit := some u, enforced := true } { cores := 0, memKib := mem, id } rc.toNat result
       if let some msg := o.message then note msg
       if let some ru := o.resetFailed then discard <| h.run ["systemctl", "--user", "reset-failed", ru]
-  (leave h id pid (fl.has "--keep") ttl : IO Unit)
-  Jobs.writeWhole (d ++ "/rc") s!"{rc}\n"
+  if ← (leave h id pid (fl.has "--keep") ttl : IO Bool) then
+    IO.FS.writeFile (d ++ "/drained") ""
+    Jobs.writeWhole (d ++ "/rc") s!"{DRAINED}\n"
+  else Jobs.writeWhole (d ++ "/rc") s!"{rc}\n"
   return 0
 
 /-- `claim wait JOB[@M] [--json]`: waits for a detached job and exits with its code, as often as it is asked; a lost job (its
@@ -518,6 +544,7 @@ def waitCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 := do
     | .none => die h s!"no job {id} here"
     | .running => h.sleep 200
     | .exited rc => return ← (ended h id (.exited rc) json : IO _)
+    | .drained => return ← (ended h id .drained json : IO _)
     | .lost => return ← (ended h id .lost json : IO _)
   return 255
 
@@ -617,6 +644,48 @@ def opCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 := do
   unless r.err.isEmpty do h.err s!"claim: {r.err}"
   return r.code
 
+/-- `claim drain M [--deadline D] [--grace D] [--poll D] [--json]`: runs on `M` itself, through its transport when it is another
+machine, and prints what it did once the machine's claims are gone. -/
+def drainCmd (h : Host IO) (args : List String) : ExceptT UInt32 IO UInt32 := do
+  let (pos, fl) ← orBad h (Args.parse ["--deadline", "--grace", "--poll", "--config", "--wire", "--as"] ["--json"] args ([], []))
+  wireCheck h fl
+  let [n] := pos | bad h "usage: claim drain <machine|here> [--deadline D] [--grace D] [--poll D] [--json]"
+  let name := (fl.get "--as").getD n
+  let f ← readFile h (fl.get "--config")
+  let target ← orDie h (f.target n)
+  let deadlineArg := (fl.get "--deadline").getD "10m"
+  let graceArg := (fl.get "--grace").getD "30s"
+  let when_ ← orBad h (Drain.parseWhen deadlineArg)
+  let grace ← orBad h (Drain.parseSeconds "--grace" graceArg)
+  let pollMs ← match fl.get "--poll" with
+    | some p => do pure (← orBad h (Args.durationMs "--poll" p)).toNat
+    | none => pure 1000
+  let json := fl.has "--json"
+  let report (r : Drain.Result) : IO Unit := h.out (if json then (r.json name).compress else r.text name)
+  if let some m := target then
+    let there ← orDie h (f.there {} m)
+    let buf ← IO.mkRef ByteArray.empty
+    let argv := there (["drain", "here", "--wire", toString PROTOCOL, "--as", n, "--json", "--deadline", deadlineArg,
+      "--grace", graceArg, "--poll", toString pollMs ++ "ms"])
+    let some code ← (h.stream argv fun b => buf.modify (·.append b) : IO _) | die h s!"{m}: the transport did not start"
+    if code != 0 then
+      die h s!"{m}: the drain ended with exit {code}; the machine stays off, and its deadline is enforced only while the drain runs"
+    let text := (String.fromUTF8? (← buf.get)).getD ""
+    let some r := (Json.parse (strip text)).toOption.bind Drain.Result.ofJson | die h s!"{m}: unreadable answer to drain: {text.quote}"
+    report r
+    return 0
+  let now ← h.now
+  let deadline ← match when_ with
+    | .after s => pure (now + s)
+    | .clock t =>
+      let out ← (h.run ["date", "+%H:%M:%S"] : IO _)
+      let some here := out.bind fun (c, o) => if c == 0 then Drain.parseTimeOfDay o else none
+        | die h "cannot read the local time (date +%H:%M:%S)"
+      pure (now + Drain.secondsUntil here t)
+  match ← (Drain.run h name deadline grace pollMs).run with
+  | .error e => die h s!"drain {name}: {e}"
+  | .ok r => report r; return 0
+
 /-- `claim` on a world `h`. -/
 def cli (h : Host IO) (args : List String) : IO UInt32 := do
   let r ← match args with
@@ -627,6 +696,7 @@ def cli (h : Host IO) (args : List String) : IO UInt32 := do
     | "wait" :: rest => (waitCmd h rest).run
     | "log" :: rest => (logCmd h rest).run
     | "supervise" :: rest => (superviseCmd h rest).run
+    | "drain" :: rest => (drainCmd h rest).run
     | "renew" :: rest => (claimOp h "renew" rest).run
     | "drop" :: rest => (claimOp h "drop" rest).run
     | _ => (compute h args *> pure 0).run

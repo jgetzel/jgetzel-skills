@@ -33,6 +33,10 @@ structure Host (m : Type → Type) where
   procs : List Nat → m (Option (List (Nat × String)))
   /-- Whether the process group with this id has a process. -/
   group : Nat → m Bool
+  /-- Of these pids, the running ones with their process groups; none when the process table could not be read. -/
+  pgids : List Nat → m (Option (List (Nat × Nat)))
+  /-- Sends a signal (`TERM`, `KILL`) to a process group: whether it was delivered. -/
+  signalGroup : String → Nat → m Bool
   store : Store m
   /-- The default settings file (none: neither XDG_CONFIG_HOME nor HOME is set). -/
   config : Option String

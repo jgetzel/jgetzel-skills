@@ -62,6 +62,39 @@ def groupAlive (pgid : Nat) : IO Bool := do
     return r.exitCode == 0
   catch _ => return false
 
+/-- Sends the signal `sig` (`TERM`, `KILL`) to the process group `pgid`: whether `kill` delivered it. -/
+def signalGroup (sig : String) (pgid : Nat) : IO Bool := do
+  if pgid ≤ 1 then return false
+  try
+    let r ← IO.Process.output { cmd := "sh", args := #["-c", "kill -s \"$1\" -- -\"$2\" 2>/dev/null", "sh", sig, toString pgid], stdin := .null }
+    return r.exitCode == 0
+  catch _ => return false
+
+/-- Linux: each pid's group from /proc/<pid>/stat; a pid with none has ended. -/
+def pgidsLinux (pids : List Nat) : IO (Option (List (Nat × Nat))) := do
+  let mut live := []
+  for p in pids do
+    try
+      if let some g := Sample.statPgrp (← IO.FS.readFile s!"/proc/{p}/stat") then live := live ++ [(p, g)]
+    catch e =>
+      match e with
+      | .noFileOrDirectory .. | .noSuchThing .. => pure ()
+      | _ => return none
+  return some live
+
+/-- macOS: one `ps` of every process, kept to the pids asked for. -/
+def pgidsDarwin (pids : List Nat) : IO (Option (List (Nat × Nat))) := do
+  if pids.isEmpty then return some []
+  try
+    let r ← IO.Process.output { cmd := "ps", args := #["-A", "-o", "pid=", "-o", "pgid="], stdin := .null }
+    if r.exitCode != 0 then return none
+    return some ((Sample.psGroups r.stdout).filter fun (p, _) => pids.contains p)
+  catch _ => return none
+
+/-- Of these pids, the running ones with their process groups, as this OS reads them. -/
+def pgids (pids : List Nat) : IO (Option (List (Nat × Nat))) :=
+  if System.Platform.isOSX then pgidsDarwin pids else pgidsLinux pids
+
 /-- Of these pids, the running ones with their start times, as this OS reads them. -/
 def procs (pids : List Nat) : IO (Option (List (Nat × String))) :=
   if System.Platform.isOSX then procsDarwin pids else procsLinux pids
@@ -222,6 +255,8 @@ def host (dir : System.FilePath) (config : Option String) (self : List String :=
   sample := if System.Platform.isOSX then sampleDarwin else sampleLinux
   procs := procs
   group := groupAlive
+  pgids := pgids
+  signalGroup := signalGroup
   store := fileStore dir
   config := config
   caps := caps
