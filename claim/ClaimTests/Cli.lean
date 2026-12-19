@@ -90,7 +90,7 @@ def test_claim_show_and_op (t : T) : IO Unit := do
   has (← claim w []).stdout "here: 0 of 8 cores claimed (cap 8 of 8, 0.0 busy), 0.0 of 16.0G claimed (16.0G available)"
   eq ((splitlines (opText ["ls"] (← claim w ["op", "here", "ls"]).stdout)).take 2) ["claim-op 4", "8 0.00 16777216 16777216 8 16777216 0 0 0"]
   has (← claim w ["--json"]).stdout "\"ncpu\":8"
-  has (← claim w ["--json"]).stdout "{\"v\":2,\"machines\":[{\"name\":\"here\",\"state\":\"up\",\"avail_kb\":16777216,\"busy\":0,"
+  has (← claim w ["--json"]).stdout "{\"v\":3,\"machines\":[{\"name\":\"here\",\"state\":\"up\",\"avail_kb\":16777216,\"busy\":0,"
   eq (← claim w ["op", "here", "bogus"]).code 2
 
 def test_claim_cap_off_on (t : T) : IO Unit := do
@@ -241,7 +241,7 @@ def test_claim_reserve_and_the_one_machine_view (t : T) : IO Unit := do
   eq (← claim w ["reserve", "here", "3", "--mem", "2"]).code 0
   let j ← claim w ["--json", "here"]
   has j.stdout "\"reserve_cores\":3"; has j.stdout "\"reserve_mem_kb\":2097152"; has j.stdout "\"limit_cores\":5"
-  has j.stdout "{\"v\":2,\"machines\":[{\"name\":\"here\","; hasnt j.stdout "laptop"
+  has j.stdout "{\"v\":3,\"machines\":[{\"name\":\"here\","; hasnt j.stdout "laptop"
   has (← claim w ["--json"]).stdout "laptop"
   let x ← claim w ["here"]
   has x.stdout "3 reserved, "; has x.stdout "2.0G reserved, "; has x.stdout "0 of 5 cores claimed"
@@ -298,11 +298,11 @@ def test_claim_config_prints_the_resolved_settings (t : T) : IO Unit := do
   let dflt := s!"\"poll_ms\":{Config.defaultPollMs},\"steady_s\":{Config.defaultSteadyS},"
   let r ← claim w ["config", "--json"]
   eq r.code 0
-  eq r.stdout ("{\"v\":2,\"file\":" ++ file.quote ++ s!",\"exists\":false,\"cores\":{Config.defaultCores}," ++
+  eq r.stdout ("{\"v\":3,\"file\":" ++ file.quote ++ s!",\"exists\":false,\"cores\":{Config.defaultCores}," ++
     s!"\"mem_kb\":{Config.defaultMemKib}," ++ dflt ++ "\"nice\":true,\"limit\":true,\"machines\":[]}\n")
   configure t ("machines = [\"laptop\", \"desk\"]\ncores = 4\nmem = \"3G\"\nlimit = false\ntransport = \"ssh -p 2222 {host}\"\n" ++
     "[machine.desk]\nhost = \"desk.lan\"\nremote = \"/opt/claim\"\n")
-  eq (← claim w ["config", "--json"]).stdout ("{\"v\":2,\"file\":" ++ file.quote ++ ",\"exists\":true,\"cores\":4,\"mem_kb\":3145728," ++
+  eq (← claim w ["config", "--json"]).stdout ("{\"v\":3,\"file\":" ++ file.quote ++ ",\"exists\":true,\"cores\":4,\"mem_kb\":3145728," ++
     dflt ++ "\"nice\":true,\"limit\":false,\"machines\":[" ++
     "{\"name\":\"laptop\",\"host\":\"laptop\",\"transport\":\"ssh -p 2222 {host}\",\"remote\":" ++ Config.defaultRemote.quote ++ "}," ++
     "{\"name\":\"desk\",\"host\":\"desk.lan\",\"transport\":\"ssh -p 2222 {host}\",\"remote\":\"/opt/claim\"}]}\n")
@@ -391,7 +391,7 @@ def test_claim_show_asks_every_machine_at_once (t : T) : IO Unit := do
   unless took < 3500 do fail s!"the show took {took} ms: the dead machines' two seconds each were not waited at once"
   eq ((← claim w ["show", "here", "here"]).stdout.splitOn "here: ").length 2
   let j ← claim w ["show", "--json", "dead2", "here", "dead2"]
-  has j.stdout "{\"v\":2,\"machines\":[{\"name\":\"dead2\",\"state\":\"unreachable\""; has j.stdout "{\"name\":\"here\",\"state\":\"up\""
+  has j.stdout "{\"v\":3,\"machines\":[{\"name\":\"dead2\",\"state\":\"unreachable\""; has j.stdout "{\"name\":\"here\",\"state\":\"up\""
 
 /-- The size comes from the flags, then the settings file (`--config` or the default), then 2 cores and 2G; a machine's
 table wins over the top level. -/
@@ -481,15 +481,15 @@ def test_claim_run_sets_no_variables (t : T) : IO Unit := do
   for v in jobVars do hasnt r.stdout (v ++ "=")
 
 /-- Fakes for systemd-run and ionice that write their words to a file and run the rest, and a systemctl that logs its words
-and answers `show` with the file `result` (else success). -/
+and answers `show` with the files `result` (else success) and `mempeak` (else not set). -/
 def fakeSystemd (t : T) : IO Unit := do
   let d := shquote t.d
   discard <| script t "systemd-run" s!"printf '%s\\n' \"$@\" > {d}/systemd-run.args\nwhile [ \"$1\" != -- ]; do shift; done; shift\nexec \"$@\"\n"
   discard <| script t "ionice" s!"echo \"$@\" > {d}/ionice.args\nshift\nexec \"$@\"\n"
-  discard <| script t "systemctl" s!"echo \"$@\" >> {d}/systemctl.log\ncase $2 in show) cat {d}/result 2>/dev/null || echo success;; esac\n"
+  discard <| script t "systemctl" s!"echo \"$@\" >> {d}/systemctl.log\ncase $2 in show) echo \"Result=$(cat {d}/result 2>/dev/null || echo success)\"; echo \"MemoryPeak=$(cat {d}/mempeak 2>/dev/null || echo '[not set]')\";; esac\n"
 
 /-- The job's argv as each offer of the machine and each setting make it: systemd-run outermost with the claimed memory as
-MemoryMax, then ionice, then nice. -/
+MemoryMax, then `claim peak` inside the scope, then ionice, then nice. -/
 def test_claim_run_wraps_the_job_as_the_machine_allows (t : T) : IO Unit := do
   let w ← World.new t
   fakeSystemd t
@@ -497,7 +497,8 @@ def test_claim_run_wraps_the_job_as_the_machine_allows (t : T) : IO Unit := do
   let job := ["sh", "-c", "echo {cores}"]
   let ran := ["sh", "-c", "echo 2"]
   let scope := ["systemd-run", "--user", "--scope", "--quiet", "-p", "MemoryMax=1073741824", "-p", "MemorySwapMax=0",
-    s!"--unit=claim-sh-{pid}-1000000.scope", "--"]
+    s!"--unit=claim-sh-{pid}-1000000.scope", "--"] ++
+    [w.bin, "peak", "--id", s!"sh-{pid}-1000000", "--to", s!"{w.dir}/claim-sh-{pid}-1000000.scope.peak", "--"]
   let prio := ["ionice", "-c3", "nice", "-n", "19"]
   for (sd, io, flags, want) in [
       (true, true, [], scope ++ prio ++ ran),
@@ -520,7 +521,8 @@ def test_claim_run_wraps_the_job_as_the_machine_allows (t : T) : IO Unit := do
   eq (← w.spawned.get) [ran]
 
 /-- A job its scope stopped for memory says so with its claim's size and keeps its code; a failed scope is reset; a job
-that exits 0 leaves systemctl alone. -/
+that exits 0 leaves systemctl alone. A peak nothing inside the scope wrote down is the one systemd keeps of the failed
+scope. -/
 def test_claim_run_reports_an_oom_kill_and_resets_the_scope (t : T) : IO Unit := do
   let w ← World.new t
   fakeSystemd t
@@ -531,13 +533,19 @@ def test_claim_run_reports_an_oom_kill_and_resets_the_scope (t : T) : IO Unit :=
   put (t.d ++ "/result") "oom-kill\n"
   let r ← claim w ["run", "--mem", "1", "--", "sh", "-c", "exit 137"]
   eq r.code 137
-  has r.stderr "claim: the job used more than its 1.0G claim and was stopped; claim more with --mem"
-  eq (splitlines (← readF [t.d, "systemctl.log"])) [s!"--user show -p Result --value {unit}", s!"--user reset-failed {unit}"]
+  eq r.stderr "claim: the job used more than its 1.0G claim and was stopped; claim more with --mem\n"
+  let shown := s!"--user show -p Result -p MemoryPeak -p ActiveState {unit}"
+  eq (splitlines (← readF [t.d, "systemctl.log"])) [shown, s!"--user reset-failed {unit}"]
+  put (t.d ++ "/mempeak") "1073741824\n"
+  let r ← claim w ["run", "--mem", "1", "--", "sh", "-c", "exit 137"]
+  eq r.code 137
+  eq r.stderr "claim: the job used more than its 1.0G claim (peak 1.0G) and was stopped; claim more with --mem\n"
   put (t.d ++ "/result") "exit-code\n"
+  put (t.d ++ "/mempeak") "524288000\n"
   put (t.d ++ "/systemctl.log") ""
   let r ← claim w ["run", "--mem", "1", "--", "sh", "-c", "exit 3"]
-  eq r.code 3; hasnt r.stderr "claim more"
-  eq (splitlines (← readF [t.d, "systemctl.log"])) [s!"--user show -p Result --value {unit}", s!"--user reset-failed {unit}"]
+  eq r.code 3; eq r.stderr "claim: peak 500M of the 1.0G claim\n"
+  eq (splitlines (← readF [t.d, "systemctl.log"])) [shown, s!"--user reset-failed {unit}"]
   eq (← rows w "c").length 0
 
 /-- The show says whether claimed memory is enforced here, in text and JSON. -/

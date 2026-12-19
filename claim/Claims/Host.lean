@@ -52,9 +52,9 @@ structure Host (m : Type → Type) where
   /-- Starts an argv in its own session (`setsid`), in the directory given, its standard streams closed: its pid, none when
   it did not start. -/
   detach : List String → String → m (Option Nat)
-  /-- Runs an argv, its stdin closed and its stderr passed on, handing its stdout on as it comes: its exit code, none when
-  it did not start. -/
-  stream : List String → (ByteArray → m Unit) → m (Option Int)
+  /-- Runs an argv, its stdin closed, handing its stdout on as it comes and each line of its stderr as it comes: its exit
+  code, none when it did not start. -/
+  stream : List String → (ByteArray → m Unit) → (String → m Unit) → m (Option Int)
   /-- Bytes to stdout, as they are. -/
   write : ByteArray → m Unit
   /-- The argv that runs this claim. -/
@@ -65,6 +65,9 @@ structure Host (m : Type → Type) where
   cwd : m String
   /-- What this machine offers a job: a systemd user scope, `ionice`. -/
   caps : m Wrap.Caps
+  /-- The peak memory (KiB) of the systemd scope `unit` this process runs in, none where it runs in no such scope or there is
+  no reading. -/
+  peak : String → m (Option Int)
   /-- Whether a command word names a file to run, as execvp finds it. -/
   found : String → m Bool
   /-- The plugins on PATH: for each name, the first executable file `claim-<name>` (`[a-z0-9-]+`), in PATH's order. -/

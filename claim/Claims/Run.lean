@@ -14,15 +14,29 @@ def nestedIn (h : Host IO) (pid : Nat) : IO (Option (String × Int × Int)) := d
   let j ← callReply h Via.hereOnly none ["hold", id, toString pid]
   return if j.code == 0 then some (id, c, m) else none
 
+/-- The argv that runs a scoped job inside its scope, before the job's own words (`claim peak`): the job a holder of the claim
+`g` too, and the scope's peak memory written to `file` once it has ended. -/
+def peakArgv (h : Host IO) (g : Wrap.Grant) (file : String) : List String :=
+  h.self ++ ["peak", "--id", g.id, "--to", file, "--"]
+
+/-- Removes a file; its absence is no error. -/
+def removeFile (p : String) : IO Unit := do
+  try IO.FS.removeFile p catch _ => pure ()
+
 /-- Runs `job` under the claim `g` here, in `dir`, wrapped as the settings and the machine allow (`scope` false: no memory
 scope of its own), the job a holder of the claim once it runs: its exit code, with a line for a job its scope stopped for
-memory. -/
+memory, else a line with the scope's peak memory. -/
 def runJob (h : Host IO) (s : Config.Settings) (caps : Wrap.Caps) (g : Wrap.Grant) (job : List String) (scope : Bool)
     (dir : String) : IO UInt32 := do
-  let w := Wrap.wrap caps { s with limit := s.limit && scope } g job
+  let peak := s!"{h.dir}/{Wrap.unitName g.id}.peak"
+  let w := Wrap.wrap caps { s with limit := s.limit && scope } g (peakArgv h g peak) job
+  if w.unit.isSome then removeFile peak
   let rc ← h.spawn { argv := w.argv, cwd := some dir,
                      started := fun p => discard <| callReply h Via.hereOnly none ["hold", g.id, toString p] }
-  if let some u := w.unit then Wrap.endScope h.run h.err u g rc
+  if let some u := w.unit then
+    let kb ← Jobs.readInt peak
+    removeFile peak
+    discard <| Wrap.endScope h.run h.sleep h.err h.err u g rc kb
   return rc
 
 /-- Starts `job` under the claim `g` here, in `dir`, detached, as a job of its own (`Jobs.create`): a supervisor
@@ -31,9 +45,9 @@ claim as `leave` does and then writes the job's exit code to `rc`, so a job `wai
 start time are in `pid` before this returns. The job's id. -/
 def detachJob (h : Host IO) (s : Config.Settings) (caps : Wrap.Caps) (g : Wrap.Grant) (job : List String) (scope : Bool)
     (dir : String) (keep : Bool) (ttl : Int) : ExceptT UInt32 IO String := do
-  let jid ← (Jobs.create h.dir g.id job : IO _)
+  let jid ← (Jobs.create h.dir g.id g.memKib job : IO _)
   let d := Jobs.dir h.dir jid
-  let w := Wrap.wrap caps { s with limit := s.limit && scope } g job
+  let w := Wrap.wrap caps { s with limit := s.limit && scope } g (peakArgv h g (d ++ "/peak")) job
   let argv := h.self ++ ["supervise", "--id", g.id, "--job", jid, "--mem", toString g.memKib, "--ttl", toString ttl] ++
     (w.unit.elim [] fun u => ["--unit", u]) ++ (if keep then ["--keep"] else []) ++
     ["--", "sh", "-c", "exec \"$@\" >>\"$0\" 2>&1", d ++ "/log"] ++ w.argv
@@ -65,7 +79,8 @@ def detached (json : Bool) (mach : Option String) (claim job : String) : String 
     | none => job
 
 /-- Runs `cmd` on `m` under its claim `id`: `claim run --claim id --dir dir --detach` there, which answers the job's id, then,
-unless `--detach`, its log followed and its exit code. When the job does not start, the claim ends there unless `--keep`:
+unless `--detach`, its log followed, its exit code, and its peak memory where it is written down there. What the far side
+says on stderr is said here after the machine's name. When the job does not start, the claim ends there unless `--keep`:
 the far side's `run --claim` ends it once it holds it, and this side ends it too, for a far side that refused before it
 held it, unless a running process there holds it. -/
 def remoteRun (h : Host IO) (r : Request) (fl : Args.Flags) (m id : String) (cmd : List String) (dir : String) :
@@ -73,12 +88,13 @@ def remoteRun (h : Host IO) (r : Request) (fl : Args.Flags) (m id : String) (cmd
   let there ← orDie h (r.f.there r.o m)
   let pass := (if fl.has "--no-nice" then ["--no-nice"] else []) ++ (if fl.has "--no-limit" then ["--no-limit"] else []) ++
     (if fl.has "--keep" then ["--keep", "--ttl", s!"{r.ttl}s"] else [])
-  let started ← (h.run (there (["run", "--wire", toString PROTOCOL, "--claim", id, "--dir", dir, "--detach"] ++ pass ++
-    ["--"] ++ cmd)) : IO _)
+  let (started, said) ← (farRun h there m (["run", "--wire", toString PROTOCOL, "--claim", id, "--dir", dir, "--detach"] ++
+    pass ++ ["--"] ++ cmd) : IO _)
+  for l in said do h.err l
   let jid := started.bind fun (c, out) => if c == 0 && Ledger.okId (strip out) then some (strip out) else none
   let some jid := jid | do
     unless fl.has "--keep" do discard (leave h id 0 false 0 (r.f.via r.o) (some m) : IO Bool)
-    h.err s!"claim: {m}: the job did not start"
+    if said.isEmpty then h.err s!"claim: {m}: the job did not start"
     throw ((started.bind fun (c, _) => [NOT_FOUND, NOT_RUN].find? (·.toNat == c)).getD 1)
   if fl.has "--detach" then
     h.out (detached (fl.has "--json") (some m) id jid)
@@ -111,7 +127,7 @@ def runCmd (h : Host IO) (i : Invocation) : ExceptT UInt32 IO UInt32 := do
   let dir ← match fl.get "--dir" with
     | some d =>
       if remote || given || cands.length > 1 || (← System.FilePath.isDir d) then pure d
-      else die h s!"{d}: no such directory here; name the job's directory with --dir"
+      else die h s!"no such directory {d}; name the job's directory with --dir"
     | none => h.cwd
   let notFound (w : String) : ExceptT UInt32 IO Unit := do
     unless ← h.found w do h.err s!"claim: {w}: command not found"; throw NOT_FOUND
@@ -123,7 +139,7 @@ def runCmd (h : Host IO) (i : Invocation) : ExceptT UInt32 IO UInt32 := do
   let under (id : String) (c m : Int) (others : Bool) (keep : Bool) : ExceptT UInt32 IO UInt32 := do
     unless ← System.FilePath.isDir dir do
       discard (leave h id pid keep r.ttl : IO Bool)
-      die h s!"{dir}: no such directory here; name the job's directory with --dir"
+      die h s!"no such directory {dir}; name the job's directory with --dir"
     let g : Wrap.Grant := { cores := c, memKib := m, id }
     let job := Wrap.substArgv g cmd
     try notFound (job.headD "") catch e => do discard (leave h id pid keep r.ttl : IO Bool); throw e
@@ -142,7 +158,7 @@ def runCmd (h : Host IO) (i : Invocation) : ExceptT UInt32 IO UInt32 := do
     if let some m := mach then return ← remoteRun h r fl m id cmd dir
     let j ← (callReply h Via.hereOnly none ["hold", id, toString pid] : IO _)
     if j.code == 3 then
-      h.err s!"claim: no claim {id} here (it ended, or its time ran out)"
+      h.err s!"claim: no claim {id} (it ended, or its time ran out)"
       return NOT_RUN
     if j.code != 0 then die h (if j.err.isEmpty then s!"hold {id} failed" else j.err)
     let .hold c m o := j.out | die h s!"hold {id}: no answer"
@@ -167,9 +183,28 @@ def superviseCmd (h : Host IO) (i : Invocation) : ExceptT UInt32 IO UInt32 := do
   let h := { h with err := note }
   let pid := (← IO.Process.getPID).toNat
   let rc : UInt32 ← (h.spawn { argv, cwd := none, started := fun p => discard <| callReply h Via.hereOnly none ["hold", id, toString p] } : IO UInt32)
-  if let some u := fl.get "--unit" then (Wrap.endScope h.run note u { cores := 0, memKib := mem, id } rc : IO Unit)
+  if let some u := fl.get "--unit" then
+    let (_, written) ← (Jobs.memory h.dir job : IO _)
+    let peak ← (Wrap.endScope h.run h.sleep note (fun _ => pure ()) u { cores := 0, memKib := mem, id } rc written : IO _)
+    if written.isNone then
+      if let some kb := peak then (Jobs.writeWhole (Jobs.dir h.dir job ++ "/peak") s!"{kb}\n" : IO Unit)
   let drained ← (leave h id pid (fl.has "--keep") ttl : IO Bool)
   Jobs.finish h.dir job (if drained then DRAINED else rc).toNat drained
   return 0
+
+/-- `claim peak --id CLAIM --to FILE -- argv…`: a scoped job's first process inside its scope (`peakArgv`). Runs argv, which
+holds claim CLAIM too once it runs, as `claim run` runs a job; once it has ended, writes the scope's peak memory (KiB) to
+FILE; exits with argv's code. -/
+def peakCmd (h : Host IO) (i : Invocation) : ExceptT UInt32 IO UInt32 := do
+  let some id := i.flags.get "--id" | bad h "peak: no --id"
+  let some file := i.flags.get "--to" | bad h "peak: no --to"
+  let ran ← IO.mkRef false
+  let rc ← (h.spawn { argv := i.tail, cwd := none, started := fun p => do
+    ran.set true
+    discard <| callReply h Via.hereOnly none ["hold", id, toString p] } : IO UInt32)
+  if ← ran.get then
+    if let some kb ← (h.peak (Wrap.unitName id) : IO _) then
+      (try IO.FS.writeFile file s!"{kb}\n" catch _ => pure () : IO Unit)
+  return rc
 
 end Claims

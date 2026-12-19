@@ -175,12 +175,14 @@ def Loop.report (s : Loop) (now : Int) (seen : List (Option String × Try)) (rea
     | .refuse =>
       .refuse (s!"claim: nothing can run this job: it needs {gi s.size.mem}G, and {why}, for {spanHM (now - since)}" ++
         (if a.memFixed then ". Lower --mem." else s!", under the {gi MIN_LOWER}G it could be lowered to."))
-/-- The machines of `a` in the order they are asked: by idle cores when there are several, said on stderr. -/
+/-- The machines of `a` in the order they are asked: by idle cores when there are several, said on stderr, a machine that
+does not answer as unreachable (its error is said by the try that follows). -/
 def rank {m : Type → Type} [Monad m] (h : Host m) (a : Ask) : m (List (Option String)) := do
   if a.cands.length ≤ 1 then return a.cands
   let mut reads : List (Option String × Option Float) := []
   for c in a.cands do
-    reads := reads ++ [(c, match ← call h a.via c ["ls"] with | some (.ls l) => some (idleCores l) | _ => none)]
+    let r ← callReply h a.via c ["ls"]
+    reads := reads ++ [(c, match r.code, r.out with | 0, .ls l => some (idleCores l) | _, _ => none)]
   let (order, say) := placing a reads
   h.err say
   return order
@@ -192,19 +194,19 @@ def Ask.holder (a : Ask) (c : Option String) : String :=
   | some t => s!"t{t}"
   | none => if c.isNone then toString a.pid else "t"
 
-/-- One try of `size` on each machine of `order` until one grants: the grant, the other answers, and
-whether a machine did not answer. -/
+/-- One try of `size` on each machine of `order` until one grants: the grant, the other answers, and the machines that
+did not answer (each saying why on stderr). -/
 def attempt {m : Type → Type} [Monad m] (h : Host m) (a : Ask) (order : List (Option String)) (size : Admit.Size) :
-    m (Option (Option String × Int × Int) × List (Option String × Try) × Bool) := do
+    m (Option (Option String × Int × Int) × List (Option String × Try) × List (Option String)) := do
   let mut seen : List (Option String × Try) := []
-  let mut gone := false
+  let mut gone := []
   for c in order do
     match ← call h a.via c ["try", a.id, size.cores.elim "all" toString, toString size.mem, (a.est.elim "-" toString), a.holder c,
       toString (ticketWait a.pollMs), a.who, a.cmd] with
     | some (.answer (.ok n g)) => return (some (c, n, g), seen, gone)
     | some (.answer x) => seen := seen ++ [(c, .answer x)]
     | some (.undecided why) => seen := seen ++ [(c, .error why)]
-    | _ => gone := true
+    | _ => gone := gone ++ [c]
   return (none, seen, gone)
 
 /-- What one round of tries came to: granted on a machine, waiting on some, never fitting, every machine off, or no
@@ -232,20 +234,23 @@ def once {m : Type → Type} [Monad m] (h : Host m) (a : Ask) : m Once := do
   return .never
 
 /-- Claims on one of `a.cands` and waits for room (a machine whose reading failed is asked again, as one that waits): the machine, the cores and the memory granted, or none (after saying why)
-when nothing can ever run it. The claims on the machines not chosen are released. A request no machine can ever fit does
+when nothing can ever run it. The claims on the machines not chosen are released, but on a machine that did not answer the
+last try, whose error is said already. A request no machine can ever fit does
 not wait: a defaulted size over the cap is lowered to it, and a sized request short of memory by unclaimed use on every
 machine it waits on for `steadyS` is lowered or refused (`short`), each with a stderr line; the wait line says which. -/
 def acquire {m : Type → Type} [Monad m] (h : Host m) (a : Ask) : m (Option (Option String × Int × Int)) := do
   let mut s : Loop := { a, order := ← rank h a, tried := a.cands, size := a.size }
   let mut won : Option (Option String × Int × Int) := none
+  let mut gone : List (Option String) := []
   repeat
-    let (w, seen, gone) ← attempt h s.a s.order s.size
+    let (w, seen, g) ← attempt h s.a s.order s.size
     won := w
+    gone := g
     if won.isSome then break
-    match s.judge seen gone with
+    match s.judge seen !gone.isEmpty with
     | .retry s' say => s := s'; h.err say; continue
     | .refuse say =>
-      for c in s.tried do release h a.via c s.a.id
+      for c in s.tried do if !gone.contains c then release h a.via c s.a.id
       h.err say
       return none
     | .wait s' => s := s'
@@ -259,13 +264,13 @@ def acquire {m : Type → Type} [Monad m] (h : Host m) (a : Ask) : m (Option (Op
       match s.report now seen reads with
       | .retry s' say => s := s'; h.err say; continue
       | .refuse say =>
-        for c in s.tried do release h a.via c s.a.id
+        for c in s.tried do if !gone.contains c then release h a.via c s.a.id
         h.err say
         return none
       | .line s' say => s := s'; if let some l := say then h.err l
     h.sleep s.a.pollMs
   let some (chosen, got, gotMem) := won | return none
-  for c in s.tried do if c != chosen then release h a.via c s.a.id
+  for c in s.tried do if c != chosen && !gone.contains c then release h a.via c s.a.id
   return some (chosen, got, gotMem)
 
 end Claims
