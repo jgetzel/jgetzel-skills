@@ -2,9 +2,9 @@ import Claims.View
 import Claims.Remote
 
 /-! The text `claim op` printed before wire 4 and the ledger's file before claim-ledger 2, kept as the tests' notation: an
-answer as one line; an `ls` as its machine line, its `drain` and `enforced` lines, a `c` row per claim and a `q` row per
-waiting ticket, and `lsOf`, which reads that back; a ledger as its lines. Then the replies a test reads off `claim op`'s
-stdout, and far sides that answer with a reply. -/
+answer as one line; an `ls` as its machine line, its `drain`, `enforced` and `cores_enforced` lines, a `c` row per claim and
+a `q` row per waiting ticket, and `lsOf`, which reads that back; a ledger as its lines. Then the replies a test reads off
+`claim op`'s stdout, and far sides that answer with a reply. -/
 
 namespace Claims.Tests
 open Claims Ledger
@@ -14,12 +14,13 @@ def answerText : Admit.Answer → String
   | .ok c g => s!"ok {c} {g}" | .wait a b n => s!"wait {a} {b} {n}" | .never a b => s!"never {a} {b}" | .off => "off"
 
 /-- An `ls` as text: the machine's line (ncpu, busy, total, available, the cap and the reservation as they apply, off), then
-`drain <deadline>`, `enforced <word>`, a `c` row per claim and a `q` row per ticket. -/
+`drain <deadline>`, `enforced <word>`, `cores_enforced <bool>`, a `c` row per claim and a `q` row per ticket. -/
 def lsText (l : Ls) : String :=
   let s := l.sample
   s!"{s.ncpu} {fixed l.busy 2} {s.total_kb} {s.avail_kb} {l.capCores} {l.capMem} {if l.ledger.off then 1 else 0} {l.resCores} {l.resMem}\n" ++
   l.ledger.drain.elim "" (s!"drain {·}\n") ++
   l.enforced.elim "" (s!"enforced {·.word}\n") ++
+  l.cores.elim "" (s!"cores_enforced {·}\n") ++
   String.join (l.ledger.claims.map fun c =>
     s!"c {c.id} {c.cores} {c.mem_kb} {c.holderWord} {c.start} {c.est.elim "" (s!"~{·} ")}{c.who} {c.cmd}\n") ++
   String.join (l.ledger.tickets.map fun q =>
@@ -66,6 +67,7 @@ def lsOf (s : String) : Option Ls := do
                                                               expires := 0, who := w }] }
     | ["drain", d] => r := { r with ledger.drain := parseInt d }
     | ["enforced", w] => r := { r with enforced := Enforcement.ofWord? w }
+    | ["cores_enforced", w] => r := { r with cores := some (w == "true") }
     | _ => pure ()
   return r
 
@@ -116,8 +118,9 @@ def opText (args : List String) (stdout : String) : String :=
 /-- What a far side that answers with `r` prints: this claim's `claim-op` line and the reply. -/
 def replyLines (r : Reply) : String := opHeader ++ "\n" ++ r.toJson.compress ++ "\n"
 
-/-- The `ls` reply of an idle 8-core, 16G machine with an empty ledger that says `enforced` (none: says nothing). -/
-def idleLs (enforced : Option Enforcement) : Reply :=
-  { out := .ls { sample := { ncpu := 8, busy := 0, total_kb := 16777216, avail_kb := 16777216 }, ledger := {}, enforced } }
+/-- The `ls` reply of an idle 8-core, 16G machine with an empty ledger that says `enforced` and `cores` (none: says
+nothing). -/
+def idleLs (enforced : Option Enforcement) (cores : Option Bool := none) : Reply :=
+  { out := .ls { sample := { ncpu := 8, busy := 0, total_kb := 16777216, avail_kb := 16777216 }, ledger := {}, enforced, cores } }
 
 end Claims.Tests

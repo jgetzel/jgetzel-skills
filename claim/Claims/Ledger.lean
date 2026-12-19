@@ -131,12 +131,13 @@ def Enforcement.ofWord? : String → Option Enforcement
   | "no-scope" => some .noScope
   | _ => none
 
-/-- One machine's `ls`: its reading, its cleaned ledger, and whether claimed memory is enforced there (none from a machine
-that does not say). -/
+/-- One machine's `ls`: its reading, its cleaned ledger, whether claimed memory is enforced there and whether claimed cores
+are (each none from a machine that does not say). -/
 structure Ls where
   sample : Sample
   ledger : Ledger
   enforced : Option Enforcement := none
+  cores : Option Bool := none
   deriving BEq, Repr
 
 /-- The admission model's machine for an `ls` at `now`. -/
@@ -220,15 +221,17 @@ def Sample.ofJson? (j : Json) : Option Sample := do
   return { ncpu := ← j.field "ncpu" Json.int?, busy := ← j.field "busy" Json.int?, total_kb := ← j.field "total_kb" Json.int?,
            avail_kb := ← j.field "avail_kb" Json.int? }
 
-/-- An `ls`: `enforced` the word, or null. -/
+/-- An `ls`: `enforced` the word, or null; `cores_enforced` a bool, or null. -/
 def Ls.toJson (l : Ls) : Json :=
   Json.mkObj [("sample", l.sample.toJson), ("ledger", l.ledger.toJson),
-    ("enforced", l.enforced.elim .null fun e => .str e.word)]
+    ("enforced", l.enforced.elim .null fun e => .str e.word), ("cores_enforced", l.cores.elim .null .bool)]
 
+/-- An `ls`; `cores_enforced` may be missing (an older claim's). -/
 def Ls.ofJson? (j : Json) : Option Ls := do
   let e ← j.get? "enforced"
   return { sample := ← j.field "sample" Sample.ofJson?, ledger := ← j.field "ledger" Ledger.ofJson?,
-           enforced := ← if e.isNull then pure none else (e.str?.bind Enforcement.ofWord?).map some }
+           enforced := ← if e.isNull then pure none else (e.str?.bind Enforcement.ofWord?).map some,
+           cores := (j.get? "cores_enforced").bind Json.bool? }
 
 namespace Ledger
 

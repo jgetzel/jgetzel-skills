@@ -12,16 +12,20 @@ def lsOf (h : Host IO) (via : Via) (mach : Option String) : IO (Except String Ls
   | .ok { out := .ls l, .. } => return .ok l
   | .ok r => return .error (if r.err.isEmpty then s!"ls failed (exit {r.code})" else r.err)
 
-/-- The line that says whether claimed memory is enforced, on `where_` (here, there). -/
-def Enforcement.line (e : Enforcement) (where_ : String) : String :=
-  match e with
-  | .unlimited => "  claimed memory is not enforced (limit = false)"
-  | .scope => s!"  claimed memory is enforced {where_} (a systemd scope per job)"
-  | .noScope => s!"  claimed memory is not enforced {where_} (no systemd user scope): a reservation only"
+/-- The line that says whether claimed memory is enforced on `where_` (here, there), and whether claimed cores are (`cores`
+none: an older claim, which does not enforce them). -/
+def Enforcement.line (e : Enforcement) (cores : Option Bool) (where_ : String) : String :=
+  match e, cores with
+  | .unlimited, _ => "  claimed cores and memory are not enforced (limit = false)"
+  | .noScope, _ => s!"  claimed cores and memory are not enforced {where_} (no systemd user scope): a reservation only"
+  | .scope, some true => s!"  claimed cores and memory are enforced {where_} (a systemd scope per job)"
+  | .scope, some false =>
+    s!"  claimed memory is enforced {where_} (a systemd scope per job), claimed cores are not (no cpu controller)"
+  | .scope, none => s!"  claimed memory is enforced {where_} (a systemd scope per job), claimed cores are not (an older claim)"
 
 /-- The show of `names` (empty: here and every configured machine, in the settings' order), every machine asked at once;
-each says whether claimed memory is enforced on it. As JSON, `{v, machines}`: each machine `Ls.json` when it answered, else
-its name, its state (unreachable, or refused when it answered with an error) and why. -/
+each says whether claimed cores and memory are enforced on it. As JSON, `{v, machines}`: each machine `Ls.json` when it
+answered, else its name, its state (unreachable, or refused when it answered with an error) and why. -/
 def showNames (h : Host IO) (f : File) (names : List String) (json : Bool) : ExceptT UInt32 IO Unit := do
   let s := Config.resolve f.parsed {} none
   let names := if names.isEmpty then "here" :: s.machines else names.eraseDups
@@ -37,7 +41,7 @@ def showNames (h : Host IO) (f : File) (names : List String) (json : Bool) : Exc
   for (n, c, t) in tasks do
     match ← IO.wait t with
     | .ok (.ok l) =>
-      out := out ++ render n l now ++ (l.enforced.map (·.line (if c.isNone then "here" else "there"))).toList
+      out := out ++ render n l now ++ (l.enforced.map (·.line l.cores (if c.isNone then "here" else "there"))).toList
       js := js.push (l.json n now)
     | .ok (.error e) =>
       out := out ++ [s!"{n}: {e}"]

@@ -89,6 +89,7 @@ def World.host (w : World) : Host IO where
   config := some (w.home ++ "/.config/claim/config.toml")
   caps := w.caps.get
   peak _ := pure none
+  cpu _ := pure none
   found cmd := do return (← System.whichIn (← pathIn w.home) cmd).isSome
   plugins := do System.pluginsIn (← pathIn w.home)
   exec := System.execFile

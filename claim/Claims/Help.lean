@@ -103,9 +103,12 @@ def table : List Command := [
                   "          [--est D] [--who NAME] [--poll D] [--steady D] [--no-nice] [--no-limit] [--json] -- <cmd…>"],
         summary := ["claims here (the settings' cores and mem, by default 2 cores, 2G), waits,",
                     "runs the command at the lowest priority (--no-nice: not) and, where a",
-                    "systemd user scope works, held to the claimed memory (--no-limit: not),",
-                    "then says its peak memory on stderr (peak 3.1G of the 8.0G claim),",
-                    "drops the claim; exits with the command's code, 255 when nothing can fit.",
+                    "systemd user scope works, held to the claimed memory and, where the user",
+                    "manager has the cpu controller, to the claimed cores' CPU time",
+                    "(--no-limit: neither), then says its peak memory and the cores it used on",
+                    "stderr (peak 3.1G of the 8.0G claim; 3.9 of 4 cores on average, throttled",
+                    "41% of the time), drops the claim; exits with the command's code, 255 when",
+                    "nothing can fit.",
                     "In the command's words {cores}, {mem} (MiB) and {claim} are the granted",
                     "claim's; {{ and }} are braces. A default over the cap is lowered to",
                     "it; memory that unclaimed use keeps short for --steady (2m)",
@@ -145,10 +148,12 @@ def table : List Command := [
         summary := ["waits for a detached job; exits with its code, as often as it is asked",
                     "(a record stays a week); 255 when it was lost (its supervisor and process",
                     "group ended without one; one that outlives its supervisor is waited for);",
-                    "says its peak memory on stderr where it ran in a scope, as run does;",
-                    "JSON {v,state: exited|drained|lost,rc,mem_kb,peak_kb} (peak_kb: null",
-                    "without a scope). --poll D: how often it looks (200ms), on another",
-                    "machine how long it waits to ask again when the connection drops"] }] },
+                    "says its peak memory and the cores it used on stderr where it ran in a",
+                    "scope, as run does; JSON {v,state: exited|drained|lost,rc,mem_kb,peak_kb,",
+                    "cores,cpu_usec,wall_usec,nr_periods,nr_throttled,throttled_usec} (peak_kb",
+                    "and the CPU figures: null without a scope; nr_* as in cpu.stat).",
+                    "--poll D: how often it looks (200ms), on another machine how long it",
+                    "waits to ask again when the connection drops"] }] },
   { name := "log", flags := { valued := ["--from"], bare := ["-f"] }, run := some logCmd,
     rows := [
       { usage := ["claim log JOB[@M] [-f] [--from N]"],
@@ -160,7 +165,7 @@ def table : List Command := [
                     "(code and exit 1: failed or no answer, 2: bad args, 3: no such claim)"] }] },
   { name := "supervise", run := some superviseCmd,
     flags := { valued := ["--id", "--job", "--mem", "--ttl", "--unit"], bare := ["--keep"], tail := .dashes } },
-  { name := "peak", run := some peakCmd, flags := { valued := ["--id", "--to"], tail := .dashes } }]
+  { name := "peak", run := some peakCmd, flags := { valued := ["--id", "--to", "--cpu"], tail := .dashes } }]
 
 /-- The commands that are claim's own: a plugin of the same name is never run. -/
 def commands : List String := table.map (·.name)

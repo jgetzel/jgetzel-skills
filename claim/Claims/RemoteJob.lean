@@ -50,14 +50,24 @@ def relayLog (h : Host IO) (there : List String → List String) (m id : String)
       h.err s!"claim: {m}: the connection dropped; reattaching"
       h.sleep pollMs
 
-/-- How a job ended, as `wait` tells it: where it stands, its claim's memory and its peak memory (KiB, none when not
-written down). -/
+/-- How a job ended, as `wait` tells it: where it stands, its claim's memory and its peak memory (KiB), its claim's cores and
+its CPU use, each none when not written down. -/
 structure End where
   state : Jobs.State
   mem : Option Int := none
   peak : Option Int := none
+  cores : Option Int := none
+  cpu : Option Wrap.Cpu := none
 
-/-- What `claim wait --json` answered. -/
+/-- A job's CPU use as `wait --json` carries it: `cpu_usec`, `wall_usec`, `nr_periods`, `nr_throttled`, `throttled_usec`,
+each null without one. -/
+def cpuFields (c : Option Wrap.Cpu) : List (String × Json) :=
+  [("cpu_usec", .intOrNull (c.map (·.usec))), ("wall_usec", .intOrNull (c.map (·.wallUsec))),
+   ("nr_periods", .intOrNull (c.map (·.periods))), ("nr_throttled", .intOrNull (c.map (·.throttled))),
+   ("throttled_usec", .intOrNull (c.map (·.throttledUsec)))]
+
+/-- What `claim wait --json` answered; a far side that does not carry the cores or the CPU use (an older claim) answers
+none of them. -/
 def waitAnswer (out : String) : Option End := do
   let j ← (Json.parse (strip out)).toOption
   let state : Jobs.State ← match (← j.get? "state").str? with
@@ -65,7 +75,11 @@ def waitAnswer (out : String) : Option End := do
     | some "drained" => some .drained
     | some "lost" => some .lost
     | _ => none
-  return { state, mem := (j.get? "mem_kb").bind Json.int?, peak := (j.get? "peak_kb").bind Json.int? }
+  let int (k : String) : Option Int := (j.get? k).bind Json.int?
+  let cpu : Option Wrap.Cpu := do
+    return { usec := ← int "cpu_usec", wallUsec := ← int "wall_usec", periods := (int "nr_periods").getD 0,
+             throttled := (int "nr_throttled").getD 0, throttledUsec := (int "throttled_usec").getD 0 }
+  return { state, mem := int "mem_kb", peak := int "peak_kb", cores := int "cores", cpu }
 
 /-- The end of job `id` on `m`, asked through `there` until it answers, `TRIES` times at most. What the far side says on
 stderr is said here only when it does not answer: its answer carries what its lines say. -/
@@ -86,22 +100,23 @@ def remoteWait (h : Host IO) (there : List String → List String) (m id : Strin
   return { state := .lost }
 
 /-- A job's end as `wait` says it: its exit code, `DRAINED` for one the drain stopped, `NOT_RUN` for a lost one, with a
-stderr line; and its peak memory against its claim on stderr, where it is written down. -/
+stderr line; and its peak memory and CPU use against its claim on stderr, where they are written down (`Wrap.usageText`). -/
 def ended (h : Host IO) (id : String) (e : End) (json : Bool) : IO UInt32 := do
   let (state, rc, code, why) : String × Json × UInt32 × Option String := match e.state with
     | .exited n => ("exited", .int n, n.toNat.toUInt32, none)
     | .drained => ("drained", .int DRAINED.toNat, DRAINED, some "was stopped: its machine was drained")
     | _ => ("lost", .null, NOT_RUN, some "was lost: its supervisor ended without its exit code")
   if json then
-    h.out (Json.doc [("state", .str state), ("rc", rc), ("mem_kb", .intOrNull e.mem), ("peak_kb", .intOrNull e.peak)]).compress
+    h.out (Json.doc ([("state", .str state), ("rc", rc), ("mem_kb", .intOrNull e.mem), ("peak_kb", .intOrNull e.peak),
+      ("cores", .intOrNull e.cores)] ++ cpuFields e.cpu)).compress
   if let some w := why then h.err s!"claim: job {id} {w}"
-  if let some p := e.peak then h.err s!"claim: job {id}: {Wrap.peakText p e.mem}"
+  if let some u := Wrap.usageText e.peak e.mem e.cpu e.cores then h.err s!"claim: job {id}: {u}"
   return code
 
 /-- `claim wait JOB[@M] [--poll D] [--json]`: waits for a detached job and exits with its code, as often as it is asked; a lost
-job (its supervisor and process group ended without a code) is 255. Its peak memory, where it is written down, is said on
-stderr. `--poll`: how often it looks here (200ms), or how long it waits to ask another machine again after a dropped
-connection (the settings' poll). -/
+job (its supervisor and process group ended without a code) is 255. Its peak memory and CPU use, where they are written
+down, are said on stderr. `--poll`: how often it looks here (200ms), or how long it waits to ask another machine again after
+a dropped connection (the settings' poll). -/
 def waitCmd (h : Host IO) (i : Invocation) : ExceptT UInt32 IO UInt32 := do
   let [x] := i.pos | bad h i.usage
   let poll ← orBad h (i.flags.opt "--poll" Args.durationMs)
@@ -113,7 +128,8 @@ def waitCmd (h : Host IO) (i : Invocation) : ExceptT UInt32 IO UInt32 := do
     return ← (ended h x (← remoteWait h (← orDie h (f.there {} m)) m id poll) json : IO _)
   let finished (st : Jobs.State) : IO UInt32 := do
     let (mem, peak) ← Jobs.memory h.dir id
-    ended h id { state := st, mem, peak } json
+    let (cores, cpu) ← Jobs.cpu h.dir id
+    ended h id { state := st, mem, peak, cores, cpu } json
   repeat
     match ← (Jobs.state h.procs h.dir id : IO _) with
     | .none => die h s!"no job {id}"

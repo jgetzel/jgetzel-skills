@@ -40,14 +40,28 @@ def startedBy (parent run : Nat) : IO Bool := do
   if parent == run then return true
   return (← (← System.platform.parents) parent) == some run
 
-/-- `wait --json`'s answer with its `peak_kb` as `_`: a number where the job ran in a systemd scope, else null. -/
+/-- What a job used, as `wait --json` carries it: numbers where the job ran in a systemd scope, else null. -/
+def usedKeys : List String := ["peak_kb", "cpu_usec", "wall_usec", "nr_periods", "nr_throttled", "throttled_usec"]
+
+/-- `wait --json`'s answer with what the job used (`usedKeys`) as `_`. -/
 def peakless (s : String) : String :=
-  match s.splitOn "\"peak_kb\":" with
-  | [a, b] => a ++ "\"peak_kb\":_" ++ String.ofList (b.toList.dropWhile fun c => c.isDigit || "nul".contains c)
-  | _ => s
+  usedKeys.foldl (init := s) fun s k =>
+    match s.splitOn s!"\"{k}\":" with
+    | [a, b] => a ++ s!"\"{k}\":_" ++ String.ofList (b.toList.dropWhile fun c => c.isDigit || "nul".contains c)
+    | _ => s
+
+/-- The end of `wait --json`'s answer after its `cores`: the CPU figures as `peakless` writes them. -/
+def cpuMasked : String := ",\"cpu_usec\":_,\"wall_usec\":_,\"nr_periods\":_,\"nr_throttled\":_,\"throttled_usec\":_}\n"
+
+/-- The end of `wait --json`'s answer after its `cores` for a job with no CPU figures. -/
+def cpuNull : String :=
+  ",\"cpu_usec\":null,\"wall_usec\":null,\"nr_periods\":null,\"nr_throttled\":null,\"throttled_usec\":null}\n"
 
 #guard peakless "{\"rc\":0,\"peak_kb\":123}\n" == "{\"rc\":0,\"peak_kb\":_}\n"
 #guard peakless "{\"rc\":0,\"peak_kb\":null}\n" == "{\"rc\":0,\"peak_kb\":_}\n"
+#guard peakless ("{\"peak_kb\":5,\"cores\":2" ++ cpuNull) == "{\"peak_kb\":_,\"cores\":2" ++ cpuMasked
+#guard peakless "{\"cores\":2,\"cpu_usec\":15688,\"wall_usec\":58577,\"nr_periods\":1,\"nr_throttled\":0,\"throttled_usec\":0}\n" ==
+  "{\"cores\":2" ++ cpuMasked
 
 /-- The job's pid and its parent's (`claim run`), once the job has written them to `pids`. -/
 def pids (t : T) : IO (Nat × Nat) := do
@@ -303,7 +317,7 @@ def test_remote_job_outlives_its_caller (t : T) : IO Unit := do
   discard <| p.wait
   put (t.d ++ "/go") ""
   let r ← claim w ["wait", "--json", id ++ "@laptop"]
-  eq r.code 7; eq (peakless r.stdout) "{\"v\":3,\"state\":\"exited\",\"rc\":7,\"mem_kb\":1048576,\"peak_kb\":_}\n"
+  eq r.code 7; eq (peakless r.stdout) ("{\"v\":3,\"state\":\"exited\",\"rc\":7,\"mem_kb\":1048576,\"peak_kb\":_,\"cores\":1" ++ cpuMasked)
   eq (← claim w ["wait", id ++ "@laptop"]).code 7
 
 /-- A claim on another machine given with `--keep --ttl` stays there timed anew; one that is gone there never runs the job,
@@ -370,7 +384,7 @@ def test_remote_a_killed_supervisor_is_lost (t : T) : IO Unit := do
     eq (← Jobs.state procs (t.d ++ "/.state/claim") jid) .running
     put (t.d ++ "/go") ""
     eq (← p.wait) 255
-    has (peakless (← readF [t.d, "out"])) "{\"v\":3,\"state\":\"lost\",\"rc\":null,\"mem_kb\":2097152,\"peak_kb\":_}\n"
+    has (peakless (← readF [t.d, "out"])) ("{\"v\":3,\"state\":\"lost\",\"rc\":null,\"mem_kb\":2097152,\"peak_kb\":_,\"cores\":2" ++ cpuMasked)
     has (← readF [t.d, "out"]) s!"claim: job {jid} was lost"
     eq (← Jobs.state procs (t.d ++ "/.state/claim") jid) .lost
   finally
@@ -439,10 +453,10 @@ def test_detach_then_log_then_wait (t : T) : IO Unit := do
   eq l.stdout s!"hi 1\nsid{sp}\n"
   eq (← claim w ["log", id, "--from", "3"]).stdout s!"1\nsid{sp}\n"
   let r ← claim w ["wait", "--json", id]
-  eq r.code 4; eq r.stdout "{\"v\":3,\"state\":\"exited\",\"rc\":4,\"mem_kb\":2097152,\"peak_kb\":null}\n"
+  eq r.code 4; eq r.stdout ("{\"v\":3,\"state\":\"exited\",\"rc\":4,\"mem_kb\":2097152,\"peak_kb\":null,\"cores\":1" ++ cpuNull)
   eq (← exists_ (w.dir ++ "/jobs/" ++ id)) true
   eq (← claim w ["wait", id]).code 4
-  eq (← claim w ["wait", "--json", id]).stdout "{\"v\":3,\"state\":\"exited\",\"rc\":4,\"mem_kb\":2097152,\"peak_kb\":null}\n"
+  eq (← claim w ["wait", "--json", id]).stdout ("{\"v\":3,\"state\":\"exited\",\"rc\":4,\"mem_kb\":2097152,\"peak_kb\":null,\"cores\":1" ++ cpuNull)
   eq (← claim w ["log", id, "--from", "3"]).stdout s!"1\nsid{sp}\n"
   eq (← claim w ["wait", "nojob"]).code 1
   eq (← claim w ["log", "nojob"]).code 1
@@ -503,23 +517,34 @@ def test_remote_a_far_error_is_said_once_after_the_machine (t : T) : IO Unit := 
   eq ((r.stderr.splitOn why).length) 2
   has r.stderr "laptop unreachable"
 
-/-- A job's peak memory, written down on its machine, comes back with its end: `wait` says it on stderr against the claim,
-and `wait --json` gives it, here and from another machine. -/
+/-- A job's peak memory and CPU use, written down on its machine, come back with its end: `wait` says them on stderr against
+the claim in one line, and `wait --json` gives them, here and from another machine. A far side that does not carry the CPU
+use (an older claim) gives the peak alone. -/
 def test_remote_wait_carries_the_peak (t : T) : IO Unit := do
   let w ← World.new t
   farConfig t ["laptop"]
+  let cpu := "wall_usec 3000000\nusage_usec 2900000\nnr_periods 30\nnr_throttled 12\nthrottled_usec 900000\n"
   for d in [w.dir, t.d ++ "/far/laptop/claim"] do
     mkdir s!"{d}/jobs/p.1"
-    for (f, c) in [("claim", "p\n"), ("mem", "1048576\n"), ("peak", "308224\n"), ("rc", "0\n"), ("pid", "4000000 sx\n")] do
+    for (f, c) in [("claim", "p\n"), ("cores", "1\n"), ("mem", "1048576\n"), ("peak", "308224\n"), ("cpu", cpu), ("rc", "0\n"),
+        ("pid", "4000000 sx\n")] do
       put s!"{d}/jobs/p.1/{f}" c
+  let line := "peak 301M of the 1.0G claim; 1.0 of 1 core on average, throttled 40% of the time\n"
   let r ← claim w ["wait", "p.1"]
-  eq r.code 0; eq r.stderr "claim: job p.1: peak 301M of the 1.0G claim\n"
+  eq r.code 0; eq r.stderr ("claim: job p.1: " ++ line)
   let r ← claim w ["wait", "p.1@laptop"]
-  eq r.code 0; eq r.stderr "claim: job p.1@laptop: peak 301M of the 1.0G claim\n"
+  eq r.code 0; eq r.stderr ("claim: job p.1@laptop: " ++ line)
   let r ← claim w ["wait", "--json", "p.1@laptop"]
-  eq r.stdout "{\"v\":3,\"state\":\"exited\",\"rc\":0,\"mem_kb\":1048576,\"peak_kb\":308224}\n"
-  eq ((waitAnswer "{\"v\":3,\"state\":\"exited\",\"rc\":0}").map (·.peak)) (some none)
-  eq ((waitAnswer r.stdout).map fun e => (e.mem, e.peak)) (some (some 1048576, some 308224))
+  eq r.stdout ("{\"v\":3,\"state\":\"exited\",\"rc\":0,\"mem_kb\":1048576,\"peak_kb\":308224,\"cores\":1," ++
+    "\"cpu_usec\":2900000,\"wall_usec\":3000000,\"nr_periods\":30,\"nr_throttled\":12,\"throttled_usec\":900000}\n")
+  eq ((waitAnswer "{\"v\":3,\"state\":\"exited\",\"rc\":0}").map fun e => (e.peak, e.cores, e.cpu)) (some (none, none, none))
+  eq ((waitAnswer r.stdout).map fun e => (e.mem, e.peak, e.cores, e.cpu)) (some (some 1048576, some 308224, some 1,
+    some { usec := 2900000, wallUsec := 3000000, periods := 30, throttled := 12, throttledUsec := 900000 }))
+  let old := "{\"v\":3,\"state\":\"exited\",\"rc\":0,\"mem_kb\":1048576,\"peak_kb\":308224}"
+  let some e := waitAnswer old | fail "an older far side's answer does not read"
+  let w' ← w.fresh
+  eq (← Claims.ended w'.host "p.1@old" e false) 0
+  eq (← w'.err.get) "claim: job p.1@old: peak 301M of the 1.0G claim\n"
 
 /-- A job run on another machine in a systemd scope there says its peak here when it ends, against its claim. -/
 def test_remote_run_says_the_far_peak (t : T) : IO Unit := do
@@ -530,6 +555,7 @@ def test_remote_run_says_the_far_peak (t : T) : IO Unit := do
   eq r.code 0; eq r.stdout "52428800\n"
   let [line] := splitlines r.stderr | fail s!"stderr: {r.stderr}"
   has line "claim: job "; has line "@laptop: peak "; has line "M of the 1.0G claim"
+  if subIn line "claim; " then has line " of 1 core on average"
   let some kb := Wrap.peakIn line | fail s!"no peak in {line}"
   unless 51200 ≤ kb do fail s!"peak {kb} KiB for a job that held 50M"
 
