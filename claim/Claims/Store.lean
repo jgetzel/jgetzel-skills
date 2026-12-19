@@ -19,8 +19,8 @@ def sampled {m : Type → Type} [Monad m] (h : Host m) (tries : Nat := 3) : m (E
       if i + 1 < tries then h.sleep 200
   return .error s!"reading the machine failed {tries} times: {last}"
 
-/-- Runs `op` on this machine's ledger; an `ls` says whether claimed memory is enforced here, with `limit` this machine's
-setting. -/
+/-- Runs `op` on this machine's ledger; an `ls` says whether claimed memory is enforced here, and claimed cores, with `limit`
+this machine's setting. -/
 def runOp {m : Type → Type} [Monad m] (h : Host m) (limit : Bool) (op : Op) : m Reply := do
   let mut reading : Option Sample := none
   if op.reads then
@@ -40,8 +40,9 @@ def runOp {m : Type → Type} [Monad m] (h : Host m) (limit : Bool) (op : Op) : 
       return (if t == txt then none else some t, r)
   match r.out with
   | .ls l =>
-    let e : Enforcement ← if !limit then pure .unlimited else if (← h.caps).systemdRun then pure .scope else pure .noScope
-    return { r with out := .ls { l with enforced := some e } }
+    let caps ← h.caps
+    let e : Enforcement := if !limit then .unlimited else if caps.systemdRun then .scope else .noScope
+    return { r with out := .ls { l with enforced := some e, cores := some (limit && caps.systemdRun && caps.cpu) } }
   | _ => return r
 
 /-- Runs the op `args` (`Ledger.Op.parse`) on this machine's ledger, as `runOp`. -/

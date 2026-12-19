@@ -39,9 +39,14 @@ Write `{{` and `}}` for a literal brace. Without `--cores` and `--mem` the setti
   little room. Asking for less than it uses slows everyone; asking for more makes you and others wait longer.
 - Memory over the claim is stopped where the machine enforces it (the show says whether it does), with a message:
   ask for more with `--mem` and run it again.
-- Where it enforces memory, run ends with a line on stderr such as `claim: peak 3.1G of the 8.0G claim` (wait says
-  it too, and `wait --json` has `peak_kb`): size the next `--mem` from it.
-- `--cores all` claims the whole machine alone, for timing runs; use it only when others must not disturb the numbers.
+- Where it enforces cores, a job gets at most its claimed cores' CPU time: give the tool `{cores}` as its thread or
+  job count, as in `make -j{cores}` or `env LEAN_NUM_THREADS={cores} lake build` (Lake has no `-j`; the variable sets
+  how many modules it builds at once). More threads share the same CPU time: they gain little and cost memory.
+- Where it enforces memory, run ends with a line on stderr such as `claim: peak 3.1G of the 8.0G claim; 3.9 of 4
+  cores on average, throttled 41% of the time` (wait says it too; `wait --json` has `peak_kb`, `cpu_usec` and
+  `wall_usec`): size the next `--mem` from the peak. A job throttled much of the time wanted more CPU than its
+  cores: claim more cores or give it fewer threads.
+- `--cores all --no-nice` claims the whole machine alone at normal priority, for timing runs others must not disturb.
 - `--est 10m` says how long the command takes (a bare number is seconds): a short job may then start ahead of older
   waiters it cannot delay.
 - While it waits, run says on stderr what it waits for. A default size over the machine's cap is lowered to it.

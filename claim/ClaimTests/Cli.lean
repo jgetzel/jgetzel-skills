@@ -74,12 +74,12 @@ def test_claim_help_and_op_from_the_binary (t : T) : IO Unit := do
   let r ← t.exec [← bin, "op", "here", "ls"]
   let x := opText ["ls"] r.stdout
   eq r.code 0; eq ((splitlines x).headD "") "claim-op 4"; eq (words ((splitlines x).getD 1 "")).length 9
-  has x "\nenforced "
+  has x "\nenforced "; has x "\ncores_enforced "
   eq ((splitlines (← t.exec [← bin, "op", "here", "bogus"]).stdout).headD "") "claim-op 4"
   eq (← t.exec [← bin, "op", "here", "bogus"]).code 2
   eq (← t.exec [← bin, "op", "here", "off"]).code 0
   let r ← t.exec [← bin, "here"]
-  eq ((splitlines r.stdout).headD "") "here: off"; has r.stdout "  claimed memory is "
+  eq ((splitlines r.stdout).headD "") "here: off"; has r.stdout "  claimed "; has r.stdout " enforced"
   has (← ledgerAt [t.d, ".state", "claim", "ledger"]) "off 1"
   -- the default settings file is under XDG_CONFIG_HOME
   let r ← t.exec [← bin, "nowhere"]
@@ -98,7 +98,8 @@ def test_claim_cap_off_on (t : T) : IO Unit := do
   discard <| claim w ["cap", "here", "--cores", "3"]
   has (← claim w []).stdout "cap 3 of 8"
   discard <| claim w ["off", "here"]
-  eq (splitlines (← claim w []).stdout) ["here: off", "  claimed memory is not enforced here (no systemd user scope): a reservation only"] "off, nothing claimed"
+  eq (splitlines (← claim w []).stdout)
+    ["here: off", "  claimed cores and memory are not enforced here (no systemd user scope): a reservation only"] "off, nothing claimed"
   discard <| claim w ["on", "here"]
   discard <| claim w ["cap", "here", "--cores", "all"]
   has (← claim w []).stdout "cap 8 of 8"
@@ -489,16 +490,19 @@ def fakeSystemd (t : T) : IO Unit := do
   discard <| script t "systemctl" s!"echo \"$@\" >> {d}/systemctl.log\ncase $2 in show) echo \"Result=$(cat {d}/result 2>/dev/null || echo success)\"; echo \"MemoryPeak=$(cat {d}/mempeak 2>/dev/null || echo '[not set]')\";; esac\n"
 
 /-- The job's argv as each offer of the machine and each setting make it: systemd-run outermost with the claimed memory as
-MemoryMax, then `claim peak` inside the scope, then ionice, then nice. -/
+MemoryMax and, where the user manager has the cpu controller, the claimed cores as CPUQuota at the lowest CPU weight, then
+`claim peak` inside the scope, then ionice, then nice. -/
 def test_claim_run_wraps_the_job_as_the_machine_allows (t : T) : IO Unit := do
   let w ← World.new t
   fakeSystemd t
   let pid ← IO.Process.getPID
   let job := ["sh", "-c", "echo {cores}"]
   let ran := ["sh", "-c", "echo 2"]
-  let scope := ["systemd-run", "--user", "--scope", "--quiet", "-p", "MemoryMax=1073741824", "-p", "MemorySwapMax=0",
-    s!"--unit=claim-sh-{pid}-1000000.scope", "--"] ++
-    [w.bin, "peak", "--id", s!"sh-{pid}-1000000", "--to", s!"{w.dir}/claim-sh-{pid}-1000000.scope.peak", "--"]
+  let mem := ["systemd-run", "--user", "--scope", "--quiet", "-p", "MemoryMax=1073741824", "-p", "MemorySwapMax=0"]
+  let rest := [s!"--unit=claim-sh-{pid}-1000000.scope", "--"] ++
+    [w.bin, "peak", "--id", s!"sh-{pid}-1000000", "--to", s!"{w.dir}/claim-sh-{pid}-1000000.scope.peak", "--cpu",
+      s!"{w.dir}/claim-sh-{pid}-1000000.scope.cpu", "--"]
+  let scope := mem ++ rest
   let prio := ["ionice", "-c3", "nice", "-n", "19"]
   for (sd, io, flags, want) in [
       (true, true, [], scope ++ prio ++ ran),
@@ -515,6 +519,15 @@ def test_claim_run_wraps_the_job_as_the_machine_allows (t : T) : IO Unit := do
     eq (← w.spawned.get) [want] s!"systemd {sd}, ionice {io}, {flags}"
   has (← readF [t.d, "systemd-run.args"]) "MemoryMax=1073741824\n"
   eq (strip (← readF [t.d, "ionice.args"])) "-c3 nice -n 19 sh -c echo 2"
+  for (idle, flags, want) in [
+      (true, [], mem ++ ["-p", "CPUQuota=200%", "-p", "CPUWeight=idle"] ++ rest ++ prio ++ ran),
+      (false, [], mem ++ ["-p", "CPUQuota=200%", "-p", "CPUWeight=1"] ++ rest ++ prio ++ ran),
+      (true, ["--no-nice"], mem ++ ["-p", "CPUQuota=200%"] ++ rest ++ ran),
+      (true, ["--no-limit"], prio ++ ran)] do
+    w.caps.set { systemdRun := true, ionice := true, cpu := true, idle }
+    w.spawned.set []
+    eq (← claim w (["run", "--cores", "2", "--mem", "1"] ++ flags ++ ["--"] ++ job)).code 0
+    eq (← w.spawned.get) [want] s!"cpu, idle {idle}, {flags}"
   configure t "nice = false\nlimit = false\n"
   w.spawned.set []
   discard <| claim w (["run", "--cores", "2", "--mem", "1", "--"] ++ job)
@@ -548,42 +561,60 @@ def test_claim_run_reports_an_oom_kill_and_resets_the_scope (t : T) : IO Unit :=
   eq (splitlines (← readF [t.d, "systemctl.log"])) [shown, s!"--user reset-failed {unit}"]
   eq (← rows w "c").length 0
 
-/-- The show says whether claimed memory is enforced here, in text and JSON. -/
+/-- The show says whether claimed memory is enforced here, and claimed cores, in text and JSON: cores only where a scope works
+and the user manager has the cpu controller. -/
 def test_claim_show_says_whether_memory_is_enforced_here (t : T) : IO Unit := do
   let w ← World.new t
   oneDeadMachine t
-  w.caps.set { systemdRun := true, ionice := true }
+  w.caps.set { systemdRun := true, ionice := true, cpu := true }
   let r ← claim w []
-  eq ((splitlines r.stdout).take 2).getLast? (some "  claimed memory is enforced here (a systemd scope per job)")
-  hasnt ((splitlines r.stdout).drop 2 |> "\n".intercalate) "claimed memory"
-  has (← claim w ["--json"]).stdout "\"draining\":false,\"enforcement\":\"scope\",\"limit_cores\":8"
-  hasnt (← claim w ["--json", "laptop"]).stdout "enforcement"
-  w.caps.set { systemdRun := false, ionice := true }
-  has (← claim w ["here"]).stdout "  claimed memory is not enforced here (no systemd user scope): a reservation only"
-  has (← claim w ["--json"]).stdout "\"enforcement\":\"no-scope\""
-  configure t "limit = false\n"
+  eq ((splitlines r.stdout).take 2).getLast? (some "  claimed cores and memory are enforced here (a systemd scope per job)")
+  hasnt ((splitlines r.stdout).drop 2 |> "\n".intercalate) "claimed "
+  let j := (← claim w ["--json"]).stdout
+  has j "\"claims\":[],\"cores_enforced\":true,\"drain_deadline\""
+  has j "\"draining\":false,\"enforcement\":\"scope\",\"limit_cores\":8"
+  hasnt (← claim w ["--json", "laptop"]).stdout "enforce"
   w.caps.set { systemdRun := true, ionice := true }
-  has (← claim w ["here"]).stdout "  claimed memory is not enforced (limit = false)"
-  has (← claim w ["--json"]).stdout "\"enforcement\":\"limit-off\""
+  has (← claim w ["here"]).stdout
+    "  claimed memory is enforced here (a systemd scope per job), claimed cores are not (no cpu controller)"
+  has (← claim w ["--json"]).stdout "\"cores_enforced\":false,"
+  w.caps.set { systemdRun := false, ionice := true, cpu := true }
+  has (← claim w ["here"]).stdout "  claimed cores and memory are not enforced here (no systemd user scope): a reservation only"
+  has (← claim w ["--json"]).stdout "\"enforcement\":\"no-scope\""; has (← claim w ["--json"]).stdout "\"cores_enforced\":false,"
+  configure t "limit = false\n"
+  w.caps.set { systemdRun := true, ionice := true, cpu := true }
+  has (← claim w ["here"]).stdout "  claimed cores and memory are not enforced (limit = false)"
+  has (← claim w ["--json"]).stdout "\"enforcement\":\"limit-off\""; has (← claim w ["--json"]).stdout "\"cores_enforced\":false,"
 
-/-- A machine that answers `ls` says whether claimed memory is enforced on it, in text and JSON; one that does not say is null. -/
+/-- A machine that answers `ls` says whether claimed memory is enforced on it, and claimed cores, in text and JSON; one that
+does not say is null. An older claim says nothing of cores, which it does not enforce. -/
 def test_claim_show_says_whether_memory_is_enforced_there (t : T) : IO Unit := do
   let w ← World.new t
-  let on ← farReply t "far-on" (idleLs (some .scope))
-  let noScope ← farReply t "far-no-scope" (idleLs (some .noScope))
-  let off ← farReply t "far-off" (idleLs (some .unlimited))
+  let on ← farReply t "far-on" (idleLs (some .scope) (some true))
+  let memOnly ← farReply t "far-mem" (idleLs (some .scope) (some false))
+  let noScope ← farReply t "far-no-scope" (idleLs (some .noScope) (some false))
+  let off ← farReply t "far-off" (idleLs (some .unlimited) (some false))
   let silent ← farReply t "far-silent" (idleLs none)
-  farConfig t ["scoped", "noscope", "unlimited", "silent"]
-    s!"[machine.scoped]\nremote = {on.quote}\n[machine.noscope]\nremote = {noScope.quote}\n[machine.unlimited]\nremote = {off.quote}\n[machine.silent]\nremote = {silent.quote}\n"
-  let r ← claim w ["scoped", "noscope", "unlimited", "silent"]
-  has r.stdout "  claimed memory is enforced there (a systemd scope per job)"
-  has r.stdout "  claimed memory is not enforced there (no systemd user scope): a reservation only"
-  has r.stdout "  claimed memory is not enforced (limit = false)"
-  eq ((splitlines r.stdout).filter (·.startsWith "  claimed memory")).length 3
-  let j := (← claim w ["--json", "scoped", "noscope", "unlimited", "silent"]).stdout
+  let old ← farReply t "far-old" (idleLs (some .scope))
+  let oldText := (replyLines (idleLs (some .scope))).replace ",\"cores_enforced\":null" ""
+  hasnt oldText "cores_enforced"
+  put (t.d ++ "/far-old.reply") oldText
+  let names := ["scoped", "memonly", "noscope", "unlimited", "silent", "old"]
+  farConfig t names (String.join ((names.zip [on, memOnly, noScope, off, silent, old]).map fun (n, f) =>
+    s!"[machine.{n}]\nremote = {f.quote}\n"))
+  let r ← claim w names
+  let said := (splitlines r.stdout).filter (·.startsWith "  claimed ")
+  eq said ["  claimed cores and memory are enforced there (a systemd scope per job)",
+    "  claimed memory is enforced there (a systemd scope per job), claimed cores are not (no cpu controller)",
+    "  claimed cores and memory are not enforced there (no systemd user scope): a reservation only",
+    "  claimed cores and memory are not enforced (limit = false)",
+    "  claimed memory is enforced there (a systemd scope per job), claimed cores are not (an older claim)"]
+  let j := (← claim w ("--json" :: names)).stdout
   has j "{\"name\":\"scoped\",\"state\":\"up\","; has j "\"draining\":false,\"enforcement\":\"scope\",\"limit_cores\":8"
+  has j "\"cores_enforced\":true,"; has j "\"cores_enforced\":false,"
   has j "\"enforcement\":\"no-scope\""; has j "\"enforcement\":\"limit-off\""
-  has j "\"enforcement\":null"
+  has j "\"cores_enforced\":null,\"drain_deadline\":null,\"draining\":false,\"enforcement\":null"
+  has j "\"cores_enforced\":null,\"drain_deadline\":null,\"draining\":false,\"enforcement\":\"scope\""
 
 /-- `--config FILE` and `--wire VERSION` stand anywhere before the words a command passes on: before the command, after it
 and after its positionals, every command reads the one and refuses another wire; after `--`, or from `op`'s op on, they are

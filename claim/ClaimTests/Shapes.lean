@@ -7,9 +7,9 @@ namespace Claims.Tests.Shapes
 open Claims Claims.Tests Claims.Tests.Cli Claims.Tests.Job Claims.Tests.Drain
 
 private def machine (name claims queue drain : String) (draining off : Bool := false) (enforcement := "\"no-scope\"")
-    (claimed : Int × Int := (0, 0)) : String :=
+    (cores := "false") (claimed : Int × Int := (0, 0)) : String :=
   "{\"name\":" ++ name.quote ++ ",\"state\":\"up\",\"avail_kb\":16777216,\"busy\":0,\"cap_cores\":8,\"cap_mem_kb\":16777216," ++
-  s!"\"claimed_cores\":{claimed.1},\"claimed_mem_kb\":{claimed.2},\"claims\":" ++ claims ++
+  s!"\"claimed_cores\":{claimed.1},\"claimed_mem_kb\":{claimed.2},\"claims\":" ++ claims ++ ",\"cores_enforced\":" ++ cores ++
   ",\"drain_deadline\":" ++ drain ++ s!",\"draining\":{draining},\"enforcement\":" ++ enforcement ++
   ",\"limit_cores\":8,\"limit_mem_kb\":16777216,\"ncpu\":8,\"off\":" ++ toString off ++ ",\"queue\":" ++ queue ++
   ",\"reserve_cores\":0,\"reserve_mem_kb\":0,\"total_kb\":16777216}"
@@ -34,12 +34,14 @@ def test_shapes_show (t : T) : IO Unit := do
   oneDeadMachine t
   eq (← j ["--json", "laptop"]) (shown ["{\"name\":\"laptop\",\"state\":\"unreachable\",\"why\":\"unreachable (no claim-op reply, exit 1)\"}"])
 
-/-- A machine that answers says whether claimed memory is enforced on it: a far side's own answer, its key in place. -/
+/-- A machine that answers says whether claimed memory and cores are enforced on it: a far side's own answer, its keys in
+place. -/
 def test_shapes_show_far (t : T) : IO Unit := do
   let w ← World.new t
-  let far ← farReply t "far-claim" (idleLs (some .scope))
+  let far ← farReply t "far-claim" (idleLs (some .scope) (some true))
   farConfig t ["laptop"] s!"[machine.laptop]\nremote = {far.quote}\n"
-  eq (← claim w ["--json", "laptop"]).stdout (shown [machine "laptop" "[]" "[]" "null" (enforcement := "\"scope\"")])
+  eq (← claim w ["--json", "laptop"]).stdout
+    (shown [machine "laptop" "[]" "[]" "null" (enforcement := "\"scope\"") (cores := "true")])
 
 /-- `take --json`: a grant, and each state `--no-wait` answers. -/
 def test_shapes_take (t : T) : IO Unit := do
@@ -70,21 +72,25 @@ def test_shapes_run_detach (t : T) : IO Unit := do
   let r ← claim w ["run", "--claim", "f1@laptop", "--detach", "--json", "--", "true"]
   eq r.code 0; eq r.stdout "{\"v\":3,\"machine\":\"laptop\",\"claim\":\"f1\",\"job\":\"f1.1\"}\n"
 
-/-- `wait --json`: a job that exited (with its claim's memory and its peak written down), one the drain stopped, one that was
-lost. -/
+/-- `wait --json`: a job that exited (with its claim's cores and memory, its peak and its CPU use written down), one the drain
+stopped, one that was lost. -/
 def test_shapes_wait (t : T) : IO Unit := do
   let w ← World.new t
-  for (j, files) in [("done.1", [("rc", "3\n"), ("mem", "1048576\n"), ("peak", "308224\n")]), ("drn.1", [("drained", "")]),
-      ("gone.1", [])] do
+  let cpu := "wall_usec 3000000\nusage_usec 11700000\nnr_periods 30\nnr_throttled 12\nthrottled_usec 900000\n"
+  for (j, files) in [("done.1", [("rc", "3\n"), ("cores", "4\n"), ("mem", "1048576\n"), ("peak", "308224\n"), ("cpu", cpu)]),
+      ("drn.1", [("drained", "")]), ("gone.1", [])] do
     mkdir s!"{w.dir}/jobs/{j}"
     put s!"{w.dir}/jobs/{j}/pid" "4000000 sx\n"
     for (f, c) in files do put s!"{w.dir}/jobs/{j}/{f}" c
   let r ← claim w ["wait", "--json", "done.1"]
-  eq r.code 3; eq r.stdout "{\"v\":3,\"state\":\"exited\",\"rc\":3,\"mem_kb\":1048576,\"peak_kb\":308224}\n"
+  eq r.code 3
+  eq r.stdout ("{\"v\":3,\"state\":\"exited\",\"rc\":3,\"mem_kb\":1048576,\"peak_kb\":308224,\"cores\":4,\"cpu_usec\":11700000," ++
+    "\"wall_usec\":3000000,\"nr_periods\":30,\"nr_throttled\":12,\"throttled_usec\":900000}\n")
+  let nulls := ",\"cores\":null" ++ cpuNull
   let r ← claim w ["wait", "--json", "drn.1"]
-  eq r.code 75; eq r.stdout "{\"v\":3,\"state\":\"drained\",\"rc\":75,\"mem_kb\":null,\"peak_kb\":null}\n"
+  eq r.code 75; eq r.stdout ("{\"v\":3,\"state\":\"drained\",\"rc\":75,\"mem_kb\":null,\"peak_kb\":null" ++ nulls)
   let r ← claim w ["wait", "--json", "gone.1"]
-  eq r.code 255; eq r.stdout "{\"v\":3,\"state\":\"lost\",\"rc\":null,\"mem_kb\":null,\"peak_kb\":null}\n"
+  eq r.code 255; eq r.stdout ("{\"v\":3,\"state\":\"lost\",\"rc\":null,\"mem_kb\":null,\"peak_kb\":null" ++ nulls)
 
 /-- `drain --json`, and `version --json` with its text. -/
 def test_shapes_drain_and_version (t : T) : IO Unit := do

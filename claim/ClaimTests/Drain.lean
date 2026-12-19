@@ -114,7 +114,7 @@ def test_drain_term_then_kill_after_the_grace (t : T) : IO Unit := do
   eq (← Claims.Tests.Cli.ended task) 0
   eq (strip (← d.out.get)) "here: drained (stopped 2 claims, killed 1 process groups)"
   let r ← claim w ["wait", "--json", "b.1"]
-  eq r.code 75; eq r.stdout "{\"v\":3,\"state\":\"drained\",\"rc\":75,\"mem_kb\":null,\"peak_kb\":null}\n"
+  eq r.code 75; eq r.stdout ("{\"v\":3,\"state\":\"drained\",\"rc\":75,\"mem_kb\":null,\"peak_kb\":null,\"cores\":null" ++ cpuNull)
   has r.stderr "was stopped: its machine was drained"
   eq (← claim w ["wait", "a.1"]).code 75
   eq (← rows w "c").length 0
@@ -227,7 +227,7 @@ def test_drain_stops_a_foreground_and_a_detached_job (t : T) : IO Unit := do
     eq (← code.get) (some 75)
     has (← readF [t.d, "out"]) "this machine was drained"
     let w ← t.exec [b, "wait", "--json", jid]
-    eq w.code 75; eq (peakless w.stdout) "{\"v\":3,\"state\":\"drained\",\"rc\":75,\"mem_kb\":2097152,\"peak_kb\":_}\n"
+    eq w.code 75; eq (peakless w.stdout) ("{\"v\":3,\"state\":\"drained\",\"rc\":75,\"mem_kb\":2097152,\"peak_kb\":_,\"cores\":1" ++ cpuMasked)
     eq (← t.exec [b, "wait", jid]).code 75
     for p in ["fgpid", "dpid"] do
       eq (← running ((strip (← readF [t.d, p])).toNat?.getD 0)) false
@@ -253,7 +253,7 @@ def test_drain_kills_a_job_that_ignores_term (t : T) : IO Unit := do
     has r.stderr "grace over: KILL to 1 process groups"
     eq (← exists_ (t.d ++ "/.state/claim/jobs/" ++ jid ++ "/rc")) false
     let w ← t.exec [b, "wait", "--json", jid]
-    eq w.code 75; eq (peakless w.stdout) "{\"v\":3,\"state\":\"drained\",\"rc\":75,\"mem_kb\":2097152,\"peak_kb\":_}\n"
+    eq w.code 75; eq (peakless w.stdout) ("{\"v\":3,\"state\":\"drained\",\"rc\":75,\"mem_kb\":2097152,\"peak_kb\":_,\"cores\":1" ++ cpuMasked)
     eq (← running ((strip (← readF [t.d, "dpid"])).toNat?.getD 0)) false
   finally
     killJobs t [] ["dpid"]

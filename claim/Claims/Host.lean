@@ -68,6 +68,8 @@ structure Host (m : Type → Type) where
   /-- The peak memory (KiB) of the systemd scope `unit` this process runs in, none where it runs in no such scope or there is
   no reading. -/
   peak : String → m (Option Int)
+  /-- The `cpu.stat` of the systemd scope `unit` this process runs in, none where it runs in no such scope or there is none. -/
+  cpu : String → m (Option String)
   /-- Whether a command word names a file to run, as execvp finds it. -/
   found : String → m Bool
   /-- The plugins on PATH: for each name, the first executable file `claim-<name>` (`[a-z0-9-]+`), in PATH's order. -/

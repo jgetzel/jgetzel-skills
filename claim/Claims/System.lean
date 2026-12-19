@@ -66,35 +66,65 @@ def succeeds (argv : List String) : IO Bool := do
     return (← c.wait) == 0
   catch _ => return false
 
-/-- Linux's offer to a job: a systemd user scope where `systemd-run --user --scope` works (a user manager is reachable),
-with `--expand-environment=no` where it takes it, `ionice` where `ionice -c3` works. -/
-def capsLinux : IO Wrap.Caps := do
-  let noExpand ← IO.asTask (succeeds ["systemd-run", "--user", "--scope", "--quiet", "--expand-environment=no", "true"]) .dedicated
-  let ionice ← succeeds ["ionice", "-c3", "true"]
-  let noExpand := match ← IO.wait noExpand with | .ok b => b | .error _ => false
-  let scope ← if noExpand then pure true else succeeds ["systemd-run", "--user", "--scope", "--quiet", "true"]
-  return { systemdRun := scope, ionice, noExpand }
+/-- Linux: whether this user's systemd manager has the cpu controller, `cpu` among the controllers of its cgroup
+(`user@UID.service`, which is where it is whatever cgroup this process runs in). -/
+def cpuControllerLinux : IO Bool := do
+  try
+    let some uid := (splitlines (← IO.FS.readFile "/proc/self/status")).findSome? fun l =>
+        match words l with | "Uid:" :: u :: _ => some u | _ => none
+      | return false
+    let cs ← IO.FS.readFile s!"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/cgroup.controllers"
+    return (words cs).contains "cpu"
+  catch _ => return false
 
-/-- Linux: the peak memory (KiB) of the systemd scope `unit` this process runs in, cgroup v2's `memory.peak`; none when
-this process is in another cgroup, or without a reading (cgroup v1, a kernel before 5.19). -/
-def peakLinux (unit : String) : IO (Option Int) := do
+/-- Linux's offer to a job: a systemd user scope where `systemd-run --user --scope` works (a user manager is reachable),
+with `--expand-environment=no` where it takes it; the user manager's cpu controller, and where it has one, whether
+systemd-run takes `CPUWeight=idle`; `ionice` where `ionice -c3` works. -/
+def capsLinux : IO Wrap.Caps := do
+  let probe (props : List String) :=
+    IO.asTask (succeeds (["systemd-run", "--user", "--scope", "--quiet"] ++ props ++ ["true"])) .dedicated
+  let cpu ← cpuControllerLinux
+  let noExpand ← probe ["--expand-environment=no"]
+  let idle ← if cpu then probe ["-p", "CPUWeight=idle"] else pure (Task.pure (.ok false))
+  let ionice ← succeeds ["ionice", "-c3", "true"]
+  let took (t : Task (Except IO.Error Bool)) : IO Bool := do return match ← IO.wait t with | .ok b => b | .error _ => false
+  let noExpand ← took noExpand
+  let scope ← if noExpand then pure true else succeeds ["systemd-run", "--user", "--scope", "--quiet", "true"]
+  return { systemdRun := scope, ionice, noExpand, cpu, idle := ← took idle }
+
+/-- Linux: the cgroup v2 directory of the systemd scope `unit` this process runs in; none when this process is in another
+cgroup. -/
+def scopeDirLinux (unit : String) : IO (Option String) := do
   try
     let some path := (splitlines (← IO.FS.readFile "/proc/self/cgroup")).findSome? fun l =>
         if l.startsWith "0::" then some (l.drop 3).toString else none
       | return none
-    unless path.endsWith ("/" ++ unit) do return none
-    return (parseInt (← IO.FS.readFile s!"/sys/fs/cgroup{path}/memory.peak")).map fun b => (b + 1023) / 1024
+    return if path.endsWith ("/" ++ unit) then some s!"/sys/fs/cgroup{path}" else none
+  catch _ => return none
+
+/-- Linux: the peak memory (KiB) of the systemd scope `unit` this process runs in, cgroup v2's `memory.peak`; none when
+this process is in another cgroup, or without a reading (cgroup v1, a kernel before 5.19). -/
+def peakLinux (unit : String) : IO (Option Int) := do
+  let some d ← scopeDirLinux unit | return none
+  try return (parseInt (← IO.FS.readFile s!"{d}/memory.peak")).map fun b => (b + 1023) / 1024
+  catch _ => return none
+
+/-- Linux: the `cpu.stat` of the systemd scope `unit` this process runs in; none when this process is in another cgroup. -/
+def cpuLinux (unit : String) : IO (Option String) := do
+  let some d ← scopeDirLinux unit | return none
+  try return some (← IO.FS.readFile s!"{d}/cpu.stat")
   catch _ => return none
 
 /-- What claim reads one way on Linux and another on macOS: the machine's reading; a column of the process table for these
 pids, the running ones of them (none when the table could not be read); a process's parent, by a lookup made once and asked
-per process; what the machine offers a job; and the peak memory of the systemd scope this process runs in. -/
+per process; what the machine offers a job; and the peak memory and the CPU use of the systemd scope this process runs in. -/
 structure Platform where
   sample : IO (Except String Sample)
   table : Sample.Field → List Nat → IO (Option (List (Nat × String)))
   parents : IO (Nat → IO (Option Nat))
   caps : IO Wrap.Caps
   peak : String → IO (Option Int)
+  cpu : String → IO (Option String)
 
 /-- Linux: /proc, a parent read from its stat when it is asked for. -/
 def linux : Platform where
@@ -103,6 +133,7 @@ def linux : Platform where
   parents := pure fun p => do return ((← statTable .ppid [p]).bind (·.lookup p)).bind String.toNat?
   caps := capsLinux
   peak := peakLinux
+  cpu := cpuLinux
 
 /-- macOS: `sysctl`, `ps` and `vm_stat`, every parent from one `ps`; no systemd scope, no `ionice`, no cgroup. -/
 def darwin : Platform where
@@ -113,6 +144,7 @@ def darwin : Platform where
     return fun p => pure ((t.lookup p).bind String.toNat?)
   caps := pure { systemdRun := false, ionice := false }
   peak _ := pure none
+  cpu _ := pure none
 
 /-- This machine's platform. -/
 def platform : Platform := if System.Platform.isOSX then darwin else linux
@@ -303,6 +335,7 @@ def host (dir : System.FilePath) (config : Option String) (self : List String :=
   config := config
   caps := platform.caps
   peak := platform.peak
+  cpu := platform.cpu
   found cmd := return (← which cmd).isSome
   plugins := do pluginsIn ((← IO.getEnv "PATH").getD "")
   exec := execFile

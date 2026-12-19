@@ -1,9 +1,10 @@
 import Claims.Host
 
-/-! The records of detached jobs: `<state>/jobs/<job>/` holds `claim` (the claim it runs under), `mem` (that claim's memory,
-KiB), `cmd` (the command), `log` (its output), `pid` (its supervisor's `pid start`), `peak` (its peak memory, KiB, once it
-has ended where it ran in a systemd scope), `rc` (its exit code, once it has ended), `drained` (once its machine's drain
-stopped it) and `lost` (once it was found lost). A job's id is its claim's id and a number: `<claim>.<n>`. -/
+/-! The records of detached jobs: `<state>/jobs/<job>/` holds `claim` (the claim it runs under), `cores` and `mem` (that
+claim's cores and memory, KiB), `cmd` (the command), `log` (its output), `pid` (its supervisor's `pid start`), `peak` and
+`cpu` (its peak memory, KiB, and its CPU use, `Wrap.Cpu.parse`, once it has ended where it ran in a systemd scope), `rc`
+(its exit code, once it has ended), `drained` (once its machine's drain stopped it) and `lost` (once it was found lost). A
+job's id is its claim's id and a number: `<claim>.<n>`. -/
 
 namespace Claims.Jobs
 
@@ -12,9 +13,10 @@ def KEEP : Int := 7 * 86400
 
 def dir (state id : String) : String := s!"{state}/jobs/{id}"
 
-/-- A new job's record under `claim` of `memKib` for the command `cmd`: the first free `<claim>.<n>`, its directory made
-(creating it is what takes the name), with its claim, the claim's memory, its command and an empty log. Its id. -/
-def create (state claim : String) (memKib : Int) (cmd : List String) : IO String := do
+/-- A new job's record under `claim` of `cores` and `memKib` for the command `cmd`: the first free `<claim>.<n>`, its
+directory made (creating it is what takes the name), with its claim, the claim's cores and memory, its command and an empty
+log. Its id. -/
+def create (state claim : String) (cores memKib : Int) (cmd : List String) : IO String := do
   IO.FS.createDirAll (state ++ "/jobs")
   let mut n := 1
   repeat
@@ -27,6 +29,7 @@ def create (state claim : String) (memKib : Int) (cmd : List String) : IO String
   let id := s!"{claim}.{n}"
   let d := dir state id
   IO.FS.writeFile (d ++ "/claim") (claim ++ "\n")
+  IO.FS.writeFile (d ++ "/cores") s!"{cores}\n"
   IO.FS.writeFile (d ++ "/mem") s!"{memKib}\n"
   IO.FS.writeFile (d ++ "/cmd") (" ".intercalate cmd ++ "\n")
   IO.FS.writeFile (d ++ "/log") ""
@@ -43,6 +46,14 @@ def readInt (p : String) : IO (Option Int) := do
 /-- Job `id`'s claimed memory and its peak memory (KiB), each none when it is not written down. -/
 def memory (state id : String) : IO (Option Int × Option Int) := do
   return (← readInt (dir state id ++ "/mem"), ← readInt (dir state id ++ "/peak"))
+
+/-- A CPU use file's `Wrap.Cpu`, none when it is missing or does not read. -/
+def readCpu (p : String) : IO (Option Wrap.Cpu) := do
+  try return Wrap.Cpu.parse (← IO.FS.readFile p) catch _ => return none
+
+/-- Job `id`'s claimed cores and its CPU use, each none when it is not written down. -/
+def cpu (state id : String) : IO (Option Int × Option Wrap.Cpu) := do
+  return (← readInt (dir state id ++ "/cores"), ← readCpu (dir state id ++ "/cpu"))
 
 /-- Writes `text` to `p` whole: a temporary file renamed over it. -/
 def writeWhole (p text : String) : IO Unit := do

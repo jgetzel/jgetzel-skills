@@ -135,7 +135,7 @@ def render (name : String) (l : Ls) (now : Int) : List String :=
       (match l.whyHeld now q with | [] => "" | w => ", " ++ ", ".intercalate w)
 
 /-- A machine that answered as `show --json` gives it: its name, the state `up`, then its figures in alphabetical order
-(`enforcement` null from a machine that does not say); `now` is for `held`. -/
+(`enforcement` and `cores_enforced` null from a machine that does not say); `now` is for `held`. -/
 def Ls.json (l : Ls) (name : String) (now : Int) : Json :=
   let m := l.model now
   let claims := l.ledger.claims
@@ -145,7 +145,8 @@ def Ls.json (l : Ls) (name : String) (now : Int) : Json :=
     ("claims", .arr (claims.toArray.map fun c => Json.mkObj [("cmd", .str c.cmd), ("cores", .int c.cores),
       ("est_s", .intOrNull c.est), ("holder", .str c.holderWord), ("id", .str c.id), ("mem_kb", .int c.mem_kb),
       ("start", .int c.start), ("who", .str c.who)])),
-    ("drain_deadline", .intOrNull l.ledger.drain), ("draining", .bool (l.ledger.drain.isSome && !claims.isEmpty)),
+    ("cores_enforced", l.cores.elim .null .bool), ("drain_deadline", .intOrNull l.ledger.drain),
+    ("draining", .bool (l.ledger.drain.isSome && !claims.isEmpty)),
     ("enforcement", l.enforced.elim .null (.str ·.word)), ("limit_cores", .int (Admit.limC m)),
     ("limit_mem_kb", .int (Admit.limM m)), ("ncpu", .int l.sample.ncpu), ("off", .bool l.ledger.off),
     ("queue", .arr (l.ledger.tickets.toArray.map fun q => Json.mkObj [("cores", .int (q.cores.getD l.sample.ncpu)),
