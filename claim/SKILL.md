@@ -46,7 +46,7 @@ Write `{{` and `}}` for a literal brace. Without `--cores` and `--mem` the setti
   cores on average, throttled 41% of the time` (wait says it too; `wait --json` has `peak_kb`, `cpu_usec` and
   `wall_usec`): size the next `--mem` from the peak. A job throttled much of the time wanted more CPU than its
   cores: claim more cores or give it fewer threads.
-- `--cores all` claims the whole machine alone, for timing runs; use it only when others must not disturb the numbers.
+- `--cores all --no-nice` claims the whole machine alone at normal priority, for timing runs others must not disturb.
 - `--est 10m` says how long the command takes (a bare number is seconds): a short job may then start ahead of older
   waiters it cannot delay.
 - While it waits, run says on stderr what it waits for. A default size over the machine's cap is lowered to it.
